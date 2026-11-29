@@ -572,13 +572,19 @@ class Tx81zGlobals(TypedDict):
     amplitude_modulation_sensitivity: int
     transpose: int
     mono: bool
+    pitch_bend_range: int
     portamento_mode: bool
     portamento_time: int
     foot_volume: int
+    modulation_wheel_pitch: int
+    modulation_wheel_amplitude: int
+    breath_pitch: int
+    breath_amplitude: int
     breath_pitch_bias: int
     breath_eg_bias: int
 
 def prepare_tx81z_globals(patch: bytes, wt11: bool) -> Tx81zGlobals: ...
+def prepare_tx81z_additional_globals(additional: bytes) -> tuple[int, int, int]: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[

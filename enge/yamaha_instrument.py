@@ -183,10 +183,13 @@ class OfflineYamaha:
             if isinstance(v, YamahaDX7Voice)
             and not yamaha.dx7_global_parameters(v.patch)[0]
         }
-        self.pitch_history: dict[str, dict[str, PitchHistory]] = {
-            n: {}
+        self._voice_parameters = {
+            n: yamaha.tx81z_voice_parameters(v.patch)
             for n, v in self.templates.items()
-            if isinstance(v, (YamahaTX81ZVoice, YamahaWT11Voice)) and v.patch.data[66]
+            if isinstance(v, (YamahaTX81ZVoice, YamahaWT11Voice))
+        }
+        self.pitch_history: dict[str, dict[str, PitchHistory]] = {
+            n: {} for n, p in self._voice_parameters.items() if p["portamento_time"]
         }
 
     def advance(
@@ -400,9 +403,8 @@ class OfflineYamaha:
         elif pitch is None:
             pitch = 440 * 2 ** ((action.key - 69) / 12) + template.frequency_offset_hz
         pitch *= 2 ** (template.processing.tuning_cents / 1200)
-        mono = isinstance(template, (YamahaTX81ZVoice, YamahaWT11Voice)) and bool(
-            template.patch.data[63]
-        )
+        parameters = self._voice_parameters.get(template.name)
+        mono = parameters is not None and parameters["mono"]
         sources = self.controls.sources(template, action, action.velocity)
         mono_voice = None
         note = None
@@ -457,7 +459,7 @@ class OfflineYamaha:
                     assert isinstance(active.renderer, yamaha.TX81ZRenderer)
                     if active.renderer.portamento is not None:
                         start_pitch = active.renderer.portamento.current_hz
-        if mono and template.patch.data[65]:
+        if mono and parameters is not None and parameters["portamento_mode"]:
             start_pitch = None
         renderer = _note(
             template,
@@ -592,16 +594,28 @@ class OfflineYamaha:
                     template.performance.foot,
                 )
             )
-            if isinstance(template, (YamahaTX81ZVoice, YamahaWT11Voice)):
-                assignments = any(
-                    template.patch.data[71:75] + template.additional.data[21:23]
-                ) or bool(template.patch.data[67] or template.patch.data[76])
-            if isinstance(template, YamahaWT11Voice):
-                assignments = (
-                    assignments
-                    or any(template.additional2.data[:2])
-                    or bool(template.additional2.data[3])
+            parameters = self._voice_parameters.get(template.name)
+            depths: tuple[tuple[str, int, int], ...] = ()
+            if parameters is not None:
+                assert isinstance(voice.renderer, yamaha.TX81ZRenderer)
+                depths = (
+                    (
+                        "modulation_wheel",
+                        parameters["modulation_wheel_pitch"],
+                        parameters["modulation_wheel_amplitude"],
+                    ),
+                    (
+                        "breath",
+                        parameters["breath_pitch"],
+                        parameters["breath_amplitude"],
+                    ),
+                    ("foot", *voice.renderer.foot_depths),
                 )
+                assignments = any(p or a for _, p, a in depths) or bool(
+                    parameters["foot_volume"] or parameters["breath_eg_bias"]
+                )
+            if isinstance(voice.renderer, yamaha.WT11Renderer):
+                assignments |= voice.renderer.has_aftertouch_assignments
             for i in range(frames):
                 at = start + i
                 if (
@@ -641,13 +655,14 @@ class OfflineYamaha:
                                 position * template.performance.pitch_bend_range * 100
                             )
                         else:
-                            cents = position * template.patch.data[64] * 100
+                            assert parameters is not None
+                            cents = position * parameters["pitch_bend_range"] * 100
                             tuning = cents if tuning is None else tuning + cents
                     if assignments:
                         controllers = (
                             _dx7_controller_row(template.performance, values)
                             if isinstance(template, YamahaDX7Voice)
-                            else _tx81z_controller_row(template, values)
+                            else _tx81z_controller_row(depths, values)
                         )
                         if isinstance(template, (YamahaTX81ZVoice, YamahaWT11Voice)):
                             breath = values.get(("yamaha", "breath"))
@@ -836,7 +851,8 @@ def prepare(score: SynthInstrumentScore) -> PreparedYamaha:
                 for p in voice.modulation.parameters
                 if p.target.name == "yamaha"
             }
-            if "breath" in targets and voice.patch.data[75] != 50:
+            parameters = yamaha.tx81z_voice_parameters(voice.patch)
+            if "breath" in targets and parameters["breath_pitch_bias"] != 50:
                 model = "WT11" if isinstance(voice, YamahaWT11Voice) else "TX81Z"
                 raise synth.EngineError(f"{model} breath pitch bias is not implemented")
             yamaha_lfo.TX81ZLFOContext(voice.patch, rate)
@@ -873,17 +889,12 @@ def _dx7_controller_row(
 
 
 def _tx81z_controller_row(
-    template: YamahaTX81ZVoice | YamahaWT11Voice,
+    depths: tuple[tuple[str, int, int], ...],
     values: dict[tuple[str, str], np.ndarray],
 ) -> np.ndarray:
     """Sum firmware byte-depth contributions before patch addition/conversion."""
     row = np.zeros((1, 2), dtype=np.int64)
-    data, extra = template.patch.data, template.additional.data
-    for name, pitch, amplitude in (
-        ("modulation_wheel", data[71], data[72]),
-        ("breath", data[73], data[74]),
-        ("foot", extra[21], extra[22]),
-    ):
+    for name, pitch, amplitude in depths:
         if (position := values.get(("yamaha", name))) is not None:
             cc = floor(position[0] * 127)
             row[0, 0] += ((pitch * 165 >> 6) * cc * 2) >> 8

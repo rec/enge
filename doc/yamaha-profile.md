@@ -30,6 +30,9 @@ TX81Z and WT11 use the Rust decoder for the paired voice and extension
 parameters consumed by the shared four-operator renderer.
 The renderer and shared LFO clocks also use Rust to decode and validate
 global voice parameters.
+Instrument routing uses the decoded controller assignments, bend range, and
+mono and portamento settings. Reverb and foot depths come from the Rust ACED
+decoder.
 
 The implemented profile includes operator algorithms/waveforms and envelopes,
 shared LFO clocks, fixed/ratio frequency modes, tuning, declared controller

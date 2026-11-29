@@ -16,7 +16,10 @@ use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::yamaha::dx7;
-use ufor::yamaha::{Dx7Voice, FourOperatorGlobals, FourOperatorModel, Tx81zVoice, Wt11Voice};
+use ufor::yamaha::{
+    Dx7Voice, FourOperatorAdditionalGlobals, FourOperatorGlobals, FourOperatorModel, Tx81zVoice,
+    Wt11Voice,
+};
 
 use crate::score_library::{self, LibrarySource};
 
@@ -102,6 +105,14 @@ pub(crate) fn prepare_tx81z_globals<'py>(
     };
     let globals = FourOperatorGlobals::new(patch, model).map_err(PyValueError::new_err)?;
     let result = PyDict::new(py);
+    result.set_item("pitch_bend_range", globals.pitch_bend_range)?;
+    result.set_item("modulation_wheel_pitch", globals.modulation_wheel_pitch)?;
+    result.set_item(
+        "modulation_wheel_amplitude",
+        globals.modulation_wheel_amplitude,
+    )?;
+    result.set_item("breath_pitch", globals.breath_pitch)?;
+    result.set_item("breath_amplitude", globals.breath_amplitude)?;
     for (name, value) in [
         ("lfo_speed", globals.lfo_speed),
         ("lfo_delay", globals.lfo_delay),
@@ -131,6 +142,16 @@ pub(crate) fn prepare_tx81z_globals<'py>(
     result.set_item("mono", globals.mono)?;
     result.set_item("portamento_mode", globals.portamento_mode)?;
     Ok(result)
+}
+
+#[pyfunction]
+pub(crate) fn prepare_tx81z_additional_globals(additional: &[u8]) -> PyResult<(u8, u8, u8)> {
+    let globals = FourOperatorAdditionalGlobals::new(additional).map_err(PyValueError::new_err)?;
+    Ok((
+        globals.reverb_rate,
+        globals.foot_pitch,
+        globals.foot_amplitude,
+    ))
 }
 
 type PreparedWt11<'py> = (

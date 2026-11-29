@@ -13,6 +13,7 @@ from ._native import (
     prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
+    prepare_tx81z_additional_globals,
     prepare_tx81z_globals,
     prepare_tx81z_operators,
     prepare_wt11_patch,
@@ -234,11 +235,13 @@ class TX81ZRenderer:
         self.lfo_amplitude_depth = _TX_LFO_REGISTERS[
             self._globals["amplitude_modulation_depth"]
         ][2]
-        for index, maximum in enumerate([7, 99, 99], start=20):
-            if additional.data[index] > maximum:
-                raise EngineError(
-                    f"TX81Z ACED parameter {index} must be from 0 through {maximum}"
-                )
+        try:
+            reverb_rate, foot_pitch, foot_amplitude = prepare_tx81z_additional_globals(
+                additional.data
+            )
+        except ValueError as error:
+            raise EngineError(str(error)) from error
+        self.foot_depths = (foot_pitch, foot_amplitude)
         self.pitch_modulation_sensitivity = self._globals[
             "pitch_modulation_sensitivity"
         ]
@@ -292,7 +295,7 @@ class TX81ZRenderer:
                     o,
                     a,
                     key_code,
-                    additional.data[20],
+                    reverb_rate,
                 )
                 for o, a in self._patch_operators
             ],
@@ -804,6 +807,9 @@ class WT11Renderer(TX81ZRenderer):
         self.wt11_additional2 = additional2.model_copy(deep=True)
         self._aftertouch_depths = (pitch_depth, amplitude_depth)
         self._aftertouch_eg_bias = eg_bias
+        self.has_aftertouch_assignments = bool(
+            pitch_depth or amplitude_depth or eg_bias
+        )
         self.eg_bias_zero = np.stack(
             [
                 _tx81z_bias_rows(self._eg_bias_sensitivities, a, None, 1)[0]
