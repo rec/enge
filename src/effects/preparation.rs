@@ -1,7 +1,9 @@
 //! Compile effect control tables from authored modulation declarations.
+mod slots;
+
 use super::runtime::controls::Definitions;
 use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use ufor::codec::{self, Format};
@@ -20,7 +22,12 @@ type GraphTopology = (
 );
 
 #[pyclass(frozen)]
-pub(crate) struct PreparedEffectGraph(Topology);
+pub(crate) struct PreparedEffectGraph {
+    topology: Topology,
+    nodes: BTreeMap<Identifier, usize>,
+    inputs: BTreeMap<String, usize>,
+    slots: BTreeMap<String, BTreeMap<String, usize>>,
+}
 
 #[pymethods]
 impl PreparedEffectGraph {
@@ -28,13 +35,42 @@ impl PreparedEffectGraph {
     #[pyo3(signature = (document, *, max_records=10000))]
     fn new(document: &str, max_records: usize) -> PyResult<Self> {
         let limits = PreparationLimits::new(max_records).map_err(invalid)?;
-        let topology =
-            codec::parse_effect_topology(document, Format::Json, limits).map_err(invalid)?;
-        Ok(Self(topology))
+        let data = codec::parse_value(document, Format::Json).map_err(invalid)?;
+        let slots = data["processors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p["name"].as_str()?.to_owned(), slots::parameters(p))))
+            .collect();
+        let inputs = data["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, input)| Some((input["name"].as_str()?.to_owned(), index)))
+            .collect();
+        let topology = Topology::decode(data, limits).map_err(invalid)?;
+        let nodes = topology
+            .order()
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, name)| (name, index))
+            .collect();
+        Ok(Self {
+            topology,
+            nodes,
+            inputs,
+            slots,
+        })
+    }
+
+    fn parameter_slots(&self) -> BTreeMap<String, BTreeMap<String, usize>> {
+        self.slots.clone()
     }
 
     fn topology(&self, sample_rate: i64) -> PyResult<GraphTopology> {
-        let topology = &self.0;
+        let topology = &self.topology;
         let latencies = topology.latencies(sample_rate).map_err(invalid)?;
         let channel_names = |channels: &[Identifier]| {
             channels
@@ -60,7 +96,7 @@ impl PreparedEffectGraph {
     fn validate_actions(&self, documents: Vec<String>) -> PyResult<()> {
         for document in documents {
             let action = codec::parse_effect_action(&document, Format::Json).map_err(invalid)?;
-            self.0.validate_action(&action).map_err(invalid)?;
+            self.topology.validate_action(&action).map_err(invalid)?;
         }
         Ok(())
     }
@@ -69,53 +105,58 @@ impl PreparedEffectGraph {
         &self,
         py: Python<'py>,
         documents: Vec<String>,
-        parameter_slots: Vec<Option<usize>>,
-        input_names: Vec<String>,
         start: i64,
+        end: i64,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        if documents.len() != parameter_slots.len() {
-            return Err(invalid("effect action slots must match the action list"));
+        if end <= start {
+            return Err(PyIndexError::new_err(
+                "Native live effect interval must be nonempty",
+            ));
         }
-        let nodes: BTreeMap<_, _> = self
-            .0
-            .order()
+        let mut actions = documents
             .iter()
-            .enumerate()
-            .map(|(index, name)| (name, index))
-            .collect();
-        let inputs: BTreeMap<_, _> = input_names
+            .map(|text| codec::parse_effect_action(text, Format::Json).map_err(invalid))
+            .collect::<PyResult<Vec<_>>>()?;
+        if actions
             .iter()
-            .enumerate()
-            .map(|(index, name)| (name.as_str(), index))
-            .collect();
-        let count = documents.len();
+            .any(|action| !(start..end).contains(&action.tick()))
+        {
+            return Err(PyIndexError::new_err(
+                "Effect action is outside the native live interval",
+            ));
+        }
+        actions.sort_by_key(|action| (action.tick(), action.ordinal()));
+        let count = actions.len();
         let mut rows = Vec::with_capacity(count * 6);
-        for (document, slot) in documents.into_iter().zip(parameter_slots) {
-            let action = codec::parse_effect_action(&document, Format::Json).map_err(invalid)?;
+        for action in actions {
             let offset = action
                 .tick()
                 .checked_sub(start)
                 .ok_or_else(|| invalid("effect action frame offset exceeds its range"))?
                 as f64;
-            let row = match self.0.prepare_action(&action).map_err(invalid)? {
+            let row = match self.topology.prepare_action(&action).map_err(invalid)? {
                 PreparedAction::Parameter {
                     processor,
                     parameter,
                     value,
                     duration_frames,
                 } => {
-                    let slot = slot.ok_or_else(|| {
-                        invalid(format!(
-                            "no native slot for {}.{}",
-                            processor.as_str(),
-                            parameter.as_str()
-                        ))
-                    })?;
+                    let slot = self
+                        .slots
+                        .get(processor.as_str())
+                        .and_then(|slots| slots.get(parameter.as_str()))
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "no native slot for {}.{}",
+                                processor.as_str(),
+                                parameter.as_str()
+                            ))
+                        })?;
                     [
                         offset,
                         0.0,
-                        nodes[processor] as f64,
-                        slot as f64,
+                        self.nodes[processor] as f64,
+                        *slot as f64,
                         value,
                         duration_frames as f64,
                     ]
@@ -127,7 +168,7 @@ impl PreparedEffectGraph {
                 } => [
                     offset,
                     0.0,
-                    nodes[processor] as f64,
+                    self.nodes[processor] as f64,
                     2.0,
                     f64::from(u8::from(!bypassed)),
                     duration_frames as f64,
@@ -135,13 +176,14 @@ impl PreparedEffectGraph {
                 PreparedAction::Freeze { processor, frozen } => [
                     offset,
                     1.0,
-                    nodes[processor] as f64,
+                    self.nodes[processor] as f64,
                     0.0,
                     f64::from(u8::from(frozen)),
                     0.0,
                 ],
                 PreparedAction::InputEnd { input } => {
-                    let index = inputs
+                    let index = self
+                        .inputs
                         .get(input.as_str())
                         .ok_or_else(|| invalid("no native slot for effect input"))?;
                     [offset, 2.0, *index as f64, 0.0, 0.0, 0.0]
@@ -150,7 +192,7 @@ impl PreparedEffectGraph {
                 PreparedAction::Capture { processor, release } => [
                     offset,
                     if release { 5.0 } else { 4.0 },
-                    nodes[processor] as f64,
+                    self.nodes[processor] as f64,
                     0.0,
                     0.0,
                     0.0,

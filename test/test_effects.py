@@ -355,10 +355,15 @@ def test_effect_preparation_rejects_out_of_domain_actions_in_both_paths() -> Non
 
 def test_native_live_actions_keep_order_offsets_and_authored_bypass_fade() -> None:
     raw = gain_graph().model_dump()
+    raw["scope"] = "master"
+    raw["inputs"].append(
+        graph_input("aux", audio_effects.HostStream(stream="aux")).model_dump()
+    )
     raw["processors"][0]["bypass_fade_frames"] = 91
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     actions = [
         audio_effects.InputEndAction(tick=103, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=103, ordinal=0, input="aux"),
         audio_effects.BypassAction(
             tick=101, ordinal=4, processor="trim", bypassed=True
         ),
@@ -373,8 +378,18 @@ def test_native_live_actions_keep_order_offsets_and_authored_bypass_fade() -> No
     ]
     np.testing.assert_array_equal(
         effects.native_live_actions(prepared, actions, 100, 104),
-        [[1, 0, 0, 0, -3, 12], [1, 0, 0, 2, 0, 91], [3, 2, 0, 0, 0, 0]],
+        [
+            [1, 0, 0, 0, -3, 12],
+            [1, 0, 0, 2, 0, 91],
+            [3, 2, 0, 0, 0, 0],
+            [3, 2, 1, 0, 0, 0],
+        ],
     )
+    with pytest.raises(effects.EngineError, match="outside the native live interval"):
+        effects.native_live_actions(prepared, actions, 100, 103)
+    with pytest.raises(effects.EngineError, match="interval must be nonempty"):
+        effects.native_live_actions(prepared, [], 100, 100)
+    assert effects.native_live_actions(prepared, [], 100, 104).shape == (0, 6)
 
 
 def test_serial_shorthand_rejects_multi_input_processor() -> None:

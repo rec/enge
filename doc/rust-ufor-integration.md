@@ -44,10 +44,11 @@ rate, channel layout and extent. The partial binding validator reports
 unresolved reference, follower, event and target requirements. Enge discharges
 applicable requirements before building an executable plan.
 
-Live effect actions are decoded and checked against the Rust graph before
-enge builds command rows for the callback queue. Rust supplies normalized
-parameter values and authored bypass fades. Enge supplies runtime parameter and
-input slots, orders actions in the host frame window, and owns queue admission.
+Rust decodes and validates live effect actions against the prepared uFor graph.
+Enge's Rust adapter orders actions in the host frame window, resolves parameter
+and input slots, and emits command rows with normalized values and authored
+bypass fades. The offline effects paths reuse the same parameter slot table.
+Queue admission stays with the live runtime.
 
 ## Implementation stages
 

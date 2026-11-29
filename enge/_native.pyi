@@ -17,12 +17,12 @@ class PreparedEffectGraph:
         self, sample_rate: int
     ) -> tuple[list[str], dict[str, list[str]], list[str], dict[str, int]]: ...
     def validate_actions(self, documents: list[str]) -> None: ...
+    def parameter_slots(self) -> dict[str, dict[str, int]]: ...
     def encode_actions(
         self,
         documents: list[str],
-        parameter_slots: list[int | None],
-        input_names: list[str],
         start: int,
+        end: int,
     ) -> np.ndarray: ...
 
 def prepare_effect_controls(

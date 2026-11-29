@@ -211,6 +211,10 @@ class PreparedEffects(BaseModel, frozen=True):
     audio_digests: dict[str, str] = Field(default_factory=dict)
 
     @cached_property
+    def parameter_slots(self) -> dict[str, dict[str, int]]:
+        return self.native_graph.parameter_slots()
+
+    @cached_property
     def multiband_coefficients(
         self,
     ) -> dict[str, list[tuple[float, float, float, float, float]]]:
@@ -343,7 +347,11 @@ class OfflineEffects:
                 )
                 + commands
             ):
-                index = 2 if name == "bypass" else _native_parameter(processor, name)
+                index = (
+                    2
+                    if name == "bypass"
+                    else definition.parameter_slots[processor.name][name]
+                )
                 modulated = (processor.name, name) in parameters
                 frames = 0 if modulated else arrival
                 if isinstance(processor, audio_effects.Waveshaper):
@@ -769,7 +777,7 @@ class OfflineEffects:
                 state = self.processors[name]
                 for parameter in state.parameters:
                     self.native_parameters[
-                        node, _native_parameter(processor, parameter)
+                        node, self.definition.parameter_slots[name][parameter]
                     ] = self._value(processor, parameter, frame)
                 self.native_parameters[node, 2] = state.bypass.value(frame)
             values, drained = self.native_runtime.render_frame(
@@ -889,7 +897,9 @@ class OfflineEffects:
             name = parameter.target.parameter
             base = state.parameters[name].value(frame)
             if (
-                delay := state.base_delays.get(str(_native_parameter(processor, name)))
+                delay := state.base_delays.get(
+                    str(self.definition.parameter_slots[processor.name][name])
+                )
             ) is not None:
                 base = _control_delay(base, delay)
             value = (
@@ -902,7 +912,11 @@ class OfflineEffects:
         if state.granulator is not None:
             parameters.append("freeze")
         for name in parameters:
-            index = 2 if name == "bypass" else _native_parameter(processor, name)
+            index = (
+                2
+                if name == "bypass"
+                else self.definition.parameter_slots[processor.name][name]
+            )
             if (delay := state.control_delays.get(str(index))) is not None:
                 value = (
                     state.bypass.value(frame)
@@ -2177,7 +2191,6 @@ def native_live_graph(
 def _native_control_plan(definition: PreparedEffects) -> EffectControlPlan:
     graph = definition.definition
     nodes = {n: i for i, n in enumerate(definition.order)}
-    processors = {p.name: p for p in graph.processors}
     target_owners = {p.target.name for p in graph.modulation.parameters}
     return _native.prepare_effect_controls(
         graph.modulation.model_dump_json(),
@@ -2189,7 +2202,7 @@ def _native_control_plan(definition: PreparedEffects) -> EffectControlPlan:
         [
             (
                 nodes[p.target.name],
-                _native_parameter(processors[p.target.name], p.target.parameter),
+                definition.parameter_slots[p.target.name][p.target.parameter],
             )
             for p in graph.modulation.parameters
         ],
@@ -2250,31 +2263,12 @@ def native_live_actions(
     end: int,
 ) -> np.ndarray:
     """Encode one ordered block of portable effect actions for `LiveRuntime`."""
-    if end <= start:
-        raise EngineError("Native live effect interval must be nonempty")
-    ordered_actions = sorted(actions, key=lambda a: (a.tick, a.ordinal))
-    if any(a.tick < start or a.tick >= end for a in ordered_actions):
-        raise EngineError("Effect action is outside the native live interval")
-    if not ordered_actions:
-        return np.empty((0, 6), dtype=np.float64)
-    graph = definition.definition
-    processors = {p.name: p for p in graph.processors}
-    slots: list[int | None] = []
-    for action in ordered_actions:
-        slot = None
-        if isinstance(action, audio_effects.ParameterAction):
-            try:
-                slot = _native_parameter(processors[action.processor], action.parameter)
-            except (KeyError, ValueError):
-                # Rust reports invalid targets before checking their native slots.
-                pass
-        slots.append(slot)
-    return definition.native_graph.encode_actions(
-        [a.model_dump_json() for a in ordered_actions],
-        slots,
-        [i.name for i in graph.inputs],
-        start,
-    )
+    try:
+        return definition.native_graph.encode_actions(
+            [a.model_dump_json() for a in actions], start, end
+        )
+    except IndexError as error:
+        raise EngineError(str(error)) from error
 
 
 def serial_graph(
@@ -2741,113 +2735,6 @@ def _reverb_coefficients(
     if not 0 <= a < 1 or any(not 0 <= g < 1 for g in gains):
         raise ValueError("Unrepresentable reverb decay or damping")
     return a, gains
-
-
-def _native_parameter(processor: audio_effects.Processor, name: str) -> int:
-    if isinstance(processor, audio_effects.DynamicEQ):
-        return {
-            "threshold_db": 0,
-            "mix": 1,
-            "center_hz": 3,
-            "q": 4,
-            "ratio": 5,
-            "knee_db": 6,
-            "attack_seconds": 7,
-            "release_seconds": 8,
-            "maximum_cut_db": 9,
-        }[name]
-    if isinstance(processor, audio_effects.MultibandCompressor):
-        band, control = name.split("-", 1)
-        return (
-            7
-            + 6 * ["low", "mid", "high"].index(band)
-            + list(audio_effects.CompressorBand.model_fields).index(control)
-        )
-    if name == "mix":
-        return 1
-    if isinstance(processor, audio_effects.TransientShaper):
-        return {"attack_gain_db": 0, "sustain_gain_db": 3}[name]
-    if isinstance(processor, audio_effects.Limiter):
-        return {"ceiling_db": 0, "release_seconds": 3}[name]
-    if isinstance(processor, audio_effects.OctaveDivider):
-        return {"threshold": 0, "attack_seconds": 3, "release_seconds": 4}[name]
-    if isinstance(processor, audio_effects.Bitcrusher):
-        return {"bits": 0, "hold_frames": 3}[name]
-    if isinstance(processor, audio_effects.Gate):
-        return {
-            "threshold_db": 0,
-            "hysteresis_db": 3,
-            "hold_seconds": 4,
-            "attack_seconds": 5,
-            "release_seconds": 6,
-        }[name]
-    if isinstance(processor, audio_effects.Expander):
-        return {
-            "threshold_db": 0,
-            "ratio": 3,
-            "attack_seconds": 4,
-            "release_seconds": 5,
-        }[name]
-    if isinstance(processor, audio_effects.Follower):
-        return {"attack_seconds": 0, "release_seconds": 3}[name]
-    if isinstance(processor, audio_effects.Mixer):
-        port, parameter = name.rsplit("-", 1)
-        return (
-            3
-            + 3 * [i.name for i in processor.inputs].index(port)
-            + ["gain_db", "muted", "solo"].index(parameter)
-        )
-    if isinstance(processor, audio_effects.Crossfader):
-        return 0
-    if isinstance(processor, audio_effects.Gain):
-        return 0
-    if isinstance(processor, audio_effects.CapturedBuffer):
-        return 0
-    if isinstance(processor, audio_effects.FrequencyShifter):
-        return 0
-    if isinstance(processor, audio_effects.Waveshaper):
-        return {"drive": 0, "bias": 3, "output_gain_db": 4}[name]
-    if isinstance(processor, audio_effects.Phaser):
-        return {"center_hz": 0, "depth_cents": 3, "sweep": 4, "feedback": 5}[name]
-    if isinstance(processor, audio_effects.Highpass):
-        return 0
-    if isinstance(processor, audio_effects.Compressor):
-        return {
-            "threshold_db": 0,
-            "ratio": 3,
-            "knee_db": 4,
-            "attack_seconds": 5,
-            "release_seconds": 6,
-            "makeup_db": 7,
-        }[name]
-    if isinstance(processor, audio_effects.Reverb):
-        return {"predelay_seconds": 0, "decay_seconds": 3, "damping_hz": 5}[name]
-    if isinstance(processor, audio_effects.Filter):
-        return 3 + [
-            n for f in processor.filters for n in (f"{f.name}-cutoff_hz", f"{f.name}-q")
-        ].index(name)
-    if isinstance(processor, audio_effects.Granulator):
-        if name == "freeze":
-            return 9
-        return 3 + [
-            "duration_seconds",
-            "density_hz",
-            "lookback_seconds",
-            "playback_ratio",
-            "position_jitter_seconds",
-        ].index(name)
-    if isinstance(processor, audio_effects.ResonantDelay):
-        return {"decay_seconds": 3}[name]
-    if isinstance(processor, (audio_effects.TapDelay, audio_effects.MatrixDelay)):
-        return {"delay_seconds": 0, "feedback": 3, "damping_hz": 5}[name]
-    if isinstance(processor, audio_effects.ModulatedDelay):
-        return {
-            "base_delay_seconds": 0,
-            "depth_seconds": 3,
-            "rate_hz": 4,
-            "feedback": 5,
-        }[name]
-    raise EngineError("Unsupported native live effect parameter")
 
 
 def _delay_waveform(waveform: Waveform, phase: np.ndarray) -> np.ndarray:
