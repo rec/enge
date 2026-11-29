@@ -1,11 +1,17 @@
 """Array evaluation of uFor control ramps and modulation routes."""
 
+from __future__ import annotations
+
 from fractions import Fraction
 from math import ceil
+from typing import TYPE_CHECKING
 
 import numpy as np
 from ufor import modulation
 from ufor.samples.controls import ControlState
+
+if TYPE_CHECKING:
+    from . import _native
 
 
 def control_samples(
@@ -33,8 +39,21 @@ def modulation_samples(
     signals: dict[str, np.ndarray],
     frames: int,
     defaults: dict[tuple[str, str], np.ndarray] | None = None,
+    *,
+    prepared: _native.PreparedModulation | None = None,
 ) -> dict[tuple[str, str], np.ndarray]:
     """Evaluate blocks in arrays and single observations with uFor's scalar math."""
+    if prepared is not None:
+        for name, signal in signals.items():
+            if signal.shape != (frames, 2):
+                raise ValueError(f"Invalid modulation signal {name}")
+        return prepared.evaluate(
+            {n: np.asarray(s, dtype=np.float64) for n, s in signals.items()},
+            frames,
+            None
+            if defaults is None
+            else {n: np.asarray(v, dtype=np.float64) for n, v in defaults.items()},
+        )
     sources = {s.name: s for s in definition.sources}
     for name, signal in signals.items():
         if name not in sources:

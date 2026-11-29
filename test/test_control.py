@@ -10,7 +10,7 @@ from test_synth import check_audio
 from ufor import envelfo, modulation
 from ufor.samples import controls
 
-from enge import control
+from enge import _native, control
 from enge.lfo import lfo_samples
 
 
@@ -193,7 +193,9 @@ def test_modulation_rejects_malformed_and_nonfinite_signals(frames: int) -> None
 
 
 @pytest.mark.parametrize("frames", [1, 10])
-def test_additive_routes_retain_small_terms_under_cancellation(frames: int) -> None:
+def test_additive_routes_retain_small_terms_under_cancellation(
+    frames: int, backend: Literal["numpy", "native"]
+) -> None:
     target = {"name": "processing", "parameter": "amplitude"}
     definition = modulation.Modulation.model_validate(
         {
@@ -221,15 +223,26 @@ def test_additive_routes_retain_small_terms_under_cancellation(frames: int) -> N
             ],
         }
     )
-    actual = control.modulation_samples(definition, {"a": np.ones((frames, 2))}, frames)
+    signals = {"a": np.ones((frames, 4))[:, ::2]}
+    prepared = (
+        _native.PreparedModulation(definition.model_dump_json())
+        if backend == "native"
+        else None
+    )
+    actual = control.modulation_samples(definition, signals, frames, prepared=prepared)
     np.testing.assert_array_equal(actual["processing", "amplitude"], np.full(frames, 2))
     narrow = definition.model_copy(
         update={
             "parameters": [definition.parameters[0].model_copy(update={"maximum": 1})]
         }
     )
+    prepared = (
+        _native.PreparedModulation(narrow.model_dump_json())
+        if backend == "native"
+        else None
+    )
     with pytest.raises(ValueError, match="modulated"):
-        control.modulation_samples(narrow, {"a": np.ones((frames, 2))}, frames)
+        control.modulation_samples(narrow, signals, frames, prepared=prepared)
 
 
 @pytest.mark.parametrize("interval", [1, 64, 1024])

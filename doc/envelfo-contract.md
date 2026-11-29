@@ -544,6 +544,11 @@ callbacks, including nonfinite intermediate rejection. Effect matrices and mixer
 share the same accurate-sum implementation. The general uFor scalar evaluator
 remains an allocating reference API, not a callback implementation.
 
+Offline native rendering prepares an indexed uFor evaluator per modulation
+definition and reuses it across blocks. Enge supplies the source and weight
+arrays. The evaluator combines routes within each target in source and route
+name order, using the same weighting and accurate sum as uFor's scalar API.
+
 Enge retains its controls/events, LFO, named-generator, Stages and Patch-transform
 contribution order and direct full-weight shortcuts. These differ from the
 reference evaluator's global ordering and universal weighting expression; tiny

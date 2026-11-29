@@ -817,6 +817,14 @@ class ControlRenderer:
         self.tempo_map = tempo_map.model_copy(deep=True) if tempo_map else None
         self.declarations = declarations
         self.settings = settings
+        self.native_modulation = (
+            {
+                id(s): _native.PreparedModulation(s.modulation.model_dump_json())
+                for s in settings
+            }
+            if backend == "native"
+            else {}
+        )
         self.patch_children = [_patch_child_names(s) for s in settings]
         self.backend = backend
         self.contexts: list[ControlContext] = []
@@ -1335,9 +1343,18 @@ class ControlRenderer:
                     )
                 )
             signals[binding.name] = self.cached_controls[source_key]
-        output = control.modulation_samples(
-            settings.modulation, signals, frames, defaults
-        )
+        if self.backend == "native":
+            output = control.modulation_samples(
+                settings.modulation,
+                signals,
+                frames,
+                defaults,
+                prepared=self.native_modulation[id(settings)],
+            )
+        else:
+            output = control.modulation_samples(
+                settings.modulation, signals, frames, defaults
+            )
         if defaults is None:
             self.cached_values[key] = output
         return {n: v.copy() for n, v in output.items()}

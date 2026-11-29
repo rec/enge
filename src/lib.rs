@@ -11,6 +11,7 @@ mod fm;
 mod heap_audit;
 mod lfo;
 mod live;
+mod modulation;
 mod noise;
 mod performance;
 mod queue;
@@ -185,6 +186,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_class::<filters::PreparedFilterParameters>()?;
+    module.add_class::<modulation::PreparedModulation>()?;
     module.add_function(wrap_pyfunction!(filters::render_filters, module)?)?;
     module.add_function(wrap_pyfunction!(render, module)?)?;
     module.add_function(wrap_pyfunction!(fm::render_fm, module)?)?;
