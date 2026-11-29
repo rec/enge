@@ -193,6 +193,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(control::initial_control_ramp, module)?)?;
     module.add_function(wrap_pyfunction!(control::apply_control_ramp, module)?)?;
     module.add_function(wrap_pyfunction!(filters::render_filters, module)?)?;
+    module.add_function(wrap_pyfunction!(amplitude::prepare_envelope_spans, module)?)?;
     module.add_function(wrap_pyfunction!(render, module)?)?;
     module.add_function(wrap_pyfunction!(fm::render_fm, module)?)?;
     module.add_function(wrap_pyfunction!(fm::render_graph_fm, module)?)?;

@@ -3,6 +3,7 @@
 from fractions import Fraction
 from functools import lru_cache
 from math import ceil
+from typing import Literal
 
 import numpy as np
 from envelfo.runtime import envelfo_at, resolved_envelope
@@ -70,6 +71,8 @@ def envelope_spans(
     start: int,
     frames: int,
     sample_rate: int,
+    *,
+    backend: Literal["numpy", "native"] = "numpy",
 ) -> np.ndarray:
     """Resolve half-open integer spans without rounding rational boundaries.
 
@@ -153,6 +156,19 @@ def envelope_spans(
     elapsed = (
         position.coordinate * scale / speed + Fraction(start, sample_rate) - position.at
     )
+    if backend == "native":
+        return _native.prepare_envelope_spans(
+            envelope.model_dump_json(),
+            (
+                runtime.segment_index,
+                runtime.start_value,
+                elapsed.as_integer_ratio(),
+                speed.as_integer_ratio(),
+                runtime.phase == "release",
+            ),
+            frames,
+            sample_rate,
+        )
     scaled = [
         s.model_copy(update={"duration": s.duration / speed})
         if isinstance(s, Segment)

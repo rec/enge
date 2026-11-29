@@ -425,6 +425,12 @@ def render_filters(
     rate: float,
     filters: tuple[list[int], np.ndarray, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]: ...
+def prepare_envelope_spans(
+    document: str,
+    position: tuple[int, float, tuple[int, int], tuple[int, int], bool],
+    frames: int,
+    sample_rate: int,
+) -> np.ndarray: ...
 def render_lfo(
     document: str,
     position: tuple[

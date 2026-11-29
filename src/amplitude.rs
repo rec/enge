@@ -7,6 +7,67 @@ use engelfo::envelope::{
 };
 use engelfo::lfo::{Command, Value};
 use engelfo::time::Time;
+use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use ufor::codec::{self, Format};
+use ufor::envelfo::{Body, PreparationLimits};
+use ufor::envelope::frame_spans;
+use ufor::number::Rational;
+
+type SpanPosition = (usize, f64, (i64, i64), (i64, i64), bool);
+
+#[pyfunction]
+pub(crate) fn prepare_envelope_spans<'py>(
+    py: Python<'py>,
+    document: &str,
+    position: SpanPosition,
+    frames: i64,
+    sample_rate: i64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+    let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
+        .map_err(invalid)?;
+    let Body::Envelope(envelope) = definition.body() else {
+        return Err(PyValueError::new_err("Expected an Envelope definition"));
+    };
+    let (index, initial, (elapsed_n, elapsed_d), (speed_n, speed_d), release) = position;
+    let parts = if release {
+        envelope.release()
+    } else {
+        envelope.segments()
+    };
+    let parts = parts
+        .get(index..)
+        .ok_or_else(|| PyValueError::new_err("Invalid Envelope segment index"))?;
+    let spans = frame_spans(
+        initial,
+        parts,
+        Rational::new(elapsed_n, elapsed_d).map_err(invalid)?,
+        Rational::new(speed_n, speed_d).map_err(invalid)?,
+        frames,
+        sample_rate,
+        release,
+    )
+    .map_err(invalid)?;
+    let values = spans
+        .iter()
+        .flat_map(|span| {
+            [
+                span.first as f64,
+                span.end as f64,
+                span.entry,
+                span.delta,
+                span.origin,
+                span.duration_frames,
+                0.0,
+                span.curve,
+            ]
+        })
+        .collect();
+    let result = Array2::from_shape_vec((spans.len(), 8), values)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(result.into_pyarray(py))
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Amplitude {

@@ -179,6 +179,7 @@ class VoiceEnvelopeRenderer(BaseModel):
     release_frame: Fraction | None = None
     amplitude_states: dict[str, EnvelfoState] = Field(default_factory=dict)
     lifetime_op: str = ""
+    backend: Literal["numpy", "native"] = "numpy"
 
     @model_validator(mode="after")
     def initialize_amplitudes(self) -> Self:
@@ -292,7 +293,12 @@ class VoiceEnvelopeRenderer(BaseModel):
             else max(0, min(frames, ceil(self.release_frame) - self.frame_count))
         )
         spans = native.envelope_spans(
-            body, self.amplitude_states[name], self.frame_count, boundary, rate
+            body,
+            self.amplitude_states[name],
+            self.frame_count,
+            boundary,
+            rate,
+            backend=self.backend,
         )
         if boundary < frames:
             self.settle_amplitudes(Fraction(self.frame_count + boundary), name)
@@ -302,6 +308,7 @@ class VoiceEnvelopeRenderer(BaseModel):
                 self.frame_count + boundary,
                 frames - boundary,
                 rate,
+                backend=self.backend,
             )
             tail[:, :2] += boundary
             tail[:, 6] += boundary

@@ -247,6 +247,9 @@ Python fractions.
 Native offline beat-clock, paused, and reverse LFO observations use uFor's
 exact waveform and activation evaluation at each frame. Paused playback
 holds its activation age. A transport-driven LFO follows host seeks.
+Native offline voice amplitude uses uFor's exact frame span preparation for
+forward playback. Enge supplies the resolved phase and retains voice release
+and retirement state.
 TempoMap preparation passed 510 focused macOS tests with zero heap operations
 inside 2,227 successful and one failed callback. The generated report is
 `build/rust-ufor-tempo-map-audit.xml`.
