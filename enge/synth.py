@@ -2857,11 +2857,6 @@ def _prepare_native_generators(
             [(n, v[0]) for n, v in staged_envelfo_sources.items()],
         ),
         prepared[22],
-        [
-            (n, v.signal_order)
-            for n, v in template.envelfos.items()
-            if isinstance(v, Patch)
-        ],
     )
     return generators, dict(transform_nodes), transform_maps
 

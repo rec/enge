@@ -273,7 +273,6 @@ class GeneratorBank:
             list[tuple[str, int]], list[tuple[str, int]], list[tuple[str, int]]
         ],
         targets: list[tuple[str, str, int]],
-        orders: list[tuple[str, list[str]]],
         *,
         max_records: int = 10000,
     ) -> tuple[

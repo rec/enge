@@ -9,7 +9,7 @@ use crate::runtime::{
 };
 use engelfo::time::Time;
 use pyo3::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use ufor::envelfo::{Body, EventAction, PatchNode, SignalOperation};
 use ufor::identifier::Identifier;
 use ufor::modulation::{Interpolation, Operation};
@@ -48,31 +48,30 @@ impl PreparedPatch {
         documents: &[(String, String)],
         slots: GeneratorSlots,
         targets: Vec<(String, String, usize)>,
-        orders: Vec<(String, Vec<String>)>,
         maximum: usize,
     ) -> PyResult<Self> {
-        let records = [
-            slots.0.len(),
-            slots.1.len(),
-            slots.2.len(),
-            targets.len(),
-            orders.len(),
-        ]
-        .into_iter()
-        .chain(orders.iter().map(|(_, v)| v.len()))
-        .try_fold(0_usize, |n, v| n.checked_add(v))
-        .ok_or_else(|| invalid("Patch metadata size overflow"))?;
+        let records = [slots.0.len(), slots.1.len(), slots.2.len(), targets.len()]
+            .into_iter()
+            .try_fold(0_usize, |n, v| n.checked_add(v))
+            .ok_or_else(|| invalid("Patch metadata size overflow"))?;
         let maximum = maximum
             .checked_sub(records)
             .ok_or_else(|| invalid("Patch preparation exceeds record limit"))?;
         let context = Context::parse(text, documents, maximum)?;
-        let layout = Layout::new(bank, &context, slots, targets)?;
-        let mut layouts = BTreeMap::new();
-        for (name, order) in orders {
-            if layouts.insert(name, order).is_some() {
-                return Err(invalid("Duplicate Patch layout"));
-            }
+        let records = context
+            .generators
+            .values()
+            .try_fold(context.records, |n, generator| {
+                let Body::Patch(patch) = generator.body() else {
+                    return Some(n);
+                };
+                n.checked_add(1)?.checked_add(patch.signal_order().len())
+            })
+            .ok_or_else(|| invalid("Patch metadata size overflow"))?;
+        if records > maximum {
+            return Err(invalid("Patch preparation exceeds record limit"));
         }
+        let layout = Layout::new(bank, &context, slots, targets)?;
         let mut result = Self {
             nodes: Vec::new(),
             routes: Vec::new(),
@@ -87,23 +86,15 @@ impl PreparedPatch {
             let Body::Patch(parent) = context.generators[name].body() else {
                 continue;
             };
-            let order = layouts
-                .remove(name.as_str())
-                .ok_or_else(|| invalid("Missing Patch layout"))?;
             let nodes: BTreeMap<_, _> = parent
                 .envelfos()
                 .iter()
                 .map(|(n, b)| (n.as_str(), b))
                 .collect();
-            let mut seen = BTreeSet::new();
             let mut children = BTreeMap::new();
-            for child in &order {
-                let node = nodes
-                    .get(child.as_str())
-                    .ok_or_else(|| invalid("Unknown Patch layout child"))?;
-                if !seen.insert(child.as_str()) {
-                    return Err(invalid("Duplicate Patch layout child"));
-                }
+            for child in parent.signal_order() {
+                let child = child.as_str();
+                let node = nodes[child];
                 let reference = format!("patch-{}-{child}", name.as_str());
                 let input = match node {
                     PatchNode::Generator(generator) => match generator.body() {
@@ -118,13 +109,6 @@ impl PreparedPatch {
                         _ => unreachable!("validated Patch child"),
                     },
                     PatchNode::Signal(value) => {
-                        if value
-                            .inputs()
-                            .iter()
-                            .any(|n| !seen.contains(n.as_str()) || n.as_str() == child)
-                        {
-                            return Err(invalid("Patch layout must follow signal dependencies"));
-                        }
                         if value
                             .inputs()
                             .iter()
@@ -161,18 +145,15 @@ impl PreparedPatch {
                         if kind == 3 || kind == 6 {
                             result
                                 .detectors
-                                .push(((name.as_str().to_owned(), child.clone()), index));
+                                .push(((name.as_str().to_owned(), child.to_owned()), index));
                         }
                         result.nodes.push((kind, inputs, scale, offset, initial));
                         Some((3, index, 0.0, 1.0))
                     }
                 };
                 if let Some(input) = input {
-                    children.insert(child.as_str(), input);
+                    children.insert(child, input);
                 }
-            }
-            if seen.len() != nodes.len() {
-                return Err(invalid("Incomplete Patch layout"));
             }
             let stateful = parent.envelfos().iter().any(|(_, n)| matches!(n,
                 PatchNode::Signal(s) if matches!(s.operation(), SignalOperation::Latch | SignalOperation::Threshold { .. } | SignalOperation::Slew { .. })));
@@ -187,9 +168,6 @@ impl PreparedPatch {
                     }
                 }
             }
-        }
-        if !layouts.is_empty() {
-            return Err(invalid("Layout requires a Patch declaration"));
         }
         let bindings: BTreeMap<_, _> = context.bindings.iter().map(|b| (b.name(), b)).collect();
         let mut routes: Vec<_> = context.modulation.routes().iter().collect();

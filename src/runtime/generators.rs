@@ -654,14 +654,13 @@ impl GeneratorBank {
         Ok(())
     }
 
-    #[pyo3(signature = (context, generators, slots, targets, orders, *, max_records=10000))]
+    #[pyo3(signature = (context, generators, slots, targets, *, max_records=10000))]
     fn configure_patches(
         &mut self,
         context: String,
         generators: Vec<(String, String)>,
         slots: GeneratorSlots,
         targets: Vec<(String, String, usize)>,
-        orders: Vec<(String, Vec<String>)>,
         max_records: usize,
     ) -> PyResult<(Detectors, TransformMaps)> {
         let PreparedPatch {
@@ -672,15 +671,7 @@ impl GeneratorBank {
             thresholds,
             detectors,
             mappings,
-        } = PreparedPatch::prepare(
-            self,
-            &context,
-            &generators,
-            slots,
-            targets,
-            orders,
-            max_records,
-        )?;
+        } = PreparedPatch::prepare(self, &context, &generators, slots, targets, max_records)?;
         let mut prepared = self.clone();
         prepared.configure_transforms(nodes, routes)?;
         prepared.configure_events(events)?;

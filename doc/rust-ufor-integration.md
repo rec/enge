@@ -240,17 +240,17 @@ Delays outside the portable numeric domain now fail during shared declaration
 decoding with its 64-bit-domain error, before the host frame-conversion check.
 The existing overflow regressions use that shared error wording.
 
-`GeneratorBank.configure_patches(context, generators, slots, targets, orders,
+`GeneratorBank.configure_patches(context, generators, slots, targets,
 max_records=10000)` validates a private preparation context containing only the
 existing `modulation`, `bindings`, `controls` and `event_connections` fields.
 Named generator documents are separate ordered `(name, JSON)` entries. Slot
-metadata maps names to LFO/Envelope/Stages bank indices, target metadata supplies
-host parameter indices, and Patch child-order metadata retains the current native
-layout. The context is not a score kind, a full ModulationSettings model, or a
+metadata maps names to LFO/Envelope/Stages bank indices, and target metadata
+supplies host parameter indices. Rust uFor resolves Patch child order using
+the same dependency tie-breaking as Python authoring. The context is not a score kind, a full ModulationSettings model, or a
 new persisted document format.
 
 The operation counts all shared declaration/reference records, supplied generator
-occurrences and host layout/index records. Aggregate text and per-document
+occurrences, resolved layout records, and host index records. Aggregate text and per-document
 character/value/depth bounds apply. The override reaches embedded modulation and
 generator validation. Rust checks real generator/output/range/release/port facts
 using `validate_generator_bindings`; remaining generator/follower/event checks
@@ -259,10 +259,9 @@ profile, with native target-index lookup establishing only the prepared address.
 
 The Rust compiler constructs the existing Sum/Product/Affine/Quantize/Slew/Latch/
 Threshold plans, selected outputs, marker events, stage starts and threshold
-events. Authored input order, legacy host node order, event-category ordering,
+events. Authored input order, stable dependency order, event-category ordering,
 stream-key identities, exact frame delays and threshold frame offsets are
-retained. Host order is validated against actual dependencies rather than
-replaced with another valid topological order. Existing internal native indexed
+retained. Existing internal native indexed
 plan/profile checks remain; configuration uses a prepared copy and replaces the
 bank only after all checks pass. Callback execution and snapshots are unchanged.
 

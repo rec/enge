@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from test_live import native_oscillator_runtime
 from test_synth import check_audio
+from ufor.envelfo import Patch
 
 from enge import _native
 
@@ -58,32 +59,33 @@ def test_follower_requirements_cannot_become_an_executable_bank() -> None:
         _native.prepare_modulation(48000, context, [], [])
 
 
-def test_patch_preparation_retains_the_host_layout_and_rejects_invalid_orders() -> None:
+def test_patch_preparation_matches_authoring_order_and_rejects_cycles() -> None:
     bank = generator_bank()
+    documents = patch_documents()
     nodes, mappings = bank.configure_patches(
-        binding_context(), patch_documents(), SLOTS, TARGETS, ORDERS
+        binding_context(), documents, SLOTS, TARGETS
     )
-    assert nodes == [(("gesture", "first"), 0), (("gesture", "second"), 1)]
+    parent = Patch.model_validate_json(documents[0][1])
+    assert [name for (_, name), _ in nodes] == parent.signal_order[1:]
+    assert nodes == [(("gesture", "second"), 0), (("gesture", "first"), 1)]
     assert mappings == [(0, [(-1.0, 0.25), (1.0, 0.75)])]
-    with pytest.raises(ValueError, match="dependencies"):
-        bank.configure_patches(
-            binding_context(),
-            patch_documents(),
-            SLOTS,
-            TARGETS,
-            [("gesture", ["first", "clock", "second"])],
-        )
+    cyclic = json.loads(documents[0][1])
+    cyclic["envelfos"]["first"]["input"] = "second"
+    cyclic["envelfos"]["second"]["input"] = "first"
+    documents[0] = ("gesture", json.dumps(cyclic))
+    with pytest.raises(ValueError, match="cycle"):
+        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
 
 
 def test_patch_budget_combines_declarations_and_host_metadata() -> None:
     bank = generator_bank()
     # Eight context records, nine generator records and six layout references.
     bank.configure_patches(
-        binding_context(), patch_documents(), SLOTS, TARGETS, ORDERS, max_records=23
+        binding_context(), patch_documents(), SLOTS, TARGETS, max_records=23
     )
     with pytest.raises(ValueError):
         bank.configure_patches(
-            binding_context(), patch_documents(), SLOTS, TARGETS, ORDERS, max_records=22
+            binding_context(), patch_documents(), SLOTS, TARGETS, max_records=22
         )
     documents = patch_documents()
     documents.append(
@@ -95,9 +97,9 @@ def test_patch_budget_combines_declarations_and_host_metadata() -> None:
         )
     )
     with pytest.raises(ValueError):
-        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS, ORDERS)
+        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
     bank.configure_patches(
-        binding_context(), documents, SLOTS, TARGETS, ORDERS, max_records=10024
+        binding_context(), documents, SLOTS, TARGETS, max_records=10024
     )
 
 
@@ -109,16 +111,16 @@ def test_patch_budget_override_reaches_embedded_modulation() -> None:
     context = json.dumps(context)
     bank = generator_bank()
     with pytest.raises(ValueError):
-        bank.configure_patches(context, patch_documents(), SLOTS, TARGETS, ORDERS)
+        bank.configure_patches(context, patch_documents(), SLOTS, TARGETS)
     bank.configure_patches(
-        context, patch_documents(), SLOTS, TARGETS, ORDERS, max_records=10022
+        context, patch_documents(), SLOTS, TARGETS, max_records=10022
     )
 
 
 def test_failed_patch_configuration_preserves_the_previous_bank(tmp_path: Path) -> None:
     bank = generator_bank(instrument=True)
     _, mappings = bank.configure_patches(
-        binding_context(), patch_documents(), SLOTS, TARGETS, ORDERS
+        binding_context(), patch_documents(), SLOTS, TARGETS
     )
     documents = patch_documents()
     parent = json.loads(documents[0][1])
@@ -135,7 +137,7 @@ def test_failed_patch_configuration_preserves_the_previous_bank(tmp_path: Path) 
     # The declared marker source is voice-scoped; this bank's actual slot is an
     # instrument LFO. Native event-profile checks must reject it without mutation.
     with pytest.raises(ValueError, match="Patch event connections"):
-        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS, ORDERS)
+        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
     runtime = native_oscillator_runtime(bank)
     runtime.set_route_maps(1, [(0, [(-1.0, -1.0), (1.0, 1.0)])])
     runtime.set_route_maps(4, mappings)
@@ -228,4 +230,3 @@ def generator_bank(instrument: bool = False) -> _native.GeneratorBank:
 
 SLOTS = ([("patch-gesture-clock", 0)], [], [])
 TARGETS = [("processing", "amplitude", 0)]
-ORDERS = [("gesture", ["clock", "first", "second"])]
