@@ -545,6 +545,9 @@ class PreparedMidiBindings:
         self, channel: int, controller: int, value: int
     ) -> tuple[str, str, float] | None: ...
     def pitch_bend(self, channel: int, value: int) -> tuple[str, str, float] | None: ...
+    def channel_pressure(
+        self, channel: int, value: int
+    ) -> tuple[str, str, float] | None: ...
 
 def materialize_instrument(
     selector: str,

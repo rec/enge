@@ -257,6 +257,38 @@ def test_controls_use_declared_ranges_and_explicit_bend_center(
         assert event.value == v / 127
 
 
+def test_channel_pressure_uses_the_bound_part_control(
+    binding: performance_binding.PerformanceBindingScore,
+    instrument: SynthInstrumentScore,
+) -> None:
+    raw = binding.model_dump()
+    raw["body"]["midi"][0]["channel_pressure"] = "expression"
+    converter = MidiConverter(
+        source="keys",
+        binding=performance_binding.PerformanceBindingScore.model_validate(raw),
+        instrument=instrument,
+    )
+    assert (
+        converter.feed(
+            messages.ChannelPressure(channel=16, pressure=127), tick=0, ordinal=0
+        )
+        == []
+    )
+    for ordinal, value in enumerate((0, 64, 127, 0), start=1):
+        assert converter.feed(
+            messages.ChannelPressure(channel=1, pressure=value), tick=0, ordinal=ordinal
+        ) == [
+            events.ControlChange(
+                tick=0,
+                ordinal=ordinal,
+                part="main",
+                scope="part",
+                control="expression",
+                value=value / 127,
+            )
+        ]
+
+
 def test_unmapped_messages_have_no_implicit_musical_effect(
     converter: MidiConverter, binding: performance_binding.PerformanceBindingScore
 ) -> None:

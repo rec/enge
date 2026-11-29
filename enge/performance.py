@@ -128,14 +128,18 @@ class MidiConverter:
         channel = message.channel
         if channel is None:
             self._fail("MIDI converter requires a channel on channel messages")
-        if isinstance(message, messages.ControlChange | messages.PitchBend):
-            mapped = (
-                self._bindings.control_change(
+        if isinstance(
+            message,
+            messages.ControlChange | messages.PitchBend | messages.ChannelPressure,
+        ):
+            if isinstance(message, messages.ControlChange):
+                mapped = self._bindings.control_change(
                     channel, message.controller, message.value
                 )
-                if isinstance(message, messages.ControlChange)
-                else self._bindings.pitch_bend(channel, message.value)
-            )
+            elif isinstance(message, messages.PitchBend):
+                mapped = self._bindings.pitch_bend(channel, message.value)
+            else:
+                mapped = self._bindings.channel_pressure(channel, message.pressure)
             if mapped is None:
                 return []
             part, control, value = mapped
@@ -221,7 +225,6 @@ def converter_parts(converters: list[MidiConverter]) -> list[str]:
 
 _IGNORED_CHANNEL_MESSAGES = (
     messages.PolyPressure,
-    messages.ChannelPressure,
     messages.ProgramChange,
 )
 
@@ -230,6 +233,7 @@ _PERFORMANCE_MESSAGES = (
     messages.NoteOff,
     messages.ControlChange,
     messages.PitchBend,
+    messages.ChannelPressure,
 )
 
 _CHANNEL_MESSAGES = (*_PERFORMANCE_MESSAGES, *_IGNORED_CHANNEL_MESSAGES)

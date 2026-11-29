@@ -438,6 +438,10 @@ impl PreparedMidiBindings {
     fn pitch_bend(&self, channel: u8, value: i16) -> PyResult<Option<(&str, &str, f64)>> {
         control_value(self.0.pitch_bend(channel, value))
     }
+
+    fn channel_pressure(&self, channel: u8, value: u8) -> PyResult<Option<(&str, &str, f64)>> {
+        control_value(self.0.channel_pressure(channel, value))
+    }
 }
 
 fn control_value(
