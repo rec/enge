@@ -3,7 +3,7 @@
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt, PyList};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyList};
 use ufor::codec::{self, Format};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
@@ -21,25 +21,12 @@ use crate::score_library::{self, LibrarySource};
 
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
-#[pyfunction(signature = (model, patch, additional=None))]
-pub(crate) fn yamaha_patch_diagnostic(
-    model: &str,
-    patch: &[u8],
-    additional: Option<&[u8]>,
-) -> PyResult<Option<String>> {
-    let patch = match (model, additional) {
-        ("dx7", None) => Patch::dx7(patch),
-        ("tx81z", Some(additional)) => Patch::tx81z(patch, additional),
-        _ => {
-            return Err(PyValueError::new_err(
-                "Yamaha edit buffers do not match the model",
-            ));
-        }
-    };
-    Ok(match patch {
+#[pyfunction]
+pub(crate) fn tx81z_patch_diagnostic(patch: &[u8], additional: &[u8]) -> Option<String> {
+    match Patch::tx81z(patch, additional) {
         Ok(patch) => patch.parameter_diagnostic(),
         Err(error) => Some(error.to_string()),
-    })
+    }
 }
 
 type PreparedWt11<'py> = (
@@ -58,6 +45,62 @@ pub(crate) fn prepare_dx7_globals<'py>(
     let voice = Dx7Voice::new(patch).map_err(|error| PyValueError::new_err(error.to_string()))?;
     let parameters = voice.global_parameters().map_err(PyValueError::new_err)?;
     PyList::new(py, parameters)
+}
+
+#[pyfunction]
+pub(crate) fn prepare_dx7_operators<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let voice = Dx7Voice::new(patch).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let operators = voice.operators().map_err(PyValueError::new_err)?;
+    if operators.iter().any(|operator| {
+        operator
+            .rates
+            .iter()
+            .chain(&operator.levels)
+            .any(|&value| value > 99)
+    }) {
+        return Err(PyValueError::new_err(
+            "DX7 envelope rates and levels must be from 0 through 99",
+        ));
+    }
+    operators
+        .into_iter()
+        .map(|operator| {
+            let values = PyDict::new(py);
+            values.set_item("number", operator.number)?;
+            values.set_item("rates", PyList::new(py, operator.rates)?)?;
+            values.set_item("levels", PyList::new(py, operator.levels)?)?;
+            values.set_item("breakpoint", operator.breakpoint)?;
+            values.set_item("left_depth", operator.left_depth)?;
+            values.set_item("right_depth", operator.right_depth)?;
+            values.set_item("left_curve", operator.left_curve)?;
+            values.set_item("right_curve", operator.right_curve)?;
+            values.set_item("rate_scaling", operator.rate_scaling)?;
+            values.set_item(
+                "amplitude_modulation_sensitivity",
+                operator.amplitude_modulation_sensitivity,
+            )?;
+            values.set_item(
+                "key_velocity_sensitivity",
+                operator.key_velocity_sensitivity,
+            )?;
+            values.set_item("output_level", operator.output_level)?;
+            values.set_item(
+                "frequency_mode",
+                if operator.fixed_frequency {
+                    "fixed"
+                } else {
+                    "ratio"
+                },
+            )?;
+            values.set_item("coarse", operator.coarse)?;
+            values.set_item("fine", operator.fine)?;
+            values.set_item("detune", operator.detune)?;
+            Ok(values)
+        })
+        .collect()
 }
 
 #[pyfunction]

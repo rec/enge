@@ -8,7 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from ufor import tx81z, wt11
 from ufor.dx7 import DX7Operator, DX7Voice
 
-from ._native import prepare_dx7_globals, prepare_wt11_patch, yamaha_patch_diagnostic
+from ._native import (
+    prepare_dx7_globals,
+    prepare_dx7_operators,
+    prepare_wt11_patch,
+    tx81z_patch_diagnostic,
+)
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
 
@@ -199,7 +204,7 @@ class TX81ZRenderer:
         start_frame: int = 0,
     ) -> None:
         if (
-            diagnostic := yamaha_patch_diagnostic("tx81z", voice.data, additional.data)
+            diagnostic := tx81z_patch_diagnostic(voice.data, additional.data)
         ) is not None:
             raise EngineError(diagnostic)
         for i in range(4):
@@ -927,10 +932,11 @@ class DX7Renderer:
         pitch_hz: float | None = None,
         initial_phases: list[float] | None = None,
     ) -> None:
-        if (diagnostic := yamaha_patch_diagnostic("dx7", voice.data)) is not None:
-            raise EngineError(diagnostic)
-        if any(v > 99 for o in voice.operators for v in (*o.rates, *o.levels)):
-            raise EngineError("DX7 envelope rates and levels must be from 0 through 99")
+        try:
+            operator_data = prepare_dx7_operators(voice.data)
+        except ValueError as error:
+            raise EngineError(str(error)) from error
+        operators = [DX7Operator.model_validate(o) for o in operator_data]
         parameters = dx7_global_parameters(voice)
         if not 0 <= note <= 127:
             raise EngineError("DX7 note must be from 0 through 127")
@@ -975,18 +981,21 @@ class DX7Renderer:
         )
         self.amplitude_modulation_sensitivities = [
             _DX7_AMPLITUDE_SENSITIVITIES[o.amplitude_modulation_sensitivity]
-            for o in voice.operators
+            for o in operators
         ]
         self.envelopes = [
             DX7Envelope.start(o, sounding_note, velocity, sample_rate)
-            for o in voice.operators
+            for o in operators
         ]
         self.frequencies = np.array(
-            [_operator_frequency(o, sounding_note) for o in voice.operators]
+            [_operator_frequency(o, sounding_note) for o in operators]
+        )
+        self._fixed_frequency = tuple(
+            o.frequency_mode.value == "fixed" for o in operators
         )
         if pitch_hz is not None:
-            for i, operator in enumerate(voice.operators):
-                if operator.frequency_mode.value == "ratio":
+            for i, fixed in enumerate(self._fixed_frequency):
+                if not fixed:
                     self.frequencies[i] *= pitch_hz / (440 * 2 ** ((note - 69) / 12))
         if initial_phases is not None and (
             len(initial_phases) != 6
@@ -1129,8 +1138,8 @@ class DX7Renderer:
             self.feedback[0] = self.feedback[1]
             self.feedback[1] = values[feedback_source]
             steps = self.frequencies * pitch_ratio / self.sample_rate
-            for i, operator in enumerate(self.voice.operators):
-                if operator.frequency_mode.value == "fixed":
+            for i, fixed in enumerate(self._fixed_frequency):
+                if fixed:
                     steps[i] = self.frequencies[i] / self.sample_rate
                 elif tuning is not None:
                     steps[i] *= tuning[frame]

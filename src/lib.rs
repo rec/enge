@@ -217,11 +217,15 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<performance::MidiFileClock>()?;
     module.add_class::<performance::PreparedOscillator>()?;
     module.add_function(wrap_pyfunction!(
-        performance::yamaha_patch_diagnostic,
+        performance::tx81z_patch_diagnostic,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_wt11_patch, module)?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_dx7_globals, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        performance::prepare_dx7_operators,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(performance::oscillator_phase, module)?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_hold_frames, module)?)?;
     module.add_function(wrap_pyfunction!(performance::tuned_frequencies, module)?)?;
