@@ -5,10 +5,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 use ufor::arpeggiator_capture::SourceNote;
 use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
@@ -19,6 +16,7 @@ use ufor::samples::controls::ControlDeclaration;
 use ufor::samples::crossfade::{ControlScope, Crossfade};
 use ufor::samples::cursor::{Cursor, CursorState};
 use ufor::samples::playback::{Mapping, ResolvedSlotPlayback, onset_gain};
+use ufor::samples::regions::{self, Tail};
 use ufor::samples::slots::PreparedSlots;
 use ufor::samples::trace;
 use ufor::score::Score;
@@ -37,91 +35,29 @@ pub(crate) fn prepare_sample_regions(
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
     let phrase = codec::parse_captured_phrase(document, Format::Json, limits).map_err(invalid)?;
-    if phrase.timebase().rate().integer_hz().is_none()
-        || channels.is_empty()
-        || channels.iter().collect::<BTreeSet<_>>().len() != channels.len()
-    {
-        return Err(PyValueError::new_err(
-            "region playback requires an integer rate and selected channels",
-        ));
-    }
-    if seam_fade_frames < 0 {
-        return Err(PyValueError::new_err(
-            "seam fade frames must be nonnegative",
-        ));
-    }
     let selected: Vec<SourceNote> =
         serde_json::from_value(codec::parse_value(selected, Format::Json).map_err(invalid)?)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    if selected.len() > max_records {
-        return Err(PyValueError::new_err(
-            "selected region count exceeds preparation limit",
-        ));
-    }
-    let known: BTreeMap<_, _> = phrase
-        .notes()
-        .iter()
-        .map(|note| (&note.note_id, note))
-        .collect();
-    let mut runs: Vec<(String, String, i64, i64)> = Vec::new();
-    for note in selected {
-        let region = note
-            .region
-            .as_ref()
-            .filter(|_| known.get(&note.note_id) == Some(&&note))
-            .ok_or_else(|| PyValueError::new_err("region note must belong to the source phrase"))?;
-        if region.loop_settings().is_some() {
-            return Err(PyValueError::new_err(
-                "looped regions require a playback policy",
-            ));
-        }
-        let start = region.start_frame();
-        let end = if gate {
-            note.gate_end_tick
-        } else {
-            region.end_frame()
-        };
-        if !(start < end && end <= region.end_frame()) {
-            return Err(PyValueError::new_err(
-                "sample gate must end within its region",
-            ));
-        }
-        let asset = region.asset().as_str();
-        let width = decoded_shapes
-            .get(asset)
-            .and_then(|shape| shape.get(1).copied());
-        if !width.is_some_and(|width| {
-            channels
-                .iter()
-                .all(|&channel| usize::try_from(channel).is_ok_and(|channel| channel < width))
-        }) {
-            return Err(PyValueError::new_err(
-                "region asset or channel is unavailable",
-            ));
-        }
-        if let Some(last) = runs
-            .last_mut()
-            .filter(|run| run.1 == asset && run.3 == start)
-        {
-            last.3 = end;
-        } else {
-            runs.push((
-                region.name().as_str().to_owned(),
-                asset.to_owned(),
-                start,
-                end,
-            ));
-        }
-    }
-    if runs
-        .windows(2)
-        .any(|pair| seam_fade_frames > (pair[0].3 - pair[0].2).min(pair[1].3 - pair[1].2))
-    {
-        return Err(PyValueError::new_err(
-            "seam fade exceeds an adjacent region run",
-        ));
-    }
-    Ok(runs)
+    Ok(regions::prepare(
+        &phrase,
+        &selected,
+        &decoded_shapes,
+        &channels,
+        seam_fade_frames,
+        if gate { Tail::Gate } else { Tail::Whole },
+        limits,
+    )
+    .map_err(invalid)?
+    .into_iter()
+    .map(|run| {
+        (
+            run.name.as_str().to_owned(),
+            run.asset.as_str().to_owned(),
+            run.start_frame,
+            run.end_frame,
+        )
+    })
+    .collect())
 }
 
 #[pyfunction]

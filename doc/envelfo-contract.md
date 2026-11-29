@@ -253,6 +253,8 @@ inside 2,227 successful and one failed callback. The generated report is
 
 The offline native sampler and the live sampler share a prepared traversal
 from Rust uFor's authored slice, loop and resolved playback declarations.
+Captured-note region playback also uses Rust uFor for run preparation,
+including gate trimming and contiguous region merging.
 Sampler preparation uses Rust uFor to resolve the output and native asset
 timebases, check slice extents, and match the decoded array shapes to the
 referenced assets. The asset inventory budget defaults to 10,000 records and
