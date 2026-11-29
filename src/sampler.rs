@@ -14,6 +14,7 @@ use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
 use ufor::identifier::Identifier;
 use ufor::number::Rational;
+use ufor::samples::assets::SlotMix;
 use ufor::samples::controls::ControlDeclaration;
 use ufor::samples::crossfade::{ControlScope, Crossfade};
 use ufor::samples::cursor::{Cursor, CursorState};
@@ -141,7 +142,18 @@ pub(crate) fn prepare_sampler(
         .inventory()
         .integer_rates(&decoded_shapes)
         .map_err(invalid)?;
-    Ok((output, rates, PreparedSampleSlots(score.into_slots())))
+    let mixes = score.prepare_slot_mixes().map_err(invalid)?;
+    Ok((
+        output,
+        rates,
+        PreparedSampleSlots {
+            slots: score.into_slots(),
+            mixes: mixes
+                .into_iter()
+                .map(|(name, mix)| (name.into(), mix))
+                .collect(),
+        },
+    ))
 }
 
 #[pyfunction]
@@ -251,12 +263,17 @@ impl SampleBuffer {
 }
 
 #[pyclass(frozen)]
-pub(crate) struct PreparedSampleSlots(Arc<PreparedSlots>);
+pub(crate) struct PreparedSampleSlots {
+    slots: Arc<PreparedSlots>,
+    mixes: BTreeMap<String, SlotMix>,
+}
+
+type PreparedMix = (Vec<Vec<f64>>, Vec<[f64; 5]>);
 
 #[pymethods]
 impl PreparedSampleSlots {
     fn resolved_settings(&self) -> PyResult<BTreeMap<&str, String>> {
-        self.0
+        self.slots
             .settings()
             .iter()
             .map(|(name, settings)| {
@@ -268,10 +285,23 @@ impl PreparedSampleSlots {
     }
 
     fn playback(&self, slot: &str) -> PyResult<PreparedSlotPlayback> {
-        self.0
+        self.slots
             .playback(slot)
             .map(PreparedSlotPlayback)
             .ok_or_else(|| PyValueError::new_err(format!("Unknown sample slot: {slot}")))
+    }
+
+    fn mix(&self, slot: &str) -> PyResult<PreparedMix> {
+        let mix = self
+            .mixes
+            .get(slot)
+            .ok_or_else(|| PyValueError::new_err(format!("Unknown sample slot: {slot}")))?;
+        let bands = mix
+            .equalizer
+            .iter()
+            .map(|band| [band.b0, band.b1, band.b2, band.a1, band.a2])
+            .collect();
+        Ok((mix.routes.clone(), bands))
     }
 }
 

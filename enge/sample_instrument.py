@@ -27,7 +27,6 @@ from . import (
     _native,
     control,
     filters,
-    native,
     sampler,
     synth,
 )
@@ -164,7 +163,6 @@ def prepare(
         )
     except ValueError as error:
         raise synth.EngineError(str(error)) from error
-    assets = {a.name: a for a in score.assets}
     slices = {s.name: s for s in score.body.slices}
     decoded: dict[str, np.ndarray] = {}
     digests: dict[str, str] = {}
@@ -182,40 +180,23 @@ def prepare(
         }
     )
     _validate_settings(score.body.settings)
-    filters.parameters(score.body.settings.processing.filters, sample_rate, 1)
     samples: dict[str, sampler.PreparedSample] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
     settings: dict[str, processing.SoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
     resolved_slots = _resolve_slots(prepared_slots)
-    instrument_processing = score.body.settings.processing
-    common_bands = [
-        b.biquad_coefficients(sample_rate) for b in instrument_processing.equalizer
-    ]
     for slot in score.body.slots:
         settings[slot.name] = synth.expand_patch_outputs(
             resolved_slots[slot.name].settings
         )
         _validate_settings(settings[slot.name])
-        filters.parameters(settings[slot.name].processing.filters, sample_rate, 1)
         selection = slices[slot.slice]
-        source_channels = assets[selection.asset].audio.channels
-        slot_processing = settings[slot.name].processing
+        routes[slot.name], bands = prepared_slots.mix(slot.name)
         equalizer[slot.name] = [
-            *(b.biquad_coefficients(sample_rate) for b in slot_processing.equalizer),
-            *common_bands,
+            processing.BiquadCoefficients(b0=b0, b1=b1, b2=b2, a1=a1, a2=a2)
+            for b0, b1, b2, a1, a2 in bands
         ]
-        routes[slot.name] = native.channel_routes(
-            source_channels,
-            output.channels,
-            slot.channels,
-            (
-                score.body.pan_law,
-                instrument_processing.pan + slot_processing.pan,
-                instrument_processing.stereo_balance + slot_processing.stereo_balance,
-            ),
-        )
         traversal = prepared_slots.playback(slot.name)
         slot_playback[slot.name] = traversal
         resolved, additional_plays, end_fade_seconds = traversal.resolved()

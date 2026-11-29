@@ -364,6 +364,10 @@ advances cycle, random, and shuffle take-selection partitions, resolves
 seeded variation, and manages trigger and voice lifecycle. Native MIDI
 rendering uses the returned actions and snapshot. The offline and live
 samplers consume the same action format.
+
+Sampler render preparation checks static filter defaults and prepares channel
+matrices and EQ coefficients from the decoded score in Rust uFor. The EQ
+cascade applies slot bands before instrument bands at the output sample rate.
 Sampler eligibility passed 691 focused macOS tests with zero heap operations
 inside 7,383 successful and seven failed callbacks. The generated report is
 `build/rust-ufor-sample-eligibility-audit.xml`.
