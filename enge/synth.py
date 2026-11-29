@@ -1963,8 +1963,14 @@ class PersistentSynth:
         self.action_capacity = action_capacity
         self.context_capacity = context_capacity
         self._action_buffer = np.empty((action_capacity, 6), dtype=np.float64)
+        authored = definition.source_instrument
         prepared = _persistent_modulation(
-            definition.sample_rate, definition.instrument.controls, template
+            definition.sample_rate,
+            definition.instrument.controls,
+            authored.voices[0] if authored is not None else template,
+            patch_binding_order=[b.name for b in template.bindings]
+            if authored is not None
+            else None,
         )
         (
             controls,
@@ -2843,6 +2849,7 @@ def _persistent_modulation(
     *,
     fm: _native.PreparedFm | None = None,
     effect_graph: _native.PreparedEffectGraph | None = None,
+    patch_binding_order: list[str] | None = None,
     additional_targets: list[tuple[str, str]] | None = None,
 ) -> PersistentModulation:
     if source_parameters is None and effect_graph is not None:
@@ -2904,6 +2911,7 @@ def _persistent_modulation(
         ),
         fm=fm,
         effect_graph=effect_graph,
+        patch_binding_order=patch_binding_order,
     )
 
 

@@ -294,6 +294,10 @@ children with no modulation route. It resolves selected signal outputs through
 both Patch bindings and direct child bindings created during expansion.
 The Python graph and native compiler resolve Patch event endpoints through
 uFor, preserving full local port names such as `stage.done`.
+Persistent oscillator synth preparation expands the authored Patch declarations
+in Rust. This materializes literal children, substitutes direct output
+bindings, and rewires exported events and internal cues before compiling the
+bank. It uses the existing prepared binding order for the native slot layout.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 
@@ -337,7 +341,8 @@ dependency commit `4b0bd5b` pins that implementation. No dependency package
 versions or Python pins change.
 
 `prepare_modulation(sample_rate, context, generators, targets, *, sound_settings=None,
-fm=None, effect_graph=None, max_records=10000)` compiles canonical declarations and separate host
+fm=None, effect_graph=None, patch_binding_order=None, max_records=10000)`
+compiles canonical declarations and separate host
 metadata into indexed tables and retains the declarations used to configure
 Patches. Source maps retain insertion order.
 Routes within each category retain `(source, route)` order. Control scopes,

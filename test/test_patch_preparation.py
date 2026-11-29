@@ -109,6 +109,21 @@ def test_route_free_patch_child_requires_a_signal_or_event_dependency(
             _native.prepare_modulation(48000, json.dumps(context), documents, targets)
 
 
+def test_authored_patch_expansion_keeps_prepared_generator_slot_order() -> None:
+    documents = patch_documents()
+    parent = json.loads(documents[0][1])
+    parent["envelfos"]["spare"] = json.loads(documents[1][1])
+    parent["event_outputs"] = {"pulse": "spare.pulse"}
+    prepared = _native.prepare_modulation(
+        48000,
+        binding_context(),
+        [("gesture", json.dumps(parent))],
+        [(n, p, i, 1, 0, 2) for n, p, i in TARGETS],
+        patch_binding_order=["shape", "patch-gesture-spare", "patch-gesture-clock"],
+    )
+    assert prepared[9] == {"patch-gesture-spare": 0, "patch-gesture-clock": 1}
+
+
 def test_patch_budget_combines_declarations_and_host_metadata() -> None:
     bank = generator_bank()
     # Eight context records, nine generator records and six layout references.

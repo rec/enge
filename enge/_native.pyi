@@ -57,6 +57,7 @@ def prepare_modulation(
     sound_settings: str | None = None,
     fm: PreparedFm | None = None,
     effect_graph: PreparedEffectGraph | None = None,
+    patch_binding_order: list[str] | None = None,
     max_records: int = 10000,
 ) -> tuple[
     np.ndarray,

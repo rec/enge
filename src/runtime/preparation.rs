@@ -3,6 +3,7 @@ pub(crate) mod bindings;
 pub(crate) mod fm;
 pub(crate) mod modulation;
 pub(crate) mod patch;
+mod patch_expansion;
 
 use super::{LfoDefinition, NamedEnvelopeDefinition, StagedEnvelfoDefinition, core_error};
 use crate::amplitude::{Amplitude, frame_time};

@@ -39,7 +39,7 @@ type StageConnection = (
 /// Resolve authored defaults before applying renderer profile bounds and indices.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, fm=None, effect_graph=None, max_records=10000))]
+#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, fm=None, effect_graph=None, patch_binding_order=None, max_records=10000))]
 pub(crate) fn prepare_modulation(
     py: Python<'_>,
     sample_rate: f64,
@@ -49,6 +49,7 @@ pub(crate) fn prepare_modulation(
     sound_settings: Option<&str>,
     fm: Option<&PreparedFm>,
     effect_graph: Option<&PreparedEffectGraph>,
+    patch_binding_order: Option<Vec<String>>,
     max_records: usize,
 ) -> PyResult<Py<PyTuple>> {
     let rate = frame_time(sample_rate)?;
@@ -129,6 +130,7 @@ pub(crate) fn prepare_modulation(
         &generators,
         remaining,
         effect_graph.map(PreparedEffectGraph::modulation),
+        patch_binding_order.as_deref(),
     )?;
     let metadata = if effect_graph.is_some() {
         targets.extend(declarations.modulation.parameters().iter().enumerate().map(
@@ -637,7 +639,13 @@ impl Prepared {
                     self.limits,
                 )
                 .map_err(invalid)?,
-                documents[binding.reference().as_str()].chars().count(),
+                match documents.get(binding.reference().as_str()) {
+                    Some(text) => text.chars().count(),
+                    None => codec::generator_text(generator, Format::Json)
+                        .map_err(invalid)?
+                        .chars()
+                        .count(),
+                },
             )),
         };
         self.records = self

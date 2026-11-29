@@ -27,6 +27,7 @@ impl Context {
         documents: &[(String, String)],
         maximum: usize,
         effect: Option<&Modulation>,
+        patch_binding_order: Option<&[String]>,
     ) -> PyResult<Self> {
         let limits = PreparationLimits::new(maximum).map_err(invalid)?;
         let characters = documents
@@ -102,12 +103,30 @@ impl Context {
                 return Err(invalid("Duplicate generator declaration"));
             }
         }
+        let mut context = Self {
+            modulation,
+            bindings,
+            connections,
+            generators,
+            order,
+            controls,
+            records,
+        };
+        context.validate(limits)?;
+        if let Some(binding_order) = patch_binding_order {
+            super::patch_expansion::expand(&mut context, binding_order, maximum)?;
+            context.validate(limits)?;
+        }
+        Ok(context)
+    }
+
+    fn validate(&self, limits: PreparationLimits) -> PyResult<()> {
         let checks = ufor::samples::bindings::validate_generator_bindings(
-            &modulation,
-            &bindings,
-            &controls,
-            &generators,
-            &connections,
+            &self.modulation,
+            &self.bindings,
+            &self.controls,
+            &self.generators,
+            &self.connections,
             limits,
         )
         .map_err(invalid)?;
@@ -116,17 +135,7 @@ impl Context {
                 "Unresolved generator, follower or event requirements",
             ));
         }
-        // Actual processor capabilities and target domains remain checked by the
-        // Python settings/host profile, not by this partial shared validator.
-        Ok(Self {
-            modulation,
-            bindings,
-            connections,
-            generators,
-            order,
-            controls,
-            records,
-        })
+        Ok(())
     }
 }
 
