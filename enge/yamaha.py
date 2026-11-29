@@ -1,5 +1,6 @@
 """Dedicated compatible renderers for Yamaha's rate-and-level FM voices."""
 
+from functools import lru_cache
 from math import exp, isfinite, log2, pi, sin
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from ._native import (
     prepare_dx7_globals,
     prepare_dx7_operators,
     prepare_tx81z_additional_globals,
+    prepare_tx81z_algorithm,
     prepare_tx81z_globals,
     prepare_tx81z_operators,
     prepare_wt11_patch,
@@ -328,6 +330,8 @@ class TX81ZRenderer:
             ]
         )
         self.waveforms = [a.waveform for _, a in self._patch_operators]
+        _, _, carriers, _ = _tx81z_algorithm(voice.algorithm)
+        self._carrier_mask = np.array([i in carriers for i in range(4)])
         self.operators = TX81ZState()
 
     def render(
@@ -490,10 +494,9 @@ class TX81ZRenderer:
             )
             # Provisional FC range mapping onto measured master-volume TL.
             volume = 127 - (127 - cc) * amount // 99
-            carriers = np.array(
-                [i in _TX_ALGORITHMS[self.voice.algorithm - 1][1] for i in range(1, 5)]
+            attenuation_tl = (
+                np.asarray(_TX_VOLUME_ATTENUATION)[volume, None] * self._carrier_mask
             )
-            attenuation_tl = np.asarray(_TX_VOLUME_ATTENUATION)[volume, None] * carriers
             levels = np.maximum(
                 2 ** (-127 / 8), levels * 2 ** (-attenuation_tl.astype(float) / 8)
             )
@@ -1259,7 +1262,8 @@ def tx81z_output_gain(
     attenuation += _TX_LEVEL_SCALING[operator.level_scaling][column]
     if sensitivity := operator.key_velocity_sensitivity:
         attenuation += _TX_VELOCITY_ATTENUATION[velocity][sensitivity - 1]
-    if operator.number in _TX_ALGORITHMS[algorithm - 1][1]:
+    _, _, carriers, _ = _tx81z_algorithm(algorithm)
+    if operator.number - 1 in carriers:
         attenuation += _TX_CARRIER_ATTENUATION[algorithm - 1]
     return 2 ** (-min(127, attenuation) / 8)
 
@@ -1403,6 +1407,11 @@ def _tx81z_modulation_ticks(
     )
 
 
+@lru_cache(maxsize=8)
+def _tx81z_algorithm(number: int) -> tuple[list[int], list[list[int]], list[int], int]:
+    return prepare_tx81z_algorithm(number)
+
+
 def _tx81z_operator_rows(
     algorithm: int,
     waveforms: list[int],
@@ -1425,7 +1434,7 @@ def _tx81z_operator_rows(
         raise EngineError("TX81Z requires positive frequencies and gains in 0..1")
     if not len(steps):
         return np.empty((0, 1)), state.model_copy(deep=True)
-    edges, carriers = _TX_ALGORITHMS[algorithm - 1]
+    order, sources, carriers, feedback_operator = _tx81z_algorithm(algorithm)
     mask = 2**20 - 1
     boundaries = np.empty((len(steps) + 1, 4), dtype=np.int64)
     boundaries[0] = [p & mask for p in state.phases]
@@ -1438,17 +1447,17 @@ def _tx81z_operator_rows(
     output = np.empty((len(steps), 1))
     for frame in range(len(steps)):
         values = [0] * 4
-        for operator in (3, 2, 1, 0):
-            modulation = sum(values[s - 1] for s, d in edges if d - 1 == operator) >> 1
-            if operator == 3 and feedback:
+        for operator in order:
+            modulation = sum(values[i] for i in sources[operator]) >> 1
+            if operator == feedback_operator and feedback:
                 modulation += sum(history) >> (10 - feedback)
             values[operator] = tx81z_operator_output(
                 waveforms[operator],
                 (int(phases[frame, operator]) >> 10) + modulation,
                 int(attenuation[frame, operator]),
             )
-        output[frame, 0] = sum(values[c - 1] for c in carriers) / 8192
-        history = [history[1], values[3]]
+        output[frame, 0] = sum(values[i] for i in carriers) / 8192
+        history = [history[1], values[feedback_operator]]
     return output, TX81ZState(phases=boundaries[-1].tolist(), feedback=history)
 
 
@@ -1871,17 +1880,6 @@ _TX_OUTPUT_ATTENUATION = [
     82,
     81,
 ] + list(range(79, -1, -1))
-# TX81Z visible operator numbers; OP4 is the feedback operator in every graph.
-_TX_ALGORITHMS = [
-    ([(4, 3), (3, 2), (2, 1)], [1]),
-    ([(4, 2), (3, 2), (2, 1)], [1]),
-    ([(3, 2), (4, 1), (2, 1)], [1]),
-    ([(4, 3), (3, 1), (2, 1)], [1]),
-    ([(4, 3), (2, 1)], [1, 3]),
-    ([(4, 3), (4, 2), (4, 1)], [1, 2, 3]),
-    ([(4, 3)], [1, 2, 3]),
-    ([], [1, 2, 3, 4]),
-]
 # VCED coarse indices follow the displayed ratios, including 14.10 before 14.13.
 # Register synthesis quantizes these cent offsets to 1/64-semitone units.
 _TX_RATIO_COARSE = sorted(

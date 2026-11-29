@@ -235,6 +235,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        performance::prepare_tx81z_algorithm,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         performance::prepare_dx7_operators,
         module
     )?)?;

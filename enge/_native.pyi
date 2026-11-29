@@ -585,6 +585,9 @@ class Tx81zGlobals(TypedDict):
 
 def prepare_tx81z_globals(patch: bytes, wt11: bool) -> Tx81zGlobals: ...
 def prepare_tx81z_additional_globals(additional: bytes) -> tuple[int, int, int]: ...
+def prepare_tx81z_algorithm(
+    number: int,
+) -> tuple[list[int], list[list[int]], list[int], int]: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[

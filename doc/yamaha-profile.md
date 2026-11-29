@@ -28,6 +28,7 @@ the Rust decoder, in front-panel order. Rust supplies the selected algorithm's
 carrier, modulation, and delayed-feedback routing when enge prepares a note.
 TX81Z and WT11 use the Rust decoder for the paired voice and extension
 parameters consumed by the shared four-operator renderer.
+They also share Rust routing for the eight four-operator algorithms.
 The renderer and shared LFO clocks also use Rust to decode and validate
 global voice parameters.
 Instrument routing uses the decoded controller assignments, bend range, and
