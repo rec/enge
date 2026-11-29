@@ -250,6 +250,8 @@ holds its activation age. A transport-driven LFO follows host seeks.
 Native offline voice amplitude uses uFor's exact frame span preparation for
 forward playback. Enge supplies the resolved phase and retains voice release
 and retirement state.
+uFor resolves the elapsed seconds and duration scale from the playback anchor
+for both native forward paths.
 Forward offline modulation envelopes and active envelope stages share
 the same span planner. Their final level is held through the rest of the
 block, including at the end of a release.

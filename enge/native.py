@@ -110,7 +110,26 @@ def envelope_spans(
             ],
             dtype=np.float64,
         )
-    if position.paused or not position.rate:
+    if backend == "native" and not position.paused and position.rate:
+        prepared = _native.prepare_envelope_spans(
+            envelope.model_dump_json(),
+            (
+                runtime.segment_index,
+                runtime.start_value,
+                (
+                    position.at.as_integer_ratio(),
+                    position.coordinate.as_integer_ratio(),
+                    position.rate.as_integer_ratio(),
+                ),
+                runtime.phase == "release",
+            ),
+            start,
+            frames,
+            sample_rate,
+        )
+        if prepared is not None:
+            return prepared
+    if backend == "native" or position.paused or not position.rate:
         value = envelfo_at(envelope, state, Fraction(start, sample_rate))
         return np.array(
             [
@@ -156,19 +175,6 @@ def envelope_spans(
     elapsed = (
         position.coordinate * scale / speed + Fraction(start, sample_rate) - position.at
     )
-    if backend == "native":
-        return _native.prepare_envelope_spans(
-            envelope.model_dump_json(),
-            (
-                runtime.segment_index,
-                runtime.start_value,
-                elapsed.as_integer_ratio(),
-                speed.as_integer_ratio(),
-                runtime.phase == "release",
-            ),
-            frames,
-            sample_rate,
-        )
     scaled = [
         s.model_copy(update={"duration": s.duration / speed})
         if isinstance(s, Segment)

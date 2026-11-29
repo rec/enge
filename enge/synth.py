@@ -1651,9 +1651,32 @@ class ControlRenderer:
         if body.playback != PlaybackMode.once or position.coordinate < 0:
             return None
         release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
-        segments = body.release if release else body.segments
         if not frames:
             return np.empty(0)
+        if self.backend == "native":
+            prepared = _native.sample_modulation_envelope(
+                body.model_dump_json(),
+                (
+                    runtime.segment_index,
+                    initial,
+                    (
+                        position.at.as_integer_ratio(),
+                        position.coordinate.as_integer_ratio(),
+                        position.rate.as_integer_ratio(),
+                    ),
+                    release,
+                ),
+                start,
+                frames,
+                self.sample_rate,
+            )
+            if prepared is not None:
+                return prepared
+            return np.full(
+                frames,
+                envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
+            )
+        segments = body.release if release else body.segments
         indefinite = any(
             isinstance(s, IndefiniteSegment) for s in [*body.segments, *body.release]
         )
@@ -1670,19 +1693,6 @@ class ControlRenderer:
             + Fraction(start, self.sample_rate)
             - position.at
         )
-        if self.backend == "native":
-            return _native.sample_modulation_envelope(
-                body.model_dump_json(),
-                (
-                    index,
-                    initial,
-                    elapsed.as_integer_ratio(),
-                    speed.as_integer_ratio(),
-                    release,
-                ),
-                frames,
-                self.sample_rate,
-            )
         scaled = [
             s.model_copy(update={"duration": s.duration / speed})
             if isinstance(s, Segment)

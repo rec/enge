@@ -10,24 +10,28 @@ use engelfo::time::Time;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ufor::codec::{self, Format};
-use ufor::envelfo::{Body, PreparationLimits};
-use ufor::envelope::{frame_spans, modulation_frame_spans};
+use ufor::envelfo::{Body, EnvelopeSegment, PreparationLimits};
+use ufor::envelope::{FrameAnchor, frame_spans, modulation_frame_spans};
 use ufor::number::Rational;
 
-type SpanPosition = (usize, f64, (i64, i64), (i64, i64), bool);
+type Ratio = (i64, i64);
+type SpanPosition = (usize, f64, (Ratio, Ratio, Ratio), bool);
 
 #[pyfunction]
 pub(crate) fn prepare_envelope_spans<'py>(
     py: Python<'py>,
     document: &str,
     position: SpanPosition,
+    start: i64,
     frames: i64,
     sample_rate: i64,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let values = span_rows(document, position, frames, sample_rate, false)?;
+) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+    let Some(values) = span_rows(document, position, start, frames, sample_rate, false)? else {
+        return Ok(None);
+    };
     let result = Array2::from_shape_vec((values.len() / 8, 8), values)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Ok(result.into_pyarray(py))
+    Ok(Some(result.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -35,62 +39,83 @@ pub(crate) fn sample_modulation_envelope<'py>(
     py: Python<'py>,
     document: &str,
     position: SpanPosition,
+    start: i64,
     frames: i64,
     sample_rate: i64,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let values = span_rows(document, position, frames, sample_rate, true)?;
+) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+    let Some(values) = span_rows(document, position, start, frames, sample_rate, true)? else {
+        return Ok(None);
+    };
     let count = usize::try_from(frames)
         .map_err(|_| PyValueError::new_err("Invalid Envelope frame count"))?;
-    Ok(py
-        .detach(|| crate::envelope_amplitudes(&values, count))
-        .into_pyarray(py))
+    Ok(Some(
+        py.detach(|| crate::envelope_amplitudes(&values, count))
+            .into_pyarray(py),
+    ))
 }
 
 fn span_rows(
     document: &str,
     position: SpanPosition,
+    start: i64,
     frames: i64,
     sample_rate: i64,
     modulation: bool,
-) -> PyResult<Vec<f64>> {
+) -> PyResult<Option<Vec<f64>>> {
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
         .map_err(invalid)?;
     let Body::Envelope(envelope) = definition.body() else {
         return Err(PyValueError::new_err("Expected an Envelope definition"));
     };
-    let (index, initial, (elapsed_n, elapsed_d), (speed_n, speed_d), release) = position;
+    let (index, initial, (at, coordinate, rate), release) = position;
     let parts = if release {
         envelope.release()
     } else {
         envelope.segments()
     };
+    let indefinite = envelope
+        .segments()
+        .iter()
+        .chain(envelope.release())
+        .any(|part| matches!(part, EnvelopeSegment::Indefinite));
+    let index = if modulation && !indefinite { 0 } else { index };
     let parts = parts
         .get(index..)
         .ok_or_else(|| PyValueError::new_err("Invalid Envelope segment index"))?;
-    let elapsed = Rational::new(elapsed_n, elapsed_d).map_err(invalid)?;
-    let speed = Rational::new(speed_n, speed_d).map_err(invalid)?;
+    let ratio = |(n, d)| Rational::new(n, d).map_err(invalid);
+    let anchor = FrameAnchor {
+        at: ratio(at)?,
+        coordinate: ratio(coordinate)?,
+        rate: ratio(rate)?,
+    };
+    let first = Rational::new(start, sample_rate).map_err(invalid)?;
+    let Some((elapsed, speed)) = anchor.timing(parts, indefinite, first).map_err(invalid)? else {
+        return Ok(None);
+    };
     let spans = if modulation {
         modulation_frame_spans(initial, parts, elapsed, speed, frames, sample_rate)
     } else {
         frame_spans(initial, parts, elapsed, speed, frames, sample_rate, release)
     }
     .map_err(invalid)?;
-    Ok(spans
-        .into_iter()
-        .flat_map(|span| {
-            [
-                span.first as f64,
-                span.end as f64,
-                span.entry,
-                span.delta,
-                span.origin,
-                span.duration_frames,
-                0.0,
-                span.curve,
-            ]
-        })
-        .collect())
+    Ok(Some(
+        spans
+            .into_iter()
+            .flat_map(|span| {
+                [
+                    span.first as f64,
+                    span.end as f64,
+                    span.entry,
+                    span.delta,
+                    span.origin,
+                    span.duration_frames,
+                    0.0,
+                    span.curve,
+                ]
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Clone, PartialEq)]

@@ -427,16 +427,22 @@ def render_filters(
 ) -> tuple[np.ndarray, np.ndarray]: ...
 def prepare_envelope_spans(
     document: str,
-    position: tuple[int, float, tuple[int, int], tuple[int, int], bool],
+    position: tuple[
+        int, float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]], bool
+    ],
+    start: int,
     frames: int,
     sample_rate: int,
-) -> np.ndarray: ...
+) -> np.ndarray | None: ...
 def sample_modulation_envelope(
     document: str,
-    position: tuple[int, float, tuple[int, int], tuple[int, int], bool],
+    position: tuple[
+        int, float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]], bool
+    ],
+    start: int,
     frames: int,
     sample_rate: int,
-) -> np.ndarray: ...
+) -> np.ndarray | None: ...
 def render_lfo(
     document: str,
     position: tuple[
