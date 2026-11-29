@@ -1650,23 +1650,38 @@ class ControlRenderer:
         assert isinstance(body, Envelope)
         if body.playback != PlaybackMode.once or position.coordinate < 0:
             return None
-        segments = (
-            body.release
-            if isinstance(runtime, EnvelopeState) and runtime.phase == "release"
-            else body.segments
-        )
+        release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
+        segments = body.release if release else body.segments
         if not frames:
             return np.empty(0)
         indefinite = any(
             isinstance(s, IndefiniteSegment) for s in [*body.segments, *body.release]
         )
-        if indefinite:
-            segments = segments[runtime.segment_index :]
+        index = runtime.segment_index if indefinite else 0
+        segments = segments[index:]
         speed = position.rate if indefinite else position.rate * _duration(segments)
         if not speed:
             return np.full(
                 frames,
                 envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
+            )
+        elapsed = (
+            position.coordinate * (1 if indefinite else _duration(segments)) / speed
+            + Fraction(start, self.sample_rate)
+            - position.at
+        )
+        if self.backend == "native":
+            return _native.sample_modulation_envelope(
+                body.model_dump_json(),
+                (
+                    index,
+                    initial,
+                    elapsed.as_integer_ratio(),
+                    speed.as_integer_ratio(),
+                    release,
+                ),
+                frames,
+                self.sample_rate,
             )
         scaled = [
             s.model_copy(update={"duration": s.duration / speed})
@@ -1674,11 +1689,6 @@ class ControlRenderer:
             else s
             for s in segments
         ]
-        elapsed = (
-            position.coordinate * (1 if indefinite else _duration(segments)) / speed
-            + Fraction(start, self.sample_rate)
-            - position.at
-        )
         return _envelope_values(initial, scaled, elapsed, frames, self.sample_rate)
 
     def clear_cache(self) -> None:
