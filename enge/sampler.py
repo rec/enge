@@ -337,6 +337,7 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
         pitch_ratios: np.ndarray | None = None,
         gains: np.ndarray | None = None,
         filter_parameters: np.ndarray | None = None,
+        equalizer_coefficients: np.ndarray | None = None,
     ) -> np.ndarray:
         """Render source channels through the voice envelope and explicit routes.
 
@@ -390,6 +391,9 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
                     self.filter_states,
                     values,
                     self.definition.equalizer,
+                    None
+                    if equalizer_coefficients is None
+                    else equalizer_coefficients[:count],
                 ),
                 self.definition.filter_order == FilterOrder.after_amplitude,
             )
@@ -430,6 +434,11 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
                     values[:active],
                     self.definition.sample_rate,
                     equalizer=self.definition.equalizer,
+                    equalizer_coefficients=(
+                        None
+                        if equalizer_coefficients is None
+                        else equalizer_coefficients[:active]
+                    ),
                 )
             output[:count] = synth.route_samples(audio, self.definition.routes)
             if self.definition.filter_order == FilterOrder.before_amplitude:

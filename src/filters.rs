@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::f64::consts::PI;
 use ufor::codec::{self, Format};
-use ufor::samples::processing::ResonantFilter;
+use ufor::samples::processing::{EqualizerBand, ResonantFilter};
 
 pub type Inputs<'py> = (
     Vec<u8>,
@@ -106,7 +106,7 @@ pub struct FilterBank {
     resonant_stages: usize,
     pub states: Array3<f64>,
     values: Array3<f64>,
-    voice_equalizer: Vec<Option<[f64; 5]>>,
+    voice_equalizer: Vec<Option<([f64; 3], [f64; 5])>>,
     rate: f64,
 }
 
@@ -225,8 +225,10 @@ impl FilterBank {
         sources: &mut [f64],
     ) -> NativeResult<()> {
         for j in self.resonant_stages..self.responses.len() {
-            let [b0, b1, b2, a1, a2] = self.voice_equalizer[j - self.resonant_stages]
-                .unwrap_or_else(|| std::array::from_fn(|k| self.values[[values_frame, j, k]]));
+            let [b0, b1, b2, a1, a2] = self.voice_equalizer[j - self.resonant_stages].map_or_else(
+                || std::array::from_fn(|k| self.values[[values_frame, j, k]]),
+                |(_, c)| c,
+            );
             for (c, sample) in sources.iter_mut().enumerate() {
                 let input = *sample;
                 let output = b0 * input + self.states[[j, c, 0]];
@@ -248,24 +250,28 @@ impl FilterBank {
         self.voice_equalizer.fill(None);
     }
 
-    pub(crate) fn set_voice_eq(
+    pub(crate) fn update_equalizer(
         &mut self,
         band: usize,
-        coefficient: usize,
-        value: f64,
+        definition: &EqualizerBand,
+        inputs: [f64; 3],
     ) -> NativeResult<()> {
         let entry = self
             .voice_equalizer
             .get_mut(band)
             .ok_or(NativeError::Message("Unknown live EQ band"))?;
-        if coefficient >= 5 || !value.is_finite() {
-            return Err(NativeError::Message("Invalid live EQ coefficient"));
+        if entry.is_none_or(|(previous, _)| previous != inputs) {
+            let [frequency, gain, width] = inputs;
+            let c = definition
+                .biquad_coefficients_at(self.rate, frequency, gain, width)
+                .map_err(|_| NativeError::Message("Invalid live EQ parameters"))?;
+            *entry = Some((inputs, [c.b0, c.b1, c.b2, c.a1, c.a2]));
         }
-        let stage = band + self.resonant_stages;
-        let coefficients =
-            entry.get_or_insert_with(|| std::array::from_fn(|k| self.values[[0, stage, k]]));
-        coefficients[coefficient] = value;
         Ok(())
+    }
+
+    pub(crate) fn equalizer_stages(&self) -> usize {
+        self.voice_equalizer.len()
     }
 
     pub(crate) fn process_stage(

@@ -20,7 +20,7 @@ use ufor::modulation::math::{Mapping, sum_partials};
 use ufor::samples::crossfade::weight_at_position;
 use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
-use ufor::samples::processing::FilterBoundary;
+use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 
 struct Source {
     runtime: SourceRuntime,
@@ -44,7 +44,8 @@ struct SampleRuntime {
     generator_active: Vec<bool>,
     crossfades: Vec<(bool, bool)>,
     filter_routes: Vec<SampleFilter>,
-    // Common and slot amplitude/tuning, filter cutoff/Q, then crossfade positions.
+    equalizer_routes: Vec<SampleEqualizer>,
+    // Common and slot amplitude/tuning, EQ and filter parameters, then crossfades.
     parameters: Vec<f64>,
     parameter_partials: Vec<f64>,
     filters: Vec<FilterBank>,
@@ -77,6 +78,13 @@ struct SampleFilter {
     boundary: FilterBoundary,
     minimum: f64,
     maximum: f64,
+}
+
+#[derive(Clone, PartialEq)]
+struct SampleEqualizer {
+    band: usize,
+    targets: [usize; 3],
+    definition: EqualizerBand,
 }
 
 #[derive(Clone)]
@@ -368,6 +376,7 @@ impl LiveRuntime {
             generator_active: vec![false; voices],
             crossfades: Vec::new(),
             filter_routes: Vec::new(),
+            equalizer_routes: Vec::new(),
             parameters: vec![
                 1.0, 0.0, 1e300, 0.0, -120000.0, 120000.0, 1.0, 0.0, 1e300, 0.0, -120000.0,
                 120000.0,
@@ -420,6 +429,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -430,6 +440,7 @@ impl LiveRuntime {
         context_capacity: usize,
         crossfades: Vec<(bool, bool)>,
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
+        equalizer: Option<Vec<(usize, usize, usize, usize, String)>>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -438,8 +449,9 @@ impl LiveRuntime {
         else {
             return Err(PyValueError::new_err("Invalid live sample source"));
         };
+        let eq = equalizer.unwrap_or_default();
         if self.frame != 0
-            || parameters.len() != 3 * (4 + 2 * filters.len() + crossfades.len())
+            || parameters.len() != 3 * (4 + 2 * filters.len() + 3 * eq.len() + crossfades.len())
             || parameters.iter().any(|v| !v.is_finite())
             || parameters
                 .chunks_exact(3)
@@ -449,6 +461,24 @@ impl LiveRuntime {
                 "Invalid live sample parameters or state",
             ));
         }
+        let equalizer_routes = eq
+            .into_iter()
+            .map(|(band, f, g, w, json)| {
+                let targets = [f, g, w];
+                if band >= runtime.filters[0].equalizer_stages()
+                    || targets.iter().any(|i| *i >= parameters.len() / 3)
+                {
+                    return Err(PyValueError::new_err("Invalid live sample EQ routes"));
+                }
+                let definition = serde_json::from_str(&json)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                Ok(SampleEqualizer {
+                    band,
+                    targets,
+                    definition,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         let (definitions, states) = control_definitions(controls, &smoothing)?;
         if filters
             .iter()
@@ -492,6 +522,7 @@ impl LiveRuntime {
         runtime.route_maps[0] = maps;
         runtime.parameters = parameters;
         runtime.crossfades = crossfades;
+        runtime.equalizer_routes = equalizer_routes;
         runtime.filter_routes = filters
             .into_iter()
             .map(
@@ -900,6 +931,7 @@ impl SourceRuntime {
                     }
                     || runtime.crossfades != state.crossfades
                     || runtime.filter_routes != state.filter_routes
+                    || runtime.equalizer_routes != state.equalizer_routes
                     || runtime.parameters != state.parameters
                     || runtime.filter_after_amplitude != state.filter_after_amplitude
                     || !runtime
@@ -1070,8 +1102,11 @@ impl SampleRuntime {
                     * self.parameter(voice, 0, frame)?
                     * self.parameter(voice, 2, frame)?;
                 for index in 0..self.crossfades.len() {
-                    let position =
-                        self.parameter(voice, 4 + 2 * self.filter_routes.len() + index, frame)?;
+                    let position = self.parameter(
+                        voice,
+                        4 + 2 * self.filter_routes.len() + 3 * self.equalizer_routes.len() + index,
+                        frame,
+                    )?;
                     let (inward, equal_power) = self.crossfades[index];
                     level *= weight_at_position(position, inward, equal_power);
                 }
@@ -1102,6 +1137,16 @@ impl SampleRuntime {
                     for value in &mut self.source_values {
                         *value *= amplitude;
                     }
+                }
+                for index in 0..self.equalizer_routes.len() {
+                    let [f, g, w] = self.equalizer_routes[index].targets;
+                    let inputs = [
+                        self.parameter(voice, f, frame)?,
+                        self.parameter(voice, g, frame)?,
+                        self.parameter(voice, w, frame)?,
+                    ];
+                    let route = &self.equalizer_routes[index];
+                    self.filters[voice].update_equalizer(route.band, &route.definition, inputs)?;
                 }
                 if self.filter_routes.is_empty() {
                     self.filters[voice].process(0, &mut self.source_values)?;
@@ -1328,14 +1373,6 @@ impl SampleRuntime {
                     return Err(NativeError::Message("Invalid live sample delay"));
                 }
                 self.delays[voice] = action[3] as usize;
-            }
-            17 => {
-                let band = action[3] as usize;
-                let coefficient = action[4] as usize;
-                if action[3] != band as f64 || action[4] != coefficient as f64 {
-                    return Err(NativeError::Message("Invalid live EQ address"));
-                }
-                self.filters[voice].set_voice_eq(band, coefficient, action[5])?;
             }
             _ => return Err(NativeError::Message("Unknown live sample action")),
         }

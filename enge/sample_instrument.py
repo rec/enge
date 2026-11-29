@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 from envelfo import patch
 from pydantic import ConfigDict, Field
-from ufor import instrument_trace, modulation
+from ufor import instrument_trace
 from ufor.base import Model
 from ufor.envelfo import Patch
 from ufor.events import PerformanceEvent
@@ -310,13 +310,8 @@ class OfflineSampler:
                 name: (common, slot)
                 for name, slot in zip(definition.settings, slots, strict=True)
             }
-        self.common_settings, self.common_eq = _split_equalizer(
-            self.definition.document.body.settings
-        )
-        self.slot_settings: dict[str, processing.SoundSettings] = {}
-        self.slot_eq: dict[str, modulation.Modulation] = {}
-        for name, settings in self.definition.settings.items():
-            self.slot_settings[name], self.slot_eq[name] = _split_equalizer(settings)
+        self.common_settings = definition.document.body.settings
+        self.slot_settings = definition.settings
         self.controls = synth.ControlRenderer(
             definition.sample_rate,
             declarations,
@@ -547,7 +542,7 @@ class OfflineSampler:
                 slice=sample.slice,
                 envelope=envelope,
                 filters=[*settings.processing.filters, *common.processing.filters],
-                equalizer=self._voice_equalizer(slot.name, action),
+                equalizer=self.definition.equalizer[slot.name],
                 filter_order=settings.processing.filter_order
                 if settings.processing.filters or settings.processing.equalizer
                 else common.processing.filter_order,
@@ -556,49 +551,6 @@ class OfflineSampler:
                 routes=self.definition.routes[slot.name],
             ),
         )
-
-    def _voice_equalizer(
-        self, slot: str, action: trace.VoiceStart
-    ) -> list[processing.BiquadCoefficients]:
-        prepared = self.definition.equalizer[slot]
-        local, common = self.slot_eq[slot], self.common_eq
-        if not (local.routes or common.routes):
-            return prepared
-        result = prepared.copy()
-        offset = 0
-        for settings, plan in (
-            (self.definition.settings[slot], local),
-            (self.definition.document.body.settings, common),
-        ):
-            bands = settings.processing.equalizer
-            if plan.routes:
-                sources = {r.source for r in plan.routes}
-                values = {}
-                for binding in settings.bindings:
-                    if binding.name not in sources:
-                        continue
-                    assert isinstance(binding, processing.EventBinding)
-                    value = action.key if binding.kind == "key" else action.velocity
-                    if value is None:
-                        raise synth.EngineError(
-                            f"Sample EQ requires a resolved onset {binding.kind}"
-                        )
-                    values[binding.name] = modulation.SourceValue(value=value)
-                try:
-                    updates: dict[str, dict[str, float]] = {}
-                    for entry in modulation.evaluate(plan, values):
-                        updates.setdefault(entry.target.name, {})[
-                            entry.target.parameter
-                        ] = entry.value
-                    for i, band in enumerate(bands, offset):
-                        if fields := updates.get(f"eq-{band.name}"):
-                            result[i] = band.model_copy(
-                                update=fields
-                            ).biquad_coefficients(self.definition.sample_rate)
-                except ValueError as error:
-                    raise synth.EngineError(str(error)) from error
-            offset += len(bands)
-        return result
 
     def _render(self, start: int, frames: int) -> np.ndarray:
         output = np.zeros((frames, len(self.definition.channels)))
@@ -657,19 +609,28 @@ class OfflineSampler:
                 if size == 0:
                     exhausted = True
                     break
-                tuning, gains, common_filters = self.controls.parameters(
-                    common,
-                    voice.instrument_sources,
-                    start + offset,
-                    size,
-                    backend=self.backend,
+                position = start + offset
+                rate = self.definition.sample_rate
+                common_values = self.controls.values(
+                    common, voice.instrument_sources, position, size
                 )
-                slot_tuning, slot_gains, slot_filters = self.controls.parameters(
+                slot_values = self.controls.values(
+                    settings, voice.slot_sources, position, size
+                )
+                tuning, gains, common_filters = synth.processing_parameters(
+                    common, common_values, rate, position, size, backend=self.backend
+                )
+                slot_tuning, slot_gains, slot_filters = synth.processing_parameters(
+                    settings, slot_values, rate, position, size, backend=self.backend
+                )
+                equalizer = _equalizer_coefficients(
                     settings,
-                    voice.slot_sources,
-                    start + offset,
+                    common,
+                    slot_values,
+                    common_values,
+                    self.definition.equalizer[voice.template],
+                    rate,
                     size,
-                    backend=self.backend,
                 )
                 if self.backend == "native":
                     try:
@@ -690,6 +651,7 @@ class OfflineSampler:
                     * slot_gains
                     * self._crossfade_gain(voice, start + offset, size),
                     np.concatenate((slot_filters, common_filters), axis=1),
+                    equalizer,
                 )
                 offset += size
             if exhausted or voice.renderer.complete:
@@ -859,6 +821,7 @@ class PersistentSampler(OfflineSampler):
             smoothing = []
             parameters = [0.0] * 12
             filter_groups: list[list[tuple[int, int, int, bool, float, float]]] = []
+            equalizer_routes: list[tuple[int, int, int, int, str]] = []
             maps = []
             names = []
             scopes = []
@@ -867,10 +830,38 @@ class PersistentSampler(OfflineSampler):
                 tuple[processing.SoundSettings, synth.PersistentModulation, list[int]]
             ] = []
             for group, template in enumerate((common, settings)):
+                eq_owners = {p.target.name for p in template.modulation.parameters}
+                eq_targets = []
+                band_offset = len(settings.processing.equalizer) if group == 0 else 0
+                for band_index, band in enumerate(
+                    template.processing.equalizer, band_offset
+                ):
+                    owner = f"eq-{band.name}"
+                    if owner not in eq_owners:
+                        continue
+                    width = (
+                        "resonance"
+                        if band.bandwidth_octaves is None
+                        else "bandwidth_octaves"
+                    )
+                    index = len(parameters) // 3 + len(eq_targets)
+                    eq_targets.extend(
+                        [(owner, "frequency_hz"), (owner, "gain_db"), (owner, width)]
+                    )
+                    equalizer_routes.append(
+                        (
+                            band_index,
+                            index,
+                            index + 1,
+                            index + 2,
+                            band.model_dump_json(),
+                        )
+                    )
                 prepared = synth._persistent_modulation(
                     self.definition.sample_rate,
                     common.controls,
                     template,
+                    additional_targets=eq_targets,
                 )
                 controls = prepared[0]
                 filter_offset = len(parameters) // 3
@@ -902,8 +893,8 @@ class PersistentSampler(OfflineSampler):
                 filter_groups.append(
                     [
                         (
-                            filter_offset + 2 * i,
-                            filter_offset + 2 * i + 1,
+                            filter_offset + len(eq_targets) + 2 * i,
+                            filter_offset + len(eq_targets) + 2 * i + 1,
                             int(stages),
                             bool(boundary),
                             float(minimum),
@@ -965,6 +956,7 @@ class PersistentSampler(OfflineSampler):
                 self.context_capacity,
                 fades,
                 [f for g in reversed(filter_groups) for f in g],
+                sorted(equalizer_routes),
             )
             self.native_controls[source] = NativeSampleControls(
                 names=names, scopes=scopes, events=events
@@ -1294,26 +1286,6 @@ class PersistentSampler(OfflineSampler):
                         position_offset,
                     ]
                 )
-                for band, (default, resolved) in enumerate(
-                    zip(
-                        self.definition.equalizer[slot.name],
-                        definition.equalizer,
-                        strict=True,
-                    )
-                ):
-                    if default != resolved:
-                        for coefficient, value in enumerate(
-                            (
-                                resolved.b0,
-                                resolved.b1,
-                                resolved.b2,
-                                resolved.a1,
-                                resolved.a2,
-                            )
-                        ):
-                            encoded[source].append(
-                                [offset, 17, voice, band, coefficient, value]
-                            )
                 scopes = set(self.native_controls[source].scopes)
                 if source in self.native_generators:
                     scopes.update(self.native_generators[source].scopes)
@@ -1493,52 +1465,69 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
     synth.validate_generators(
         settings, allow_velocity_bindings=True, allow_key_bindings=True
     )
-    _, equalizer = _split_equalizer(settings)
     synth.validate_modulation(
         settings,
-        tuple((p.target.name, p.target.parameter) for p in equalizer.parameters),
+        tuple(
+            (p.target.name, p.target.parameter)
+            for p in settings.modulation.parameters
+            if p.target.name.startswith("eq-")
+        ),
     )
 
 
-def _split_equalizer[T: processing.SoundSettings](
-    settings: T,
-) -> tuple[T, modulation.Modulation]:
-    authored = settings.modulation
-    parameters = [p for p in authored.parameters if p.target.name.startswith("eq-")]
-    if not parameters:
-        return settings, modulation.Modulation()
-    targets = {p.target for p in parameters}
-    routes = [r for r in authored.routes if r.target in targets]
-    sources = {r.source for r in routes}
-    if any(
-        b.name in sources and not isinstance(b, processing.EventBinding)
-        for b in settings.bindings
+def _equalizer_coefficients(
+    slot: processing.SoundSettings,
+    common: processing.SoundSettings,
+    slot_values: dict[tuple[str, str], np.ndarray],
+    common_values: dict[tuple[str, str], np.ndarray],
+    prepared: list[processing.BiquadCoefficients],
+    rate: int,
+    frames: int,
+) -> np.ndarray | None:
+    if not any(
+        n.startswith("eq-")
+        for values in (slot_values, common_values)
+        for n, _ in values
     ):
-        raise synth.EngineError(
-            "Sample EQ modulation requires key or velocity bindings"
-        )
-    remaining_routes = [r for r in authored.routes if r.target not in targets]
-    latched_sources = sources - {r.source for r in remaining_routes}
-    return settings.model_copy(
-        update={
-            "bindings": [b for b in settings.bindings if b.name not in latched_sources],
-            "modulation": authored.model_copy(
-                update={
-                    "parameters": [
-                        p for p in authored.parameters if p.target not in targets
-                    ],
-                    "routes": remaining_routes,
-                    "sources": [
-                        s for s in authored.sources if s.name not in latched_sources
-                    ],
-                }
-            ),
-        }
-    ), modulation.Modulation(
-        parameters=parameters,
-        routes=routes,
-        sources=[s for s in authored.sources if s.name in sources],
+        return None
+    result = np.tile(
+        np.array([[c.b0, c.b1, c.b2, c.a1, c.a2] for c in prepared]),
+        (frames, 1, 1),
     )
+    offset = 0
+    for settings, values in ((slot, slot_values), (common, common_values)):
+        for i, band in enumerate(settings.processing.equalizer, offset):
+            owner = f"eq-{band.name}"
+            width_name = (
+                "resonance" if band.bandwidth_octaves is None else "bandwidth_octaves"
+            )
+            frequency = values.get((owner, "frequency_hz"))
+            gain = values.get((owner, "gain_db"))
+            width = values.get((owner, width_name))
+            if frequency is None and gain is None and width is None:
+                continue
+            previous = None
+            coefficients = prepared[i]
+            for j in range(frames):
+                inputs = (
+                    None if frequency is None else float(frequency[j]),
+                    None if gain is None else float(gain[j]),
+                    None if width is None else float(width[j]),
+                )
+                if inputs != previous:
+                    coefficients = band.biquad_coefficients(
+                        rate, frequency_hz=inputs[0], gain_db=inputs[1], width=inputs[2]
+                    )
+                    previous = inputs
+                result[j, i] = [
+                    coefficients.b0,
+                    coefficients.b1,
+                    coefficients.b2,
+                    coefficients.a1,
+                    coefficients.a2,
+                ]
+        offset += len(settings.processing.equalizer)
+    return result
 
 
 def _layer_gain(slot: instrument.SampleSlot, action: trace.VoiceStart) -> float:

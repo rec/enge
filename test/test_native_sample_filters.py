@@ -8,9 +8,128 @@ from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor.events import ControlChange, Release
 from ufor.instrument_trace import RetirementCause, VoiceRetirement
-from ufor.samples import instrument, trace
+from ufor.samples import instrument, processing, trace
 
 from enge import live, sample_instrument
+
+
+def test_sample_eq_tracks_control_ramp_through_snapshot_restore(tmp_path: Path) -> None:
+    rate, change, duration = 48_000, 12_000, 480
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    settings = raw["body"]["settings"]
+    band = processing.EqualizerBand(
+        name="tone",
+        frequency_hz=1500,
+        gain_db=0,
+        bandwidth_octaves=1,
+        response=processing.EqualizerResponse.low_shelf,
+    )
+    settings["controls"] = {"tone": {"default": 0}}
+    settings["processing"] = {"equalizer": [band.model_dump(mode="json")]}
+    settings["bindings"] = [
+        {"name": "tone", "kind": "control", "control": "tone", "smoothing": "0.01"},
+        {"name": "strike", "kind": "velocity"},
+    ]
+    parameters = []
+    routes = []
+    for field, unit, base, amount in (
+        ("frequency_hz", "hz", 1500, 1500),
+        ("gain_db", "db", 0, 9),
+        ("bandwidth_octaves", "ratio", 1, 0.75),
+    ):
+        target = {"name": "eq-tone", "parameter": field}
+        parameters.append(
+            {
+                "target": target,
+                "unit": unit,
+                "scope": "voice",
+                "minimum": base,
+                "maximum": base + amount + (4 if field == "gain_db" else 0),
+                "default": base,
+            }
+        )
+        routes.append(
+            {
+                "target": target,
+                "source": "tone",
+                "name": field,
+                "operation": "add",
+                "unit": unit,
+                "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": amount}],
+            }
+        )
+    routes.append(
+        {
+            "target": {"name": "eq-tone", "parameter": "gain_db"},
+            "source": "strike",
+            "name": "strike-gain",
+            "operation": "add",
+            "unit": "db",
+            "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 4}],
+        }
+    )
+    settings["modulation"] = {
+        "sources": [
+            {"name": "tone", "scope": "instrument", "minimum": 0, "maximum": 1},
+            {"name": "strike", "scope": "voice", "minimum": 0, "maximum": 1},
+        ],
+        "parameters": parameters,
+        "routes": routes,
+    }
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    source = 0.1 * np.sin(2 * np.pi * 630 * np.arange(rate) / rate)
+    prepared = sample_instrument.prepare(
+        document, {"asset": np.column_stack((source, np.zeros(rate)))}
+    )
+    events = [
+        onset(pitch=440).model_copy(update={"controls": {}, "velocity": 0.5}),
+        ControlChange(
+            tick=change, ordinal=0, control="tone", scope="instrument", value=1
+        ),
+    ]
+    actions = sample_instrument.prepare_trace(document.body, events, seed=0).actions
+    # Evaluate an independent difference equation at the prescribed ramp positions.
+    coeffs = [
+        band.biquad_coefficients(
+            rate,
+            frequency_hz=1500 + 1500 * i / duration,
+            gain_db=2 + 9 * i / duration,
+            width=1 + 0.75 * i / duration,
+        )
+        for i in range(duration + 1)
+    ]
+    mono = np.empty(rate)
+    x1 = x2 = y1 = y2 = 0.0
+    # The renderer uses transposed direct form II. For changing coefficients
+    # its delay registers retain the products computed with earlier settings.
+    for i, x in enumerate(source):
+        c = coeffs[min(duration, max(0, i - change))]
+        y = c.b0 * x + x1 - y1
+        x1, x2 = c.b1 * x + x2, c.b2 * x
+        y1, y2 = c.a1 * y + y2, c.a2 * y
+        mono[i] = y
+    expected = np.column_stack((mono, 0.25 * mono))
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        check_audio(
+            tmp_path / f"{backend}-cc-eq.wav",
+            renderer.advance(actions, 0, rate),
+            expected,
+        )
+
+    live_engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
+    )
+    split = change + 161
+    output = np.empty_like(expected)
+    live_engine.advance_into({"sample": actions}, [], 0, split, output[:split])
+    snapshot = live_engine.snapshot()
+    live_engine.advance_into({"sample": []}, [], split, rate, output[split:])
+    check_audio(tmp_path / "live-cc-eq.wav", output, expected)
+    live_engine.restore(snapshot)
+    replay = np.empty_like(output[split:])
+    live_engine.advance_into({"sample": []}, [], split, rate, replay)
+    np.testing.assert_array_equal(replay, output[split:])
 
 
 def test_sample_eq_latches_per_voice_and_survives_live_restore(tmp_path: Path) -> None:

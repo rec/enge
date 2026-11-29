@@ -102,6 +102,7 @@ def native_inputs(
     states: list[FilterState],
     values: np.ndarray,
     equalizer: list[BiquadCoefficients] | None = None,
+    equalizer_coefficients: np.ndarray | None = None,
 ) -> tuple[list[int], np.ndarray, np.ndarray]:
     """Expand the ordered stage cascade; Rust computes its own coefficients."""
     stages = [i for i, f in enumerate(definitions) for _ in range(f.stages)]
@@ -113,9 +114,11 @@ def native_inputs(
     if equalizer:
         packed = np.zeros((len(values), len(stages) + len(equalizer), 5))
         packed[:, : len(stages), :2] = values[:, stages, :]
-        packed[:, len(stages) :, :] = [
-            [c.b0, c.b1, c.b2, c.a1, c.a2] for c in equalizer
-        ]
+        packed[:, len(stages) :, :] = (
+            [[c.b0, c.b1, c.b2, c.a1, c.a2] for c in equalizer]
+            if equalizer_coefficients is None
+            else equalizer_coefficients
+        )
         return responses + [4] * len(equalizer), memory, packed
     return responses, memory, np.ascontiguousarray(values[:, stages, :])
 
@@ -133,13 +136,16 @@ def filter_samples(
     backend: Literal["numpy", "native"] = "numpy",
     *,
     equalizer: list[BiquadCoefficients] | None = None,
+    equalizer_coefficients: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[FilterState]]:
     """Filter source channels before gain/routing, without mutating inputs.
 
     Values must already have passed `parameters`, as in the instrument renderers.
     State and parameter arrays cross the same boundary for both realizations.
     """
-    responses, memory, values = native_inputs(definitions, states, values, equalizer)
+    responses, memory, values = native_inputs(
+        definitions, states, values, equalizer, equalizer_coefficients
+    )
     if backend == "native":
         from . import _native
 

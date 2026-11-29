@@ -2871,6 +2871,7 @@ def _persistent_modulation(
     | None = None,
     *,
     fm: _native.PreparedFm | None = None,
+    additional_targets: list[tuple[str, str]] | None = None,
 ) -> PersistentModulation:
     if source_parameters is None:
         if not isinstance(template, SoundSettings):
@@ -2896,6 +2897,8 @@ def _persistent_modulation(
             ),
         ]
     targets = [(n, p, i, d, m, x) for (n, p), i, _, d, m, x in source_parameters]
+    for name, field in additional_targets or []:
+        targets.append((name, field, len(targets), None, -1e300, 1e300))
     return _native.prepare_modulation(
         sample_rate,
         json.dumps(

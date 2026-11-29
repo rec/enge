@@ -206,6 +206,7 @@ class LiveRuntime:
         context_capacity: int,
         crossfades: list[tuple[bool, bool]],
         filters: list[tuple[int, int, int, bool, float, float]],
+        equalizer: list[tuple[int, int, int, int, str]] | None = None,
     ) -> None: ...
     def set_sample_generators(
         self,
