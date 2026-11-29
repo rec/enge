@@ -556,7 +556,7 @@ class PersistentFM(synth.PersistentSynth):
             envelope_parameters,
         )
         generators.set_staged_envelfos(staged_envelfos, event_connections)
-        synth._configure_generator_owners(generators, prepared)
+        generators.set_envelfo_state_owners(*prepared[23])
         self.runtime = _native.SynthRuntime.fm_graph(
             np.tile(np.asarray(route, dtype=np.float64), (voices, 1)),
             graph,

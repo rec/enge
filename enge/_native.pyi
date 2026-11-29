@@ -86,6 +86,7 @@ def prepare_modulation(
     str,
     list[tuple[str, str]],
     list[tuple[str, str, int]],
+    tuple[list[int], list[int], list[int]],
 ]: ...
 
 class RubberBandLiveShifter:

@@ -473,6 +473,17 @@ impl SourceMap {
         }
         self.indices.entry(name.to_owned()).or_default().push(index);
     }
+    fn retain_owners(&mut self, owners: &mut [usize]) {
+        for indices in self.indices.values_mut() {
+            let Some((&owner, routes)) = indices.split_first() else {
+                continue;
+            };
+            for &route in routes {
+                owners[route] = owner;
+            }
+            indices.truncate(1);
+        }
+    }
     fn into_python(self, py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let result = PyDict::new(py);
         for name in self.order {
@@ -642,7 +653,7 @@ impl Prepared {
     }
 
     fn into_python(
-        self,
+        mut self,
         py: Python<'_>,
         values: Vec<f64>,
         filters: Array2<f64>,
@@ -650,7 +661,15 @@ impl Prepared {
         generators: Vec<(String, String)>,
         targets: Vec<(String, String, usize)>,
     ) -> PyResult<Py<PyTuple>> {
-        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(23);
+        let mut lfo_owners: Vec<_> = (0..self.lfos.len()).collect();
+        self.lfo_sources.retain_owners(&mut lfo_owners);
+        self.voice_lfo_sources.retain_owners(&mut lfo_owners);
+        let mut envelope_owners: Vec<_> = (0..self.envelopes.len()).collect();
+        self.named_sources.retain_owners(&mut envelope_owners);
+        let mut stage_owners: Vec<_> = (0..self.stages.len()).collect();
+        self.stage_sources.retain_owners(&mut stage_owners);
+
+        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(24);
         macro_rules! field {
             ($value:expr) => {
                 fields.push($value.into_pyobject(py)?.into_any().unbind());
@@ -693,6 +712,7 @@ impl Prepared {
         field!(context);
         field!(generators);
         field!(targets);
+        field!((lfo_owners, envelope_owners, stage_owners));
         Ok(PyTuple::new(py, fields)?.unbind())
     }
 }

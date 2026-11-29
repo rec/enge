@@ -110,7 +110,8 @@ def test_expanded_generator_slots_share_the_preparation_budget() -> None:
         TARGETS,
         max_records=13000,
     )
-    assert prepared[12] == {"shape": [0, 1, 2, 3, 4]}
+    assert prepared[12] == {"shape": [0]}
+    assert prepared[23] == ([], [0, 0, 0, 0, 0], [])
     assert len(prepared[10]) == 5
 
 
@@ -135,7 +136,8 @@ def test_sample_hold_routes_reuse_the_key_of_the_generator_reference() -> None:
         TARGETS,
     )
     key = stream_key(0, "shape:sample-hold")
-    assert prepared[12] == {"shape": [0, 1]}
+    assert prepared[12] == {"shape": [0]}
+    assert prepared[23] == ([], [0, 0], [])
     assert [r[3] for r in prepared[11]] == [key, key]
     _native.GeneratorBank(
         48000, 1, 1, prepared[6], prepared[7], prepared[10], prepared[11]
@@ -169,7 +171,8 @@ def test_generator_source_maps_keep_route_order_instead_of_sorting_root_names() 
         48000, json.dumps(context), documents, TARGETS
     )
     assert list(prepared[8]) == ["z-root", "a-root"]
-    assert prepared[8] == {"z-root": [0, 2], "a-root": [1]}
+    assert prepared[8] == {"z-root": [0], "a-root": [1]}
+    assert prepared[23] == ([0, 1, 0], [], [])
 
 
 @pytest.mark.parametrize("failure", ["mapping", "sum"])

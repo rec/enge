@@ -2809,20 +2809,8 @@ PersistentModulation = tuple[
     str,
     list[tuple[str, str]],
     list[tuple[str, str, int]],
+    tuple[list[int], list[int], list[int]],
 ]
-
-
-def _configure_generator_owners(
-    generators: _native.GeneratorBank, prepared: PersistentModulation
-) -> None:
-    generators.set_envelfo_state_owners(
-        _envelfo_state_owners(len(prepared[6]), prepared[8], prepared[9]),
-        _envelfo_state_owners(len(prepared[10]), prepared[12]),
-        _envelfo_state_owners(len(prepared[15]), prepared[16]),
-    )
-    for sources in (prepared[8], prepared[9], prepared[12], prepared[16]):
-        for name, indices in sources.items():
-            sources[name] = indices[:1]
 
 
 def _prepare_native_generators(
@@ -2859,7 +2847,7 @@ def _prepare_native_generators(
     if tempo_map is not None:
         generators.set_beat_clock(tempo_map.model_dump_json())
     generators.set_staged_envelfos(staged_envelfos, event_connections)
-    _configure_generator_owners(generators, prepared)
+    generators.set_envelfo_state_owners(*prepared[23])
     transform_nodes, transform_maps = generators.configure_patches(
         prepared[20],
         prepared[21],
@@ -2939,15 +2927,6 @@ def _persistent_modulation(
         ),
         fm=fm,
     )
-
-
-def _envelfo_state_owners(count: int, *source_maps: dict[str, list[int]]) -> list[int]:
-    owners = list(range(count))
-    for source_map in source_maps:
-        for indices in source_map.values():
-            for index in indices[1:]:
-                owners[index] = indices[0]
-    return owners
 
 
 def _waveform_angles(oscillator: Oscillator, angles: np.ndarray) -> np.ndarray:
