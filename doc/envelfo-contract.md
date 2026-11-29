@@ -323,6 +323,14 @@ The batch bound passed 713 focused macOS tests with zero Rust heap operations
 in 6,507 successful and seven failed callbacks. The generated report is
 `build/rust-ufor-sample-prefix-audit.xml`.
 
+Sampler EQ routes can use a voice's key or velocity to resolve each band's
+frequency, gain, and declared width at onset. Slot bands run before
+instrument bands, and each voice retains its resolved coefficients through
+release and snapshot restore. Octave bandwidth stays constant as frequency
+moves. Live callbacks update preallocated per-voice coefficient storage at
+onset. EQ routes driven by changing controls or generators require
+time-varying coefficient preparation.
+
 The native sampler prepares a Rust uFor pitch mapping per slot. Each onset
 uses the resolved `pitch_hz`, the sample's reference frequency, and the voice's
 pitch variation. Rust also combines the onset key and velocity crossfades

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,127 @@ from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.samples import instrument, trace
 
 from enge import live, sample_instrument
+
+
+def test_sample_eq_latches_per_voice_and_survives_live_restore(tmp_path: Path) -> None:
+    rate = 48_000
+    frames = 12_000
+    raw = sample_score(frames=frames).model_dump(mode="json")
+    common = raw["body"]["settings"]
+    slot = raw["body"]["slots"][0]
+    scopes = (
+        (common, "low_shelf", "gain_db", "db", 3, -6, 3, -9),
+        (slot, "high_shelf", "frequency_hz", "hz", 1500, 1500, 4500, 3000),
+    )
+    for settings, response, field, unit, base, lower, upper, depth in scopes:
+        settings["processing"] = {
+            "equalizer": [
+                {
+                    "name": "tone",
+                    "response": response,
+                    "frequency_hz": 1500,
+                    "gain_db": 3,
+                    "bandwidth_octaves": 1.5,
+                }
+            ]
+        }
+        target = {"name": "eq-tone", "parameter": field}
+        settings["bindings"] = [{"name": "strike", "kind": "velocity"}]
+        settings["modulation"] = {
+            "sources": [
+                {"name": "strike", "scope": "voice", "minimum": 0, "maximum": 1}
+            ],
+            "parameters": [
+                {
+                    "target": target,
+                    "unit": unit,
+                    "scope": "voice",
+                    "minimum": lower,
+                    "maximum": upper,
+                    "default": base,
+                }
+            ],
+            "routes": [
+                {
+                    "name": "strike",
+                    "source": "strike",
+                    "target": target,
+                    "unit": unit,
+                    "operation": "add",
+                    "points": [
+                        {"input": 0, "amount": 0},
+                        {"input": 1, "amount": depth},
+                    ],
+                }
+            ],
+        }
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    time = np.arange(frames) / rate
+    assets = {
+        "asset": np.column_stack(
+            [
+                0.1 * np.sin(2 * np.pi * 590 * time),
+                0.1 * np.cos(2 * np.pi * 3400 * time),
+            ]
+        )
+    }
+    prepared = sample_instrument.prepare(document, assets)
+    strikes = [(0, 0.75), (6000, 0.25), (14000, 0.0)]
+    events = [
+        onset(t, f"strike-{i}", pitch=440).model_copy(
+            update={"controls": {}, "velocity": v}
+        )
+        for i, (t, v) in enumerate(strikes)
+    ]
+    actions = sample_instrument.prepare_trace(document.body, events, seed=0).actions
+    expected = np.zeros((rate, 2))
+    for event in events:
+        static = deepcopy(raw)
+        for settings, (_, _, field, _, base, _, _, depth) in zip(
+            (static["body"]["settings"], static["body"]["slots"][0]),
+            scopes,
+            strict=True,
+        ):
+            settings.pop("modulation")
+            settings.pop("bindings")
+            settings["processing"]["equalizer"][0][field] = (
+                base + event.velocity * depth
+            )
+        score = instrument.SampleInstrumentScore.model_validate(static)
+        voice_actions = sample_instrument.prepare_trace(
+            score.body, [event.model_copy(update={"tick": 0})], seed=0
+        ).actions
+        reference = sample_instrument.OfflineSampler(
+            sample_instrument.prepare(score, assets)
+        )
+        expected[event.tick : event.tick + frames] += reference.advance(
+            voice_actions, 0, frames
+        )
+
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        check_audio(
+            tmp_path / f"{backend}-latched-eq.wav",
+            renderer.advance(actions, 0, rate),
+            expected,
+        )
+
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared, voices=2)}, rate
+    )
+    split = 13_000
+    output = np.empty_like(expected)
+    engine.advance_into(
+        {"sample": [a for a in actions if a.tick < split]}, [], 0, split, output[:split]
+    )
+    snapshot = engine.snapshot()
+    rest = {"sample": [a for a in actions if a.tick >= split]}
+    engine.advance_into(rest, [], split, rate, output[split:])
+    check_audio(tmp_path / "native-live-latched-eq.wav", output, expected)
+    engine.restore(snapshot)
+    replay = np.empty_like(output[split:])
+    engine.advance_into(rest, [], split, rate, replay)
+    np.testing.assert_array_equal(replay, output[split:])
 
 
 def test_native_sample_filter_rejects_cutoff_outside_authored_bounds(

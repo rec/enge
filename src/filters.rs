@@ -106,6 +106,7 @@ pub struct FilterBank {
     resonant_stages: usize,
     pub states: Array3<f64>,
     values: Array3<f64>,
+    voice_equalizer: Vec<Option<[f64; 5]>>,
     rate: f64,
 }
 
@@ -158,6 +159,7 @@ impl FilterBank {
                 resonant_stages: 0,
                 states: Array3::zeros((0, channels, 2)),
                 values: Array3::zeros((frames, 0, 2)),
+                voice_equalizer: Vec::new(),
                 rate,
             });
         };
@@ -198,6 +200,7 @@ impl FilterBank {
             resonant_stages,
             states: states.as_array().to_owned(),
             values,
+            voice_equalizer: vec![None; stages - resonant_stages],
             rate,
         })
     }
@@ -222,7 +225,8 @@ impl FilterBank {
         sources: &mut [f64],
     ) -> NativeResult<()> {
         for j in self.resonant_stages..self.responses.len() {
-            let [b0, b1, b2, a1, a2] = std::array::from_fn(|k| self.values[[values_frame, j, k]]);
+            let [b0, b1, b2, a1, a2] = self.voice_equalizer[j - self.resonant_stages]
+                .unwrap_or_else(|| std::array::from_fn(|k| self.values[[values_frame, j, k]]));
             for (c, sample) in sources.iter_mut().enumerate() {
                 let input = *sample;
                 let output = b0 * input + self.states[[j, c, 0]];
@@ -236,6 +240,31 @@ impl FilterBank {
                 *sample = output;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn reset_voice(&mut self) {
+        self.states.fill(0.0);
+        self.voice_equalizer.fill(None);
+    }
+
+    pub(crate) fn set_voice_eq(
+        &mut self,
+        band: usize,
+        coefficient: usize,
+        value: f64,
+    ) -> NativeResult<()> {
+        let entry = self
+            .voice_equalizer
+            .get_mut(band)
+            .ok_or(NativeError::Message("Unknown live EQ band"))?;
+        if coefficient >= 5 || !value.is_finite() {
+            return Err(NativeError::Message("Invalid live EQ coefficient"));
+        }
+        let stage = band + self.resonant_stages;
+        let coefficients =
+            entry.get_or_insert_with(|| std::array::from_fn(|k| self.values[[0, stage, k]]));
+        coefficients[coefficient] = value;
         Ok(())
     }
 

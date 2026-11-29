@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 from envelfo import patch
 from pydantic import ConfigDict, Field
-from ufor import instrument_trace
+from ufor import instrument_trace, modulation
 from ufor.base import Model
 from ufor.envelfo import Patch
 from ufor.events import PerformanceEvent
@@ -310,10 +310,17 @@ class OfflineSampler:
                 name: (common, slot)
                 for name, slot in zip(definition.settings, slots, strict=True)
             }
+        self.common_settings, self.common_eq = _split_equalizer(
+            self.definition.document.body.settings
+        )
+        self.slot_settings: dict[str, processing.SoundSettings] = {}
+        self.slot_eq: dict[str, modulation.Modulation] = {}
+        for name, settings in self.definition.settings.items():
+            self.slot_settings[name], self.slot_eq[name] = _split_equalizer(settings)
         self.controls = synth.ControlRenderer(
             definition.sample_rate,
             declarations,
-            [definition.document.body.settings, *definition.settings.values()],
+            [self.common_settings, *self.slot_settings.values()],
             backend,
             control_interval,
             control_sources=[
@@ -428,13 +435,13 @@ class OfflineSampler:
                         / self.definition.sample_rate
                     )
                     self.controls.release(
-                        self.definition.document.body.settings,
+                        self.common_settings,
                         voice.instrument_sources,
                         action,
                         release_at,
                     )
                     self.controls.release(
-                        self.definition.settings[voice.template],
+                        self.slot_settings[voice.template],
                         voice.slot_sources,
                         action,
                         release_at,
@@ -447,8 +454,8 @@ class OfflineSampler:
 
     def _start_voice(self, action: trace.VoiceStart) -> None:
         slot, sample, definition = self._voice_definition(action)
-        settings = self.definition.settings[slot.name]
-        common = self.definition.document.body.settings
+        settings = self.slot_settings[slot.name]
+        common = self.common_settings
         crossfade_sources: list[int] = []
         for scope, _, _ in self.crossfade_controls[slot.name]:
             part = None if scope == "instrument" else action.part
@@ -540,7 +547,7 @@ class OfflineSampler:
                 slice=sample.slice,
                 envelope=envelope,
                 filters=[*settings.processing.filters, *common.processing.filters],
-                equalizer=self.definition.equalizer[slot.name],
+                equalizer=self._voice_equalizer(slot.name, action),
                 filter_order=settings.processing.filter_order
                 if settings.processing.filters or settings.processing.equalizer
                 else common.processing.filter_order,
@@ -549,6 +556,49 @@ class OfflineSampler:
                 routes=self.definition.routes[slot.name],
             ),
         )
+
+    def _voice_equalizer(
+        self, slot: str, action: trace.VoiceStart
+    ) -> list[processing.BiquadCoefficients]:
+        prepared = self.definition.equalizer[slot]
+        local, common = self.slot_eq[slot], self.common_eq
+        if not (local.routes or common.routes):
+            return prepared
+        result = prepared.copy()
+        offset = 0
+        for settings, plan in (
+            (self.definition.settings[slot], local),
+            (self.definition.document.body.settings, common),
+        ):
+            bands = settings.processing.equalizer
+            if plan.routes:
+                sources = {r.source for r in plan.routes}
+                values = {}
+                for binding in settings.bindings:
+                    if binding.name not in sources:
+                        continue
+                    assert isinstance(binding, processing.EventBinding)
+                    value = action.key if binding.kind == "key" else action.velocity
+                    if value is None:
+                        raise synth.EngineError(
+                            f"Sample EQ requires a resolved onset {binding.kind}"
+                        )
+                    values[binding.name] = modulation.SourceValue(value=value)
+                try:
+                    updates: dict[str, dict[str, float]] = {}
+                    for entry in modulation.evaluate(plan, values):
+                        updates.setdefault(entry.target.name, {})[
+                            entry.target.parameter
+                        ] = entry.value
+                    for i, band in enumerate(bands, offset):
+                        if fields := updates.get(f"eq-{band.name}"):
+                            result[i] = band.model_copy(
+                                update=fields
+                            ).biquad_coefficients(self.definition.sample_rate)
+                except ValueError as error:
+                    raise synth.EngineError(str(error)) from error
+            offset += len(bands)
+        return result
 
     def _render(self, start: int, frames: int) -> np.ndarray:
         output = np.zeros((frames, len(self.definition.channels)))
@@ -574,8 +624,8 @@ class OfflineSampler:
         output = np.zeros((frames, len(self.definition.channels)))
         for voice in list(self.voices.values()):
             count = voice.renderer.active_frames(frames)
-            common = self.definition.document.body.settings
-            settings = self.definition.settings[voice.template]
+            common = self.common_settings
+            settings = self.slot_settings[voice.template]
             sample = self.definition.samples[voice.template]
             pitch_ratio = voice.renderer.definition.pitch_ratio
             if self.backend == "native":
@@ -760,10 +810,10 @@ class PersistentSampler(OfflineSampler):
     def add_to_native_live(self, runtime: object, batch_capacity: int) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
-        common = self.definition.document.body.settings
+        common = self.common_settings
         for slot in self.definition.document.body.slots:
             sample = self.definition.samples[slot.name]
-            settings = self.definition.settings[slot.name]
+            settings = self.slot_settings[slot.name]
             envelope = settings.envelope or common.envelope
             assert envelope is not None
             routes = np.array(
@@ -1244,6 +1294,26 @@ class PersistentSampler(OfflineSampler):
                         position_offset,
                     ]
                 )
+                for band, (default, resolved) in enumerate(
+                    zip(
+                        self.definition.equalizer[slot.name],
+                        definition.equalizer,
+                        strict=True,
+                    )
+                ):
+                    if default != resolved:
+                        for coefficient, value in enumerate(
+                            (
+                                resolved.b0,
+                                resolved.b1,
+                                resolved.b2,
+                                resolved.a1,
+                                resolved.a2,
+                            )
+                        ):
+                            encoded[source].append(
+                                [offset, 17, voice, band, coefficient, value]
+                            )
                 scopes = set(self.native_controls[source].scopes)
                 if source in self.native_generators:
                     scopes.update(self.native_generators[source].scopes)
@@ -1417,13 +1487,58 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
         filter_order=settings.processing.filter_order,
     ):
         raise synth.EngineError(
-            "Only sample volume, tuning, pan, balance, static EQ and filter processing "
+            "Only sample volume, tuning, pan, balance, EQ and filter processing "
             "are implemented"
         )
     synth.validate_generators(
         settings, allow_velocity_bindings=True, allow_key_bindings=True
     )
-    synth.validate_modulation(settings)
+    _, equalizer = _split_equalizer(settings)
+    synth.validate_modulation(
+        settings,
+        tuple((p.target.name, p.target.parameter) for p in equalizer.parameters),
+    )
+
+
+def _split_equalizer[T: processing.SoundSettings](
+    settings: T,
+) -> tuple[T, modulation.Modulation]:
+    authored = settings.modulation
+    parameters = [p for p in authored.parameters if p.target.name.startswith("eq-")]
+    if not parameters:
+        return settings, modulation.Modulation()
+    targets = {p.target for p in parameters}
+    routes = [r for r in authored.routes if r.target in targets]
+    sources = {r.source for r in routes}
+    if any(
+        b.name in sources and not isinstance(b, processing.EventBinding)
+        for b in settings.bindings
+    ):
+        raise synth.EngineError(
+            "Sample EQ modulation requires key or velocity bindings"
+        )
+    remaining_routes = [r for r in authored.routes if r.target not in targets]
+    latched_sources = sources - {r.source for r in remaining_routes}
+    return settings.model_copy(
+        update={
+            "bindings": [b for b in settings.bindings if b.name not in latched_sources],
+            "modulation": authored.model_copy(
+                update={
+                    "parameters": [
+                        p for p in authored.parameters if p.target not in targets
+                    ],
+                    "routes": remaining_routes,
+                    "sources": [
+                        s for s in authored.sources if s.name not in latched_sources
+                    ],
+                }
+            ),
+        }
+    ), modulation.Modulation(
+        parameters=parameters,
+        routes=routes,
+        sources=[s for s in authored.sources if s.name in sources],
+    )
 
 
 def _layer_gain(slot: instrument.SampleSlot, action: trace.VoiceStart) -> float:

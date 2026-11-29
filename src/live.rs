@@ -1232,7 +1232,7 @@ impl SampleRuntime {
                 self.gains[voice] = action[4];
                 self.ages[voice] = 0;
                 self.controls.reset_voice(voice);
-                self.filters[voice].states.fill(0.0);
+                self.filters[voice].reset_voice();
                 self.delays[voice] = 0;
                 self.amplitude.reset(&mut self.amplitude_states[voice]);
                 self.release_frames[voice] = None;
@@ -1328,6 +1328,14 @@ impl SampleRuntime {
                     return Err(NativeError::Message("Invalid live sample delay"));
                 }
                 self.delays[voice] = action[3] as usize;
+            }
+            17 => {
+                let band = action[3] as usize;
+                let coefficient = action[4] as usize;
+                if action[3] != band as f64 || action[4] != coefficient as f64 {
+                    return Err(NativeError::Message("Invalid live EQ address"));
+                }
+                self.filters[voice].set_voice_eq(band, coefficient, action[5])?;
             }
             _ => return Err(NativeError::Message("Unknown live sample action")),
         }
