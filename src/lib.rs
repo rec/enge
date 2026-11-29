@@ -242,6 +242,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         performance::prepare_dx7_operators,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        performance::prepare_dx7_pitch_envelope,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(performance::oscillator_phase, module)?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_hold_frames, module)?)?;
     module.add_function(wrap_pyfunction!(performance::tuned_frequencies, module)?)?;

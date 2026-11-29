@@ -214,10 +214,25 @@ pub(crate) fn prepare_tx81z_algorithm(number: u8) -> PyResult<Tx81zRouting> {
 type Tx81zRouting = ([usize; 4], [Vec<usize>; 4], Vec<usize>, usize);
 
 #[pyfunction]
+pub(crate) fn prepare_dx7_pitch_envelope<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let voice = Dx7Voice::new(patch).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let pitch = voice.pitch_envelope().map_err(PyValueError::new_err)?;
+    Ok((
+        PyList::new(py, pitch.rates)?,
+        PyList::new(py, pitch.levels)?,
+    ))
+}
+
+type Dx7Operators<'py> = (u8, u8, Vec<Bound<'py, PyDict>>);
+
+#[pyfunction]
 pub(crate) fn prepare_dx7_operators<'py>(
     py: Python<'py>,
     patch: &[u8],
-) -> PyResult<Vec<Bound<'py, PyDict>>> {
+) -> PyResult<Dx7Operators<'py>> {
     let voice = Dx7Voice::new(patch).map_err(|error| PyValueError::new_err(error.to_string()))?;
     let operators = voice.operators().map_err(PyValueError::new_err)?;
     if operators.iter().any(|operator| {
@@ -231,7 +246,7 @@ pub(crate) fn prepare_dx7_operators<'py>(
             "DX7 envelope rates and levels must be from 0 through 99",
         ));
     }
-    operators
+    let operators = operators
         .into_iter()
         .map(|operator| {
             let values = PyDict::new(py);
@@ -266,7 +281,8 @@ pub(crate) fn prepare_dx7_operators<'py>(
             values.set_item("detune", operator.detune)?;
             Ok(values)
         })
-        .collect()
+        .collect::<PyResult<_>>()?;
+    Ok((voice.algorithm(), voice.feedback(), operators))
 }
 
 #[pyfunction]

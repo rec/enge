@@ -14,6 +14,7 @@ from ._native import (
     prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
+    prepare_dx7_pitch_envelope,
     prepare_tx81z_additional_globals,
     prepare_tx81z_algorithm,
     prepare_tx81z_globals,
@@ -967,7 +968,7 @@ class DX7Renderer:
         initial_phases: list[float] | None = None,
     ) -> None:
         try:
-            operator_data = prepare_dx7_operators(voice.data)
+            algorithm, feedback, operator_data = prepare_dx7_operators(voice.data)
         except ValueError as error:
             raise EngineError(str(error)) from error
         operators = [DX7Operator.model_validate(o) for o in operator_data]
@@ -981,17 +982,15 @@ class DX7Renderer:
             raise EngineError("DX7 velocity must be from 0 through 127")
         if sample_rate <= 0:
             raise EngineError("DX7 sample rate must be positive")
-        pitch_start = 102 if voice.packed else 126
-        pitch = list(voice.data[pitch_start : pitch_start + 8])
-        if any(v > 99 for v in pitch):
-            raise EngineError(
-                "DX7 pitch envelope rates and levels must be from 0 through 99"
-            )
+        try:
+            rates, levels = prepare_dx7_pitch_envelope(voice.data)
+        except ValueError as error:
+            raise EngineError(str(error)) from error
         self.pitch_envelope = DX7PitchEnvelope(
-            rates=pitch[:4],
-            levels=pitch[4:],
+            rates=rates,
+            levels=levels,
             sample_rate=sample_rate,
-            level=_PITCH_LEVELS[pitch[7]] * 2**19,
+            level=_PITCH_LEVELS[levels[3]] * 2**19,
         )
         self.voice = voice
         self.note = note
@@ -1043,8 +1042,11 @@ class DX7Renderer:
         )
         self.feedback = [0, 0]
         self.order, self._modulation_sources, self._carriers, self._feedback_route = (
-            prepare_dx7_algorithm(voice.algorithm)
+            prepare_dx7_algorithm(algorithm)
         )
+        self._feedback_active = feedback != 0
+        # Provisional Dexed Mk I scaling for the two long loops and algorithm 32.
+        self._feedback_shift = 9 - feedback + (2 if algorithm in (4, 6, 32) else 0)
         self.phase_steps = np.array(
             [
                 round(float(f) * 2**24 / self.sample_rate) % 2**24
@@ -1123,10 +1125,6 @@ class DX7Renderer:
             raise EngineError("DX7 shared LFO rows must have shape (frames, 2) in 0..1")
         output = np.empty((frames, 1))
         feedback_source, feedback_destination = self._feedback_route
-        # Provisional Dexed Mk I scaling for the two long loops and algorithm 32.
-        feedback_shift = (
-            9 - self.voice.feedback + (2 if self.voice.algorithm in (4, 6, 32) else 0)
-        )
         for frame in range(frames):
             pitch_ratio = self.pitch_envelope.sample()
             amplitude_reduction = (
@@ -1153,8 +1151,8 @@ class DX7Renderer:
                 phase_modulation = sum(
                     values[i] for i in self._modulation_sources[operator]
                 )
-                if operator == feedback_destination and self.voice.feedback:
-                    phase_modulation += sum(self.feedback) >> feedback_shift
+                if operator == feedback_destination and self._feedback_active:
+                    phase_modulation += sum(self.feedback) >> self._feedback_shift
                 envelope = self.envelopes[operator]
                 envelope.sample()
                 attenuation = 16384 - (envelope.level >> 14)

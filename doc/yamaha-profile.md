@@ -23,9 +23,10 @@ and Yamaha templates retain separate definitions and state.
 The WT11 renderer uses Rust uFor to decode the pitch envelope and aftertouch
 assignments and put the operator blocks in the TX81Z core's order.
 The DX7 renderer and shared LFO clock use Rust uFor to decode and validate
-global voice parameters. The renderer also prepares its six operators from
-the Rust decoder, in front-panel order. Rust supplies the selected algorithm's
-carrier, modulation, and delayed-feedback routing when enge prepares a note.
+global voice parameters. The renderer also gets its pitch envelope and six
+front-panel operator records from the Rust decoder. Rust supplies the
+selected algorithm's carrier, modulation, and delayed-feedback routing when
+enge prepares a note.
 TX81Z and WT11 use the Rust decoder for the paired voice and extension
 parameters consumed by the shared four-operator renderer.
 They also share Rust routing for the eight four-operator algorithms.
