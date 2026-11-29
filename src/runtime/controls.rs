@@ -2,12 +2,12 @@
 use crate::error::{NativeError, NativeResult};
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use ufor::modulation::math::{Mapping, add_partial};
+use ufor::samples::controls::{FrameRamp, FrameSmoothing};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct ControlDefinition {
     pub(crate) default: f64,
-    pub(crate) smoothing_numerator: u64,
-    pub(crate) smoothing_denominator: u64,
+    smoothing: FrameSmoothing,
     pub(crate) scope: usize,
     pub(crate) parameter: usize,
     pub(crate) operation: usize,
@@ -16,19 +16,12 @@ pub(crate) struct ControlDefinition {
 }
 
 #[derive(Clone)]
-pub(crate) struct ControlState {
-    pub(crate) start: f64,
-    pub(crate) target: f64,
-    pub(crate) elapsed: usize,
-}
-
-#[derive(Clone)]
 pub(crate) struct ControlBank {
     pub(crate) control_definitions: Vec<ControlDefinition>,
-    pub(crate) control_states: Vec<ControlState>,
+    pub(crate) control_states: Vec<FrameRamp>,
     pub(crate) voice_values: Vec<f64>,
     pub(crate) context_kinds: Vec<usize>,
-    pub(crate) context_states: Vec<ControlState>,
+    pub(crate) context_states: Vec<FrameRamp>,
     pub(crate) voice_part_contexts: Vec<usize>,
     pub(crate) voice_trigger_contexts: Vec<usize>,
 }
@@ -70,7 +63,7 @@ impl ControlBank {
 
     pub(crate) fn new(
         control_definitions: Vec<ControlDefinition>,
-        control_states: Vec<ControlState>,
+        control_states: Vec<FrameRamp>,
         voices: usize,
         capacity: usize,
     ) -> Self {
@@ -99,13 +92,13 @@ impl ControlBank {
             1 => self.context_state(self.voice_part_contexts[voice], source, 1)?,
             _ => self.context_state(self.voice_trigger_contexts[voice], source, 2)?,
         };
-        Ok(control_value(definition, state))
+        Ok(state.value(definition.smoothing))
     }
 
     pub(crate) fn advance(&mut self) {
         for (source, state) in self.control_states.iter_mut().enumerate() {
             if self.control_definitions[source].scope == 0 {
-                state.elapsed = state.elapsed.saturating_add(1);
+                state.advance();
             }
         }
         for context in 0..self.context_kinds.len() {
@@ -117,7 +110,7 @@ impl ControlBank {
                 if self.control_definitions[source].scope == kind {
                     let state =
                         &mut self.context_states[context * self.control_definitions.len() + source];
-                    state.elapsed = state.elapsed.saturating_add(1);
+                    state.advance();
                 }
             }
         }
@@ -157,9 +150,7 @@ impl ControlBank {
                 }
                 let context = decode_context(action[4], self.context_kinds.len())?;
                 let state = self.control_state_mut(voice, context)?;
-                state.start = control_value(&definition, state);
-                state.target = action[3];
-                state.elapsed = 0;
+                state.retarget(action[3], definition.smoothing);
             }
             5 => {
                 let part = decode_context(action[3], self.context_kinds.len())?;
@@ -184,11 +175,7 @@ impl ControlBank {
                 let sources = self.control_definitions.len();
                 for source in 0..sources {
                     let default = self.control_definitions[source].default;
-                    self.context_states[voice * sources + source] = ControlState {
-                        start: default,
-                        target: default,
-                        elapsed: 0,
-                    };
+                    self.context_states[voice * sources + source] = FrameRamp::new(default);
                 }
             }
             7 => {
@@ -203,9 +190,7 @@ impl ControlBank {
                     return Err(NativeError::Message("Invalid synth context value"));
                 }
                 let index = voice * self.control_definitions.len() + source;
-                self.context_states[index].start = action[4];
-                self.context_states[index].target = action[4];
-                self.context_states[index].elapsed = 0;
+                self.context_states[index] = FrameRamp::new(action[4]);
             }
 
             _ => return Err(NativeError::Message("Unknown native control action")),
@@ -217,7 +202,7 @@ impl ControlBank {
         context: usize,
         source: usize,
         kind: usize,
-    ) -> NativeResult<&ControlState> {
+    ) -> NativeResult<&FrameRamp> {
         self.context_kind(context, kind)?;
         Ok(&self.context_states[context * self.control_definitions.len() + source])
     }
@@ -233,7 +218,7 @@ impl ControlBank {
         &mut self,
         source: usize,
         context: Option<usize>,
-    ) -> NativeResult<&mut ControlState> {
+    ) -> NativeResult<&mut FrameRamp> {
         let scope = self.control_definitions[source].scope;
         if scope == 0 && context.is_none() {
             return Ok(&mut self.control_states[source]);
@@ -276,19 +261,18 @@ fn decode_context(value: f64, capacity: usize) -> NativeResult<Option<usize>> {
 pub(crate) fn control_definitions(
     values: PyReadonlyArray2<'_, f64>,
     smoothing: &[(u64, u64)],
-) -> NativeResult<(Vec<ControlDefinition>, Vec<ControlState>)> {
+) -> NativeResult<(Vec<ControlDefinition>, Vec<FrameRamp>)> {
     if values.shape()[1] != 6
         || values.shape()[0] != smoothing.len()
-        || smoothing.iter().any(|(_, denominator)| *denominator == 0)
         || values.as_array().iter().any(|v| !v.is_finite())
     {
         return Err(NativeError::Message("Invalid synth runtime controls"));
     }
     let mut definitions = Vec::with_capacity(values.shape()[0]);
     let mut states = Vec::with_capacity(values.shape()[0]);
-    for (row, (smoothing_numerator, smoothing_denominator)) in
-        values.as_array().rows().into_iter().zip(smoothing)
-    {
+    for (row, &(numerator, denominator)) in values.as_array().rows().into_iter().zip(smoothing) {
+        let smoothing = FrameSmoothing::new(numerator, denominator)
+            .map_err(|_| NativeError::Message("Invalid synth runtime controls"))?;
         let scope = row[1] as usize;
         let parameter = row[2] as usize;
         let operation = row[3] as usize;
@@ -305,33 +289,14 @@ pub(crate) fn control_definitions(
         }
         definitions.push(ControlDefinition {
             default: row[0],
-            smoothing_numerator: *smoothing_numerator,
-            smoothing_denominator: *smoothing_denominator,
+            smoothing,
             scope,
             parameter,
             operation,
             minimum: row[4],
             maximum: row[5],
         });
-        states.push(ControlState {
-            start: row[0],
-            target: row[0],
-            elapsed: 0,
-        });
+        states.push(FrameRamp::new(row[0]));
     }
     Ok((definitions, states))
-}
-
-fn control_value(definition: &ControlDefinition, state: &ControlState) -> f64 {
-    if state.elapsed as u128 * definition.smoothing_denominator as u128
-        >= definition.smoothing_numerator as u128
-    {
-        state.target
-    } else {
-        state.start
-            + (state.target - state.start)
-                * state.elapsed as f64
-                * definition.smoothing_denominator as f64
-                / definition.smoothing_numerator as f64
-    }
 }

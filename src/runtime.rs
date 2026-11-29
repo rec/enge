@@ -19,6 +19,7 @@ use ufor::fm::FmTopology;
 use ufor::modulation::math::{Mapping, sum_partials};
 use ufor::modulation::{Interpolation, Point};
 use ufor::oscillator::{advance_phase, sample_at_angle};
+use ufor::samples::controls::FrameRamp;
 use ufor::samples::processing::FilterBoundary;
 use ufor::synth_pitch;
 
@@ -29,7 +30,7 @@ pub(crate) mod controls;
 pub(crate) mod generators;
 mod patch_host;
 pub(crate) mod preparation;
-use controls::{ControlBank, ControlDefinition, ControlState, control_definitions};
+use controls::{ControlBank, ControlDefinition, control_definitions};
 
 pub(crate) fn route_map(interpolation: usize, points: Vec<(f64, f64)>) -> PyResult<Mapping> {
     let interpolation = match interpolation {
@@ -210,7 +211,7 @@ pub struct SynthRuntimeSnapshot {
     routes: Array2<f64>,
     route_maps: Vec<Vec<Mapping>>,
     control_definitions: Vec<ControlDefinition>,
-    control_states: Vec<ControlState>,
+    control_states: Vec<FrameRamp>,
     voice_control_values: Vec<f64>,
     lfo_definitions: Vec<LfoDefinition>,
     lfo_owners: Vec<usize>,
@@ -226,7 +227,7 @@ pub struct SynthRuntimeSnapshot {
     staged_connections: Vec<StagedConnection>,
     filter_definitions: Vec<FilterDefinition>,
     context_kinds: Vec<usize>,
-    context_states: Vec<ControlState>,
+    context_states: Vec<FrameRamp>,
     parameter_definitions: Vec<f64>,
     frequencies: Vec<f64>,
     phases: Vec<f64>,

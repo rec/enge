@@ -552,6 +552,10 @@ Native offline control and sampler crossfade ramps use uFor's exact seconds
 state for initialization, event interruption and block sampling. Offline
 snapshots continue to store the anchor, ordinal, endpoints and smoothing as
 portable ramp state.
+Persistent and live control banks use uFor's frame-based ramp state for
+modulation and sampler crossfades. The bank still owns context routing and
+snapshot storage. The callback compares frame positions to the exact
+fractional smoothing duration before evaluating the ramp.
 
 Enge retains its controls/events, LFO, named-generator, Stages and Patch-transform
 contribution order and direct full-weight shortcuts. These differ from the
