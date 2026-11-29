@@ -278,6 +278,9 @@ validated graph and target layout.
 LFO, named Envelope, SampleHold and Stages slots also reuse the validated
 uFor definitions. Each slot is charged to the preparation budget even when
 multiple routes share one definition.
+Enge's Patch expansion calls uFor to select literal generators reachable from
+the bound outputs and event wiring. Enge assigns the synthetic binding names
+and applies its host release and event routing policy.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

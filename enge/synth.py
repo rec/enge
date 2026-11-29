@@ -631,40 +631,16 @@ def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
     for parent_name, parent in voice.envelfos.items():
         if not isinstance(parent, Patch):
             continue
-        if not any(
-            isinstance(binding, processing.GeneratorBinding)
-            and binding.reference == parent_name
-            for binding in voice.bindings
-        ):
-            continue
-        children = {
-            name
-            for connection in parent.events
-            for name in (connection.source.partition(".")[0], connection.target)
-        } | {source.partition(".")[0] for source in parent.event_outputs.values()}
-        pending = [
-            parent.outputs[b.output]
+        outputs = [
+            b.output
             for b in voice.bindings
             if isinstance(b, processing.GeneratorBinding)
             and b.reference == parent_name
             and b.output is not None
         ]
-        pending.extend(children)
-        children = set()
-        visited: set[str] = set()
-        while pending:
-            child_name = pending.pop()
-            if child_name in visited:
-                continue
-            visited.add(child_name)
-            child = parent.envelfos[child_name]
-            if isinstance(child, (Sum, Product)):
-                pending.extend(child.inputs)
-            elif isinstance(child, (Affine, Quantize, Latch, Threshold, Slew)):
-                pending.append(child.input)
-            else:
-                children.add(child_name)
-        for child_name in children:
+        if not outputs:
+            continue
+        for child_name in set(parent.generator_dependencies(outputs)):
             name = f"patch-{parent_name}-{child_name}"
             if name in voice.envelfos:
                 raise EngineError(f"Patch child Envelfo name collides: {name}")
