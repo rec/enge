@@ -53,6 +53,8 @@ class PreparedFm:
     @property
     def carrier_index(self) -> int: ...
 
+class PatchDeclarations: ...
+
 def prepare_modulation(
     sample_rate: float,
     context: str,
@@ -83,9 +85,7 @@ def prepare_modulation(
     list[tuple[int, str, int, str, int, int, int, int, tuple[int, int]]],
     list[list[tuple[int, list[tuple[float, float]]]]],
     dict[int, str],
-    str,
-    list[tuple[str, str]],
-    list[tuple[str, str, int]],
+    PatchDeclarations,
     tuple[list[int], list[int], list[int]],
 ]: ...
 
@@ -267,12 +267,8 @@ class GeneratorBank:
     ) -> None: ...
     def configure_patches(
         self,
-        context: str,
-        generators: list[tuple[str, str]],
+        declarations: PatchDeclarations,
         slots: tuple[dict[str, int], dict[str, int], dict[str, int]],
-        targets: list[tuple[str, str, int]],
-        *,
-        max_records: int = 10000,
     ) -> tuple[
         list[tuple[tuple[str, str], int]],
         list[tuple[int, list[tuple[float, float]]]],

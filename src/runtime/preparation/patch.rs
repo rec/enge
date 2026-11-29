@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use std::collections::BTreeMap;
 use ufor::envelfo::{Body, EventAction, PatchNode, SignalOperation};
 use ufor::identifier::Identifier;
-use ufor::modulation::{Interpolation, Operation};
+use ufor::modulation::{Interpolation, Operation, Target};
 use ufor::samples::processing::{Binding, GeneratorBinding};
 use ufor::voice_start::envelfo_stream_key;
 
@@ -23,6 +23,13 @@ pub(crate) type GeneratorSlots = (
 );
 pub(crate) type TransformMaps = Vec<(usize, Vec<(f64, f64)>)>;
 pub(crate) type Detectors = Vec<((String, String), usize)>;
+
+#[pyclass(frozen)]
+pub(crate) struct PatchDeclarations {
+    pub(super) context: Context,
+    pub(super) targets: BTreeMap<Target, usize>,
+    pub(super) maximum: usize,
+}
 
 pub(in crate::runtime) struct PreparedPatch {
     pub(in crate::runtime) nodes: Vec<EnvelfoTransformInput>,
@@ -38,26 +45,24 @@ struct Layout {
     lfos: BTreeMap<String, usize>,
     envelopes: BTreeMap<String, usize>,
     stages: BTreeMap<String, usize>,
-    targets: BTreeMap<(String, String), usize>,
 }
 
 impl PreparedPatch {
     pub(in crate::runtime) fn prepare(
         bank: &GeneratorBank,
-        text: &str,
-        documents: &[(String, String)],
+        declarations: &PatchDeclarations,
         slots: GeneratorSlots,
-        targets: Vec<(String, String, usize)>,
-        maximum: usize,
     ) -> PyResult<Self> {
+        let context = &declarations.context;
+        let targets = &declarations.targets;
         let records = [slots.0.len(), slots.1.len(), slots.2.len(), targets.len()]
             .into_iter()
             .try_fold(0_usize, |n, v| n.checked_add(v))
             .ok_or_else(|| invalid("Patch metadata size overflow"))?;
-        let maximum = maximum
+        let maximum = declarations
+            .maximum
             .checked_sub(records)
             .ok_or_else(|| invalid("Patch preparation exceeds record limit"))?;
-        let context = Context::parse(text, documents, maximum)?;
         let records = context
             .generators
             .values()
@@ -71,7 +76,10 @@ impl PreparedPatch {
         if records > maximum {
             return Err(invalid("Patch preparation exceeds record limit"));
         }
-        let layout = Layout::new(bank, &context, slots, targets)?;
+        if targets.values().any(|&index| index >= bank.parameter_count) {
+            return Err(invalid("Invalid target index"));
+        }
+        let layout = Layout::new(bank, context, slots)?;
         let mut result = Self {
             nodes: Vec::new(),
             routes: Vec::new(),
@@ -185,10 +193,7 @@ impl PreparedPatch {
                     output.as_str().to_owned(),
                 ))
                 .ok_or_else(|| invalid("Patch output has no prepared source"))?;
-            let parameter = layout.target(
-                route.target().name().as_str(),
-                route.target().parameter().as_str(),
-            )?;
+            let parameter = targets[route.target()];
             result.routes.push((
                 *index,
                 parameter,
@@ -207,7 +212,7 @@ impl PreparedPatch {
                     .collect(),
             ));
         }
-        result.connections(bank, &context, &layout)?;
+        result.connections(bank, context, &layout)?;
         Ok(result)
     }
 }
@@ -497,12 +502,7 @@ fn delay(value: ufor::number::Rational, rate: f64, threshold: bool) -> PyResult<
 }
 
 impl Layout {
-    fn new(
-        bank: &GeneratorBank,
-        context: &Context,
-        slots: GeneratorSlots,
-        targets: Vec<(String, String, usize)>,
-    ) -> PyResult<Self> {
+    fn new(bank: &GeneratorBank, context: &Context, slots: GeneratorSlots) -> PyResult<Self> {
         let mut maps = Vec::new();
         for (kind, (rows, count)) in [
             (slots.0, bank.lfo_definitions.len()),
@@ -531,34 +531,11 @@ impl Layout {
             }
             maps.push(rows);
         }
-        let mut parameters = BTreeMap::new();
-        for (name, parameter, index) in targets {
-            if index >= bank.parameter_count
-                || parameters.insert((name, parameter), index).is_some()
-            {
-                return Err(invalid("Invalid or duplicate target index"));
-            }
-        }
-        let result = Self {
+        Ok(Self {
             lfos: maps.remove(0),
             envelopes: maps.remove(0),
             stages: maps.remove(0),
-            targets: parameters,
-        };
-        for parameter in context.modulation.parameters() {
-            result.target(
-                parameter.target().name().as_str(),
-                parameter.target().parameter().as_str(),
-            )?;
-        }
-        Ok(result)
-    }
-
-    fn target(&self, name: &str, parameter: &str) -> PyResult<usize> {
-        self.targets
-            .get(&(name.to_owned(), parameter.to_owned()))
-            .copied()
-            .ok_or_else(|| invalid("Modulation target has no host parameter index"))
+        })
     }
 
     fn envelope(&self, name: &str) -> PyResult<usize> {

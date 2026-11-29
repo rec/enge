@@ -272,7 +272,9 @@ preparation derives stream keys from the generator reference and includes them
 in the named-envelope slot metadata.
 Native route preparation also assigns shared LFO, Envelope and Stages state
 owners. Host dispatch and the Patch compiler use the same maps from generator
-reference to owner slot.
+reference to owner slot. The Patch compiler reuses the declarations and target
+indices retained by native modulation preparation, so both use the same
+validated graph and target layout.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 
@@ -315,10 +317,11 @@ evaluator and enge's prepared runtimes use these kernels. Enge's separate
 dependency commit `4b0bd5b` pins that implementation. No dependency package
 versions or Python pins change.
 
-`prepare_modulation(sample_rate, context, generators, targets, filters,
-max_records=10000)` compiles canonical declarations and separate host metadata
-into the existing 23-field prepared tuple. Source maps retain insertion order;
-routes within each category retain `(source, route)` order. Control scopes,
+`prepare_modulation(sample_rate, context, generators, targets, *, sound_settings=None,
+fm=None, max_records=10000)` compiles canonical declarations and separate host
+metadata into indexed tables and retains the declarations used to configure
+Patches. Source maps retain insertion order.
+Routes within each category retain `(source, route)` order. Control scopes,
 key/velocity slots, exact frame smoothing, generator sharing, neutral event-only
 slots, generic Stage connection delays and stream keys keep their existing
 meaning. Canonical parameter declarations override the discovered host defaults

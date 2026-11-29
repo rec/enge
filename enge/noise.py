@@ -424,7 +424,7 @@ class PersistentNoise(synth.PersistentSynth):
             envelope_parameters,
         )
         generators.set_staged_envelfos(staged_envelfos, event_connections)
-        generators.set_envelfo_state_owners(*prepared[23])
+        generators.set_envelfo_state_owners(*prepared[21])
         self.runtime = _native.SynthRuntime.noise(
             rate,
             np.tile(np.asarray(route, dtype=np.float64), (voices, 1)),

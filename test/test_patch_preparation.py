@@ -63,7 +63,7 @@ def test_patch_preparation_matches_authoring_order_and_rejects_cycles() -> None:
     bank = generator_bank()
     documents = patch_documents()
     nodes, mappings = bank.configure_patches(
-        binding_context(), documents, SLOTS, TARGETS
+        patch_declarations(binding_context(), documents), SLOTS
     )
     parent = Patch.model_validate_json(documents[0][1])
     assert [name for (_, name), _ in nodes] == parent.signal_order[1:]
@@ -74,18 +74,19 @@ def test_patch_preparation_matches_authoring_order_and_rejects_cycles() -> None:
     cyclic["envelfos"]["second"]["input"] = "first"
     documents[0] = ("gesture", json.dumps(cyclic))
     with pytest.raises(ValueError, match="cycle"):
-        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
+        patch_declarations(binding_context(), documents)
 
 
 def test_patch_budget_combines_declarations_and_host_metadata() -> None:
     bank = generator_bank()
     # Eight context records, nine generator records and six layout references.
     bank.configure_patches(
-        binding_context(), patch_documents(), SLOTS, TARGETS, max_records=23
+        patch_declarations(binding_context(), patch_documents(), max_records=23), SLOTS
     )
     with pytest.raises(ValueError):
         bank.configure_patches(
-            binding_context(), patch_documents(), SLOTS, TARGETS, max_records=22
+            patch_declarations(binding_context(), patch_documents(), max_records=22),
+            SLOTS,
         )
     documents = patch_documents()
     documents.append(
@@ -97,9 +98,9 @@ def test_patch_budget_combines_declarations_and_host_metadata() -> None:
         )
     )
     with pytest.raises(ValueError):
-        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
+        patch_declarations(binding_context(), documents)
     bank.configure_patches(
-        binding_context(), documents, SLOTS, TARGETS, max_records=10024
+        patch_declarations(binding_context(), documents, max_records=10024), SLOTS
     )
 
 
@@ -111,16 +112,16 @@ def test_patch_budget_override_reaches_embedded_modulation() -> None:
     context = json.dumps(context)
     bank = generator_bank()
     with pytest.raises(ValueError):
-        bank.configure_patches(context, patch_documents(), SLOTS, TARGETS)
+        patch_declarations(context, patch_documents())
     bank.configure_patches(
-        context, patch_documents(), SLOTS, TARGETS, max_records=10022
+        patch_declarations(context, patch_documents(), max_records=10022), SLOTS
     )
 
 
 def test_failed_patch_configuration_preserves_the_previous_bank(tmp_path: Path) -> None:
     bank = generator_bank(instrument=True)
     _, mappings = bank.configure_patches(
-        binding_context(), patch_documents(), SLOTS, TARGETS
+        patch_declarations(binding_context(), patch_documents()), SLOTS
     )
     documents = patch_documents()
     parent = json.loads(documents[0][1])
@@ -137,7 +138,7 @@ def test_failed_patch_configuration_preserves_the_previous_bank(tmp_path: Path) 
     # The declared marker source is voice-scoped; this bank's actual slot is an
     # instrument LFO. Native event-profile checks must reject it without mutation.
     with pytest.raises(ValueError, match="Patch event connections"):
-        bank.configure_patches(binding_context(), documents, SLOTS, TARGETS)
+        bank.configure_patches(patch_declarations(binding_context(), documents), SLOTS)
     runtime = native_oscillator_runtime(bank)
     runtime.set_route_maps(1, [(0, [(-1.0, -1.0), (1.0, 1.0)])])
     runtime.set_route_maps(4, mappings)
@@ -192,6 +193,18 @@ def binding_context() -> str:
             "event_connections": [],
         }
     )
+
+
+def patch_declarations(
+    context: str, documents: list[tuple[str, str]], *, max_records: int = 10000
+) -> _native.PatchDeclarations:
+    return _native.prepare_modulation(
+        48000,
+        context,
+        documents,
+        [(n, p, i, 1, 0, 2) for n, p, i in TARGETS],
+        max_records=max_records,
+    )[20]
 
 
 def patch_documents() -> list[tuple[str, str]]:

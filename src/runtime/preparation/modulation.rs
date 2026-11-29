@@ -1,6 +1,7 @@
 //! Compile canonical declarations into the host's existing indexed route tables.
 use super::bindings::Context;
 use super::fm::PreparedFm;
+use super::patch::PatchDeclarations;
 use super::{exact, invalid};
 use crate::amplitude::frame_time;
 use crate::runtime::core_error;
@@ -406,12 +407,11 @@ pub(crate) fn prepare_modulation(
         py,
         values,
         filters,
-        context,
-        generators,
-        targets
-            .into_iter()
-            .map(|(n, p, i, _, _, _)| (n, p, i))
-            .collect(),
+        PatchDeclarations {
+            context: declarations,
+            targets: indices,
+            maximum: max_records,
+        },
     )
 }
 
@@ -663,15 +663,13 @@ impl Prepared {
         py: Python<'_>,
         values: Vec<f64>,
         filters: Array2<f64>,
-        context: String,
-        generators: Vec<(String, String)>,
-        targets: Vec<(String, String, usize)>,
+        patches: PatchDeclarations,
     ) -> PyResult<Py<PyTuple>> {
         let mut lfo_owners: Vec<_> = (0..self.lfos.len()).collect();
         let mut envelope_owners: Vec<_> = (0..self.envelopes.len()).collect();
         let mut stage_owners: Vec<_> = (0..self.stages.len()).collect();
 
-        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(24);
+        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(22);
         macro_rules! field {
             ($value:expr) => {
                 fields.push($value.into_pyobject(py)?.into_any().unbind());
@@ -717,9 +715,7 @@ impl Prepared {
         field!(self.connections);
         field!(self.maps);
         field!(self.event_bindings);
-        field!(context);
-        field!(generators);
-        field!(targets);
+        field!(Py::new(py, patches)?);
         field!((lfo_owners, envelope_owners, stage_owners));
         Ok(PyTuple::new(py, fields)?.unbind())
     }

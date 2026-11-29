@@ -2805,9 +2805,7 @@ PersistentModulation = tuple[
     list[tuple[int, str, int, str, int, int, int, int, tuple[int, int]]],
     list[list[tuple[int, list[tuple[float, float]]]]],
     dict[int, str],
-    str,
-    list[tuple[str, str]],
-    list[tuple[str, str, int]],
+    _native.PatchDeclarations,
     tuple[list[int], list[int], list[int]],
 ]
 
@@ -2846,16 +2844,14 @@ def _prepare_native_generators(
     if tempo_map is not None:
         generators.set_beat_clock(tempo_map.model_dump_json())
     generators.set_staged_envelfos(staged_envelfos, event_connections)
-    generators.set_envelfo_state_owners(*prepared[23])
+    generators.set_envelfo_state_owners(*prepared[21])
     transform_nodes, transform_maps = generators.configure_patches(
         prepared[20],
-        prepared[21],
         (
             lfo_sources | voice_lfo_sources,
             named_envelfo_sources,
             staged_envelfo_sources,
         ),
-        prepared[22],
     )
     return generators, dict(transform_nodes), transform_maps
 

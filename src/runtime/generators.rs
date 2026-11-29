@@ -1,7 +1,9 @@
 //! Shared prepared generator state and modulation for native source engines.
 use super::controls::ControlBank;
 use super::patch_host::{PatchHost, clock_at};
-use super::preparation::patch::{Detectors, GeneratorSlots, PreparedPatch, TransformMaps};
+use super::preparation::patch::{
+    Detectors, GeneratorSlots, PatchDeclarations, PreparedPatch, TransformMaps,
+};
 use super::preparation::{exact, invalid};
 use super::{
     BeatPoint, EnvelfoTransformInput, EnvelfoTransformRoute, LfoDefinition, LfoPlayback,
@@ -654,14 +656,10 @@ impl GeneratorBank {
         Ok(())
     }
 
-    #[pyo3(signature = (context, generators, slots, targets, *, max_records=10000))]
     fn configure_patches(
         &mut self,
-        context: String,
-        generators: Vec<(String, String)>,
+        declarations: &PatchDeclarations,
         slots: GeneratorSlots,
-        targets: Vec<(String, String, usize)>,
-        max_records: usize,
     ) -> PyResult<(Detectors, TransformMaps)> {
         let PreparedPatch {
             nodes,
@@ -671,7 +669,7 @@ impl GeneratorBank {
             thresholds,
             detectors,
             mappings,
-        } = PreparedPatch::prepare(self, &context, &generators, slots, targets, max_records)?;
+        } = PreparedPatch::prepare(self, declarations, slots)?;
         let mut prepared = self.clone();
         prepared.configure_transforms(nodes, routes)?;
         prepared.configure_events(events)?;

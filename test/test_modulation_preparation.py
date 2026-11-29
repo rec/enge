@@ -41,7 +41,6 @@ def test_routes_keep_sorted_slots_exact_smoothing_and_latched_events(
     assert prepared[5] == ["", "", "gain"]
     assert prepared[13] == {"voice", scope}
     assert prepared[19] == {0: "key", 1: "velocity"}
-    assert prepared[22] == [("processing", "amplitude", 0)]
 
 
 def test_route_budget_combines_declarations_and_host_targets() -> None:
@@ -111,7 +110,7 @@ def test_expanded_generator_slots_share_the_preparation_budget() -> None:
         max_records=13000,
     )
     assert prepared[12] == {"shape": 0}
-    assert prepared[23] == ([], [0, 0, 0, 0, 0], [])
+    assert prepared[21] == ([], [0, 0, 0, 0, 0], [])
     assert len(prepared[10]) == 5
 
 
@@ -137,7 +136,7 @@ def test_sample_hold_routes_reuse_the_key_of_the_generator_reference() -> None:
     )
     key = stream_key(0, "shape:sample-hold")
     assert prepared[12] == {"shape": 0}
-    assert prepared[23] == ([], [0, 0], [])
+    assert prepared[21] == ([], [0, 0], [])
     assert [r[3] for r in prepared[11]] == [key, key]
     _native.GeneratorBank(
         48000, 1, 1, prepared[6], prepared[7], prepared[10], prepared[11]
@@ -172,7 +171,7 @@ def test_generator_source_maps_keep_route_order_instead_of_sorting_root_names() 
     )
     assert list(prepared[8]) == ["z-root", "a-root"]
     assert prepared[8] == {"z-root": 0, "a-root": 1}
-    assert prepared[23] == ([0, 1, 0], [], [])
+    assert prepared[21] == ([0, 1, 0], [], [])
 
 
 @pytest.mark.parametrize("failure", ["mapping", "sum"])
@@ -213,14 +212,6 @@ def test_sound_settings_supply_shared_defaults_and_ordered_native_filter_slots()
         sound_settings=SOUND_SETTINGS,
         max_records=14,
     )
-    assert prepared[22] == [
-        ("processing", "amplitude", 0),
-        ("processing", "tuning_cents", 1),
-        ("filter-z", "cutoff_hz", 2),
-        ("filter-z", "q", 3),
-        ("filter-a", "cutoff_hz", 4),
-        ("filter-a", "q", 5),
-    ]
     assert prepared[2][::3] == [1, 25, 12000, 2, 200, 1]
     np.testing.assert_array_equal(
         prepared[14], [[3, 2, 1, 10, 12000, 2, 3], [1, 1, 0, 1, 23976, 4, 5]]
@@ -340,11 +331,6 @@ def test_fm_targets_use_graph_defaults_and_keep_filter_slots_after_the_carrier(
         48000, context, [], slots, sound_settings=settings, fm=graph
     )
     assert prepared[2][::3] == [1, 25, 2, 0, 1, 0, 3, 0.75, 12000, 2, 200, 1]
-    assert prepared[22][6:9] == [
-        ("edge-a-b", "index", 6),
-        ("fm", "carrier_level", 7),
-        ("filter-z", "cutoff_hz", 8),
-    ]
 
 
 def control_context(scope: str) -> dict:
