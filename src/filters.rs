@@ -1,14 +1,16 @@
 //! Per-sample trapezoidal filters, shared by oscillator and sample voices.
 use crate::error::{NativeError, NativeResult};
-use numpy::ndarray::{Array2, Array3};
+use numpy::ndarray::{Array2, Array3, Axis};
 use numpy::{
-    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use ufor::codec::{self, Format};
-use ufor::samples::processing::{EqualizerBand, ResonantFilter};
+use ufor::samples::processing::{BiquadCoefficients, EqualizerBand, ResonantFilter};
 
 pub type Inputs<'py> = (
     Vec<u8>,
@@ -16,6 +18,131 @@ pub type Inputs<'py> = (
     PyReadonlyArray3<'py, f64>,
 );
 type RenderedFilters<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>);
+type ParameterArrays<'py> = BTreeMap<(String, String), PyReadonlyArray1<'py, f64>>;
+
+#[pyclass(frozen, skip_from_py_object)]
+pub(crate) struct PreparedSampleEqualizer {
+    slot: Vec<PreparedBand>,
+    common: Vec<PreparedBand>,
+    rate: f64,
+}
+
+struct PreparedBand {
+    definition: EqualizerBand,
+    targets: [(String, String); 3],
+    defaults: [f64; 3],
+    static_coefficients: [f64; 5],
+}
+
+#[pymethods]
+impl PreparedSampleEqualizer {
+    #[new]
+    fn new(slot: &str, common: &str, rate: i64) -> PyResult<Self> {
+        if rate <= 0 {
+            return Err(PyValueError::new_err("Filter sample rate must be positive"));
+        }
+        let rate = rate as f64;
+        Ok(Self {
+            slot: prepare_equalizer_bands(slot, rate)?,
+            common: prepare_equalizer_bands(common, rate)?,
+            rate,
+        })
+    }
+
+    fn resolve<'py>(
+        &self,
+        py: Python<'py>,
+        slot: ParameterArrays<'py>,
+        common: ParameterArrays<'py>,
+        frames: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray3<f64>>>> {
+        if !slot
+            .keys()
+            .chain(common.keys())
+            .any(|(name, _)| name.starts_with("eq-"))
+        {
+            return Ok(None);
+        }
+        let mut output = Array3::zeros((frames, self.slot.len() + self.common.len(), 5));
+        let groups = self
+            .slot
+            .iter()
+            .map(|band| (band, &slot))
+            .chain(self.common.iter().map(|band| (band, &common)));
+        for ((band, parameters), mut destination) in groups.zip(output.axis_iter_mut(Axis(1))) {
+            let inputs = band
+                .targets
+                .each_ref()
+                .map(|target| parameters.get(target).map(|series| series.as_array()));
+            if inputs.iter().flatten().any(|series| series.len() != frames) {
+                return Err(PyValueError::new_err(
+                    "EQ parameters must match the frame count",
+                ));
+            }
+            let mut previous = band.defaults;
+            let mut coefficients = band.static_coefficients;
+            for (frame, mut row) in destination.outer_iter_mut().enumerate() {
+                let [frequency, gain, width] = std::array::from_fn(|index| {
+                    inputs[index]
+                        .as_ref()
+                        .map_or(band.defaults[index], |series| series[frame])
+                });
+                let values = [frequency, gain, width];
+                if values != previous {
+                    coefficients = coefficients_array(
+                        band.definition
+                            .biquad_coefficients_at(self.rate, frequency, gain, width)
+                            .map_err(|error| PyValueError::new_err(error.to_string()))?,
+                    );
+                    previous = values;
+                }
+                for (field, value) in row.iter_mut().zip(coefficients) {
+                    *field = value;
+                }
+            }
+        }
+        Ok(Some(output.into_pyarray(py)))
+    }
+}
+
+fn prepare_equalizer_bands(document: &str, rate: f64) -> PyResult<Vec<PreparedBand>> {
+    let document = codec::parse_value(document, Format::Json)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let definitions: Vec<EqualizerBand> = serde_json::from_value(document)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    definitions
+        .into_iter()
+        .map(|definition| {
+            let name = format!("eq-{}", definition.name().as_str());
+            let width_name = if definition.bandwidth_octaves().is_some() {
+                "bandwidth_octaves"
+            } else {
+                "resonance"
+            };
+            let width = definition
+                .bandwidth_octaves()
+                .or(definition.resonance())
+                .expect("validated EQ width");
+            let defaults = [definition.frequency_hz(), definition.gain_db(), width];
+            let static_coefficients = coefficients_array(
+                definition
+                    .biquad_coefficients(rate)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            );
+            Ok(PreparedBand {
+                definition,
+                targets: ["frequency_hz", "gain_db", width_name]
+                    .map(|field| (name.clone(), field.to_owned())),
+                defaults,
+                static_coefficients,
+            })
+        })
+        .collect()
+}
+
+fn coefficients_array(c: BiquadCoefficients) -> [f64; 5] {
+    [c.b0, c.b1, c.b2, c.a1, c.a2]
+}
 
 #[pyclass(frozen, skip_from_py_object)]
 pub(crate) struct PreparedFilterParameters {
@@ -265,7 +392,7 @@ impl FilterBank {
             let c = definition
                 .biquad_coefficients_at(self.rate, frequency, gain, width)
                 .map_err(|_| NativeError::Message("Invalid live EQ parameters"))?;
-            *entry = Some((inputs, [c.b0, c.b1, c.b2, c.a1, c.a2]));
+            *entry = Some((inputs, coefficients_array(c)));
         }
         Ok(())
     }

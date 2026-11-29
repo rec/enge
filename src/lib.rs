@@ -187,6 +187,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_class::<filters::PreparedFilterParameters>()?;
+    module.add_class::<filters::PreparedSampleEqualizer>()?;
     module.add_class::<modulation::PreparedModulation>()?;
     module.add_class::<control::PreparedTempoMap>()?;
     module.add_function(wrap_pyfunction!(control::sample_control_ramp, module)?)?;

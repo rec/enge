@@ -312,6 +312,24 @@ class OfflineSampler:
             }
         self.common_settings = definition.document.body.settings
         self.slot_settings = definition.settings
+        self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
+        if backend == "native":
+            common_bands = self.common_settings.processing.equalizer
+            common_document = dumps([b.model_dump(mode="json") for b in common_bands])
+            self.native_equalizers = {
+                name: _native.PreparedSampleEqualizer(
+                    dumps(
+                        [
+                            b.model_dump(mode="json")
+                            for b in settings.processing.equalizer
+                        ]
+                    ),
+                    common_document,
+                    definition.sample_rate,
+                )
+                for name, settings in self.slot_settings.items()
+                if common_bands or settings.processing.equalizer
+            }
         self.controls = synth.ControlRenderer(
             definition.sample_rate,
             declarations,
@@ -623,16 +641,13 @@ class OfflineSampler:
                 slot_tuning, slot_gains, slot_filters = synth.processing_parameters(
                     settings, slot_values, rate, position, size, backend=self.backend
                 )
-                equalizer = _equalizer_coefficients(
-                    settings,
-                    common,
-                    slot_values,
-                    common_values,
-                    self.definition.equalizer[voice.template],
-                    rate,
-                    size,
-                )
                 if self.backend == "native":
+                    prepared_eq = self.native_equalizers.get(voice.template)
+                    equalizer = (
+                        prepared_eq.resolve(slot_values, common_values, size)
+                        if prepared_eq is not None
+                        else None
+                    )
                     try:
                         ratios = _native.tuned_sample_ratios(
                             pitch_ratio, tuning, slot_tuning
@@ -642,6 +657,15 @@ class OfflineSampler:
                             "Sample pitch ratios must be a positive finite vector"
                         ) from error
                 else:
+                    equalizer = _equalizer_coefficients(
+                        settings,
+                        common,
+                        slot_values,
+                        common_values,
+                        self.definition.equalizer[voice.template],
+                        rate,
+                        size,
+                    )
                     ratios = pitch_ratio * np.exp2((tuning + slot_tuning) / 1200)
                 output[offset : offset + size] += voice.renderer.render(
                     sample,

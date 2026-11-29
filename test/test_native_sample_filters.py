@@ -13,7 +13,9 @@ from ufor.samples import instrument, processing, trace
 from enge import live, sample_instrument
 
 
-def test_sample_eq_tracks_control_ramp_through_snapshot_restore(tmp_path: Path) -> None:
+def test_sample_eq_tracks_control_ramp_through_snapshot_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rate, change, duration = 48_000, 12_000, 480
     raw = sample_score(frames=rate).model_dump(mode="json")
     settings = raw["body"]["settings"]
@@ -109,13 +111,24 @@ def test_sample_eq_tracks_control_ramp_through_snapshot_restore(tmp_path: Path) 
         y1, y2 = c.a1 * y + y2, c.a2 * y
         mono[i] = y
     expected = np.column_stack((mono, 0.25 * mono))
+
+    def unexpected_python_coefficients(*args: object) -> None:
+        pytest.fail("Native sampler resolved EQ coefficients in Python")
+
     for backend in ("numpy", "native"):
-        renderer = sample_instrument.OfflineSampler(prepared, backend)
-        check_audio(
-            tmp_path / f"{backend}-cc-eq.wav",
-            renderer.advance(actions, 0, rate),
-            expected,
-        )
+        with monkeypatch.context() as patch:
+            if backend == "native":
+                patch.setattr(
+                    sample_instrument,
+                    "_equalizer_coefficients",
+                    unexpected_python_coefficients,
+                )
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            check_audio(
+                tmp_path / f"{backend}-cc-eq.wav",
+                renderer.advance(actions, 0, rate),
+                expected,
+            )
 
     live_engine = live.NativeLiveEngine(
         {"sample": sample_instrument.PersistentSampler(prepared, voices=1)}, rate

@@ -348,6 +348,8 @@ sample, retaining its filter delays across coefficient changes and snapshot
 restore. Slot bands run before instrument bands. Octave bandwidth stays
 constant when a route changes only the center frequency. Live callbacks
 cache the last coefficients in preallocated per-voice storage.
+The native offline sampler uses the same uFor coefficient resolver for
+its blocks and reuses coefficients while a band's inputs stay constant.
 
 The native sampler prepares a Rust uFor pitch mapping per slot. Each onset
 uses the resolved `pitch_hz`, the sample's reference frequency, and the voice's

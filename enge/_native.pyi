@@ -414,6 +414,15 @@ class PreparedModulation:
         defaults: dict[tuple[str, str], np.ndarray] | None = None,
     ) -> dict[tuple[str, str], np.ndarray]: ...
 
+class PreparedSampleEqualizer:
+    def __init__(self, slot: str, common: str, rate: int) -> None: ...
+    def resolve(
+        self,
+        slot: dict[tuple[str, str], np.ndarray],
+        common: dict[tuple[str, str], np.ndarray],
+        frames: int,
+    ) -> np.ndarray | None: ...
+
 class PreparedFilterParameters:
     def __init__(self, document: str, rate: int) -> None: ...
     def resolve(
