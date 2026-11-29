@@ -220,7 +220,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_class::<performance::MidiHeldNotes>()?;
     module.add_class::<performance::MidiFileClock>()?;
-    module.add_class::<performance::PreparedVoiceEligibility>()?;
     module.add_class::<performance::PreparedOscillator>()?;
     module.add_function(wrap_pyfunction!(
         performance::yamaha_patch_diagnostic,
@@ -242,10 +241,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_voice_start, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        performance::schedule_envelfo_commands,
-        module
-    )?)?;
+    module.add_function(wrap_pyfunction!(performance::prepare_synth_trace, module)?)?;
     module.add_class::<effects::runtime::EffectRuntime>()?;
     module.add_class::<live::LiveRuntimeSnapshot>()?;
     module.add_class::<queue::ActionQueue>()?;

@@ -399,8 +399,10 @@ file and live input, rendering and portamento. Closeout reran 50 focused cases
 covering converter and MIDI file behavior, synth pitch admission, persistent FM,
 pitch-independent noise, and sampler pitch and continuation. All passed.
 
-Python continues to resolve resources and references, build performance traces,
-and validate complete instrument and effect settings. The
+Python continues to resolve resources and references, assemble sampler traces,
+and validate complete instrument and effect settings. Native synth-family
+trace preparation runs in Rust and returns ordered actions and a lifecycle
+snapshot to Python. The
 [native modulation contract](envelfo-contract.md#modulation-route-preparation-and-shared-mathematics)
 describes the later SoundSettings, FM, and initial effect target integration.
 Native generator preparation and synth-family command scheduling decode the
@@ -437,10 +439,9 @@ ordering and weighting remain separate milestones.
 
 The DX7, TX81Z, and WT11 renderers use Rust uFor to check edit-buffer
 structure and diagnose invalid patch parameters during voice construction.
-MIDI rendering prepares Yamaha performance traces with Rust uFor's voice
-selection and lifecycle rules, including validation of shared TX81Z output
-and LFO declarations. Enge owns playback limits, chip emulation, and
-renderer state.
+MIDI rendering prepares the full Yamaha performance trace in Rust uFor,
+including validation of shared TX81Z output and LFO declarations. Enge owns
+playback limits, chip emulation, and renderer state.
 
 Sampler trace and render preparation send the authored sampler body to Rust
 uFor for eligibility, slot-group inheritance, and playback. Rust resolves

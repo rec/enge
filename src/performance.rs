@@ -6,17 +6,15 @@ use pyo3::prelude::*;
 use pyo3::types::PyInt;
 use std::collections::BTreeMap;
 use ufor::codec::{self, Format};
-use ufor::control::schedule::{EventCoordinate, schedule_commands};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
-use ufor::number::Rational;
 use ufor::oscillator::{Oscillator, PhaseOrigin, phase_at_frame};
 use ufor::performance_binding::{ControlValue, HeldNotes, MidiBindings, RepeatedKeyRelease};
 use ufor::samples::controls::ControlDeclaration;
 use ufor::samples::playback::{self, sample_step, tuned_pitch_ratio};
 use ufor::samples::routing::{ChannelRoute, channel_matrix, sampler_matrix};
 use ufor::score::Score;
-use ufor::synth::SynthInstrument;
+use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::voice_start;
@@ -24,7 +22,6 @@ use ufor::yamaha::Patch;
 
 use crate::score_library::{self, ScoreLibraryEntry};
 
-type CommandCoordinate = (i64, u64, Option<(i64, i64)>);
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
 #[pyfunction(signature = (model, patch, additional=None, additional2=None))]
@@ -386,35 +383,6 @@ impl PreparedOscillator {
 }
 
 #[pyfunction]
-#[pyo3(signature = (tempo, sample_rate, events, *, max_records=10_000))]
-pub(crate) fn schedule_envelfo_commands(
-    tempo: &str,
-    sample_rate: i64,
-    events: Vec<CommandCoordinate>,
-    max_records: usize,
-) -> PyResult<Vec<(usize, i64, u64)>> {
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
-    let tempo = codec::parse_tempo_map(tempo, Format::Json, limits).map_err(invalid)?;
-    let events = events
-        .into_iter()
-        .map(|(tick, ordinal, division)| {
-            Ok(EventCoordinate {
-                tick,
-                ordinal,
-                quantize_beats: division.map(|(n, d)| Rational::new(n, d)).transpose()?,
-            })
-        })
-        .collect::<Result<Vec<_>, ufor::error::Error>>()
-        .map_err(invalid)?;
-    Ok(schedule_commands(&tempo, sample_rate, &events)
-        .map_err(invalid)?
-        .into_iter()
-        .map(|event| (event.index, event.tick, event.ordinal))
-        .collect())
-}
-
-#[pyfunction]
 #[pyo3(signature = (seed, voice_id, pitch_hz, frequency_offset_hz, is_noise))]
 pub(crate) fn prepare_voice_start(
     seed: u64,
@@ -430,50 +398,45 @@ pub(crate) fn prepare_voice_start(
     Ok((values.pitch_hz, values.envelfo_key, values.noise_key))
 }
 
-#[pyclass(frozen, skip_from_py_object)]
-pub(crate) struct PreparedVoiceEligibility(SynthInstrument);
-
-#[pymethods]
-impl PreparedVoiceEligibility {
-    #[new]
-    #[pyo3(signature = (document, *, is_score=false, max_records=10_000))]
-    fn new(document: &str, is_score: bool, max_records: usize) -> PyResult<Self> {
-        PreparationLimits::new(max_records)
-            .and_then(|limits| {
-                if is_score {
-                    let Score::SynthInstrument(score) =
-                        codec::parse_score(document, Format::Json, limits)?
-                    else {
-                        return Err(ufor::error::Error::Invalid(
-                            "expected a synth instrument score".into(),
-                        ));
-                    };
-                    Ok(score.into_body())
-                } else {
-                    codec::parse_synth_instrument(document, Format::Json, limits)
-                }
-            })
-            .map(Self)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
-    }
-
-    #[getter]
-    fn sustain_pressed(&self) -> bool {
-        self.0.sustain_pressed()
-    }
-
-    fn validate_event(&self, payload: &str) -> PyResult<()> {
-        validate_event_payload(payload, self.0.controls())
-    }
-
-    fn matching_voices(&self, trigger: &str, key: i64, velocity: f64) -> PyResult<Vec<String>> {
-        let trigger = serde_json::from_value(serde_json::Value::String(trigger.to_owned()))
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(self
-            .0
-            .voices()
-            .matching_voices(trigger, key, velocity)
-            .map(|name| name.as_str().to_owned())
-            .collect())
-    }
+#[pyfunction]
+#[pyo3(signature = (document, events, seed, *, is_score=false, clock=None, max_records=10_000))]
+pub(crate) fn prepare_synth_trace(
+    document: &str,
+    events: Vec<String>,
+    seed: u64,
+    is_score: bool,
+    clock: Option<(&str, i64)>,
+    max_records: usize,
+) -> PyResult<String> {
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
+    let instrument = if is_score {
+        let Score::SynthInstrument(score) =
+            codec::parse_score(document, Format::Json, limits).map_err(invalid)?
+        else {
+            return Err(PyValueError::new_err("expected a synth instrument score"));
+        };
+        score.into_body()
+    } else {
+        codec::parse_synth_instrument(document, Format::Json, limits).map_err(invalid)?
+    };
+    let events = events
+        .iter()
+        .map(|event| codec::parse_performance_event(event, Format::Json))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let tempo = clock
+        .map(|(tempo, rate)| {
+            codec::parse_tempo_map(tempo, Format::Json, limits).map(|tempo| (tempo, rate))
+        })
+        .transpose()
+        .map_err(invalid)?;
+    let trace = trace::prepare(
+        &instrument,
+        &events,
+        seed,
+        tempo.as_ref().map(|(tempo, rate)| (tempo, *rate)),
+    )
+    .map_err(invalid)?;
+    serde_json::to_string(&trace).map_err(|error| PyValueError::new_err(error.to_string()))
 }

@@ -503,23 +503,15 @@ class PreparedOscillator:
 def oscillator_phase(
     frame: int | float, frequency_hz: float, sample_rate: int
 ) -> float: ...
-
-class PreparedVoiceEligibility:
-    def __init__(
-        self, document: str, *, is_score: bool = False, max_records: int = 10000
-    ) -> None: ...
-    @property
-    def sustain_pressed(self) -> bool: ...
-    def validate_event(self, payload: str) -> None: ...
-    def matching_voices(self, trigger: str, key: int, velocity: float) -> list[str]: ...
-
-def schedule_envelfo_commands(
-    tempo: str,
-    sample_rate: int,
-    events: list[tuple[int, int, tuple[int, int] | None]],
+def prepare_synth_trace(
+    document: str,
+    events: list[str],
+    seed: int,
     *,
+    is_score: bool = False,
+    clock: tuple[str, int] | None = None,
     max_records: int = 10000,
-) -> list[tuple[int, int, int]]: ...
+) -> str: ...
 def prepare_voice_start(
     seed: int,
     voice_id: str,

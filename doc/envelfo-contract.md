@@ -380,8 +380,8 @@ report is `build/rust-ufor-sample-variation-audit.xml`.
 Native MIDI trace preparation uses Rust uFor to plan voice retirements
 before starting a selected batch for sampler, synth, FM and noise. The
 planner applies chokes, per-part sampler pools in name order, then the
-instrument-wide policy. Python supplies the selected batch and active voices
-and records the resulting retirement actions in the trace.
+instrument-wide policy. The sampler's Python trace supplies the selected
+batch and active voices. The Rust synth-family trace owns that state directly.
 Voice admission passed 201 focused macOS tests with zero heap operations
 inside 3,421 successful and six failed callbacks. The generated report is
 `build/rust-ufor-voice-admission-audit.xml`.
@@ -389,15 +389,17 @@ inside 3,421 successful and six failed callbacks. The generated report is
 Native MIDI trace preparation also uses Rust uFor to classify key releases
 and sustain transitions for sampler, synth, FM and noise. The planner
 keeps sustain scoped to each part and returns deferred releases in onset
-order. Python applies release layers against the current voice state and
-records the actions and snapshots. The bridge reads the host's accumulated
-trigger history without applying score document limits to that state.
+order. Sampler Python applies the layers against its voice state and records
+the actions and snapshots. Its bridge reads the accumulated trigger history
+without applying score document limits to that state. Synth-family Rust
+applies the layers directly.
 Release planning passed 204 focused macOS tests with zero heap operations
 inside 3,421 successful and six failed callbacks. The generated report is
 `build/rust-ufor-voice-release-audit.xml`.
 
-Native MIDI rendering uses `synth.prepare_trace` for oscillator synth, FM
-and noise. Rust uFor validates the mapped voices, SoundSettings, and shared
+Native MIDI rendering uses `synth.prepare_trace` for oscillator synth, FM,
+noise and Yamaha. Rust uFor prepares the ordered actions and lifecycle
+snapshot. It validates the mapped voices, SoundSettings, and shared
 instrument declarations before selecting voices in authored order for onset,
 release and sustain events. FM modulation targets resolve against each
 voice's own graph. The trace provides the original onset velocity for
@@ -423,8 +425,8 @@ When a host supplies a tempo map and sample rate, `synth.prepare_trace`
 schedules quantized EnveLFO commands with Rust uFor. It uses exact beat
 arithmetic, rounds up to the dispatch frame, and assigns moved commands
 ordinals after the authored events at that frame. A seek or unreachable
-target cancels a pending command. Python applies the scheduled coordinates
-to the existing trace actions.
+target cancels a pending command. Rust uses the scheduled coordinates when
+building the trace actions returned to Python.
 Command scheduling passed 113 focused macOS tests with zero heap operations
 inside 2,119 successful and six failed callbacks. The generated report is
 `build/rust-ufor-command-schedule-audit.xml`.

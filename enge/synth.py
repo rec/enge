@@ -44,7 +44,7 @@ from ufor.envelfo import (
     Sum,
     Threshold,
 )
-from ufor.events import PerformanceEvent
+from ufor.events import EnvelfoChange, PerformanceEvent
 from ufor.oscillator import Oscillator, Waveform
 from ufor.samples import controls, processing
 from ufor.samples.processing import (
@@ -71,8 +71,6 @@ from . import (
     envelfo_graph,
     filters,
     native,
-    voice_admission,
-    voice_release,
 )
 from .lfo import lfo_samples
 
@@ -533,42 +531,26 @@ def prepare_trace(
     sample_rate: int | None = None,
     max_records: int = 10_000,
 ) -> synth_trace.SynthTrace:
-    """Prepare synth-family actions with Rust uFor voice and release rules."""
-    eligibility = _native.PreparedVoiceEligibility(
-        definition.model_dump_json(),
-        is_score=isinstance(definition, SynthInstrumentScore),
-        max_records=max_records,
+    """Prepare synth-family actions and lifecycle state in Rust uFor."""
+    clock = (
+        (tempo_map.model_dump_json(), sample_rate)
+        if tempo_map is not None
+        and type(sample_rate) is int
+        and any(
+            isinstance(e, EnvelfoChange) and e.quantize_beats is not None
+            for e in events
+        )
+        else None
     )
-
-    def schedule(
-        tempo: TempoMap, rate: int, coordinates: list[tuple[int, int, Fraction | None]]
-    ) -> list[tuple[int, int, int]]:
-        return _native.schedule_envelfo_commands(
-            tempo.model_dump_json(),
-            rate,
-            [
-                (t, o, (d.numerator, d.denominator) if d is not None else None)
-                for t, o, d in coordinates
-            ],
+    return synth_trace.SynthTrace.model_validate_json(
+        _native.prepare_synth_trace(
+            definition.model_dump_json(),
+            [e.model_dump_json() for e in events],
+            seed,
+            is_score=isinstance(definition, SynthInstrumentScore),
+            clock=clock,
             max_records=max_records,
         )
-
-    def validate_event(event: PerformanceEvent) -> None:
-        eligibility.validate_event(event.model_dump_json(exclude={"tick", "ordinal"}))
-
-    return synth_trace.prepare(
-        definition.body if isinstance(definition, SynthInstrumentScore) else definition,
-        events,
-        seed,
-        tempo_map=tempo_map,
-        sample_rate=sample_rate,
-        admit_voices=voice_admission.native_retirements,
-        release_plan=voice_release.native_release_plan,
-        eligible_voices=eligibility.matching_voices,
-        prepare_start=_native.prepare_voice_start,
-        schedule=schedule,
-        validate_event=validate_event,
-        prepare_sustain=lambda _sustain, _control: eligibility.sustain_pressed,
     )
 
 
