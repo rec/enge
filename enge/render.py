@@ -81,15 +81,16 @@ def render_midi(
             | yamaha_instrument.OfflineYamaha
         )
         if isinstance(score, instrument.SampleInstrumentScore):
+            prepared = sample_instrument.prepare(score, assets)
             renderer = sample_instrument.OfflineSampler(
-                sample_instrument.prepare(score, assets), backend, control_interval
+                prepared, backend, control_interval
             )
-            prepare_trace = (
-                sample_instrument.prepare_trace
+            sampled_trace = (
+                sample_instrument.prepare_trace(prepared, events, seed=0)
                 if backend == "native"
-                else trace.prepare
+                else trace.prepare(score.body, events, seed=0)
             )
-            actions = prepare_trace(score.body, events, seed=0).actions
+            actions = sampled_trace.actions
         else:
             if isinstance(score.body.voices[0], YamahaVoiceTemplate):
                 if backend != "numpy":

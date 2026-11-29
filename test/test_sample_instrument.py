@@ -756,22 +756,23 @@ def test_sampler_consumes_sustain_controls_and_group_envelope_with_restores(
     ramp = np.arange(96000, dtype=np.float64) / 96000
     audio = np.column_stack([ramp, 1 - ramp])
     prepared = sample_instrument.prepare(document, {"asset": audio})
-    prepare_trace = (
-        sample_instrument.prepare_trace if backend == "native" else trace.prepare
-    )
-    actions = prepare_trace(
-        document.body,
-        [
-            onset(pitch=220),
-            change(120, 1),
-            change(1000, 1, "pedal", scope="part"),
-            change(12000, 1, "bend"),
-            Release(tick=18000, ordinal=0, part="main", trigger_id="note"),
-            change(24000, 0, "pedal", scope="part"),
-            change(27000, 0.2),
-        ],
-        seed=0,
-    ).actions
+    events = [
+        onset(pitch=220),
+        change(120, 1),
+        change(1000, 1, "pedal", scope="part"),
+        change(12000, 1, "bend"),
+        Release(tick=18000, ordinal=0, part="main", trigger_id="note"),
+        change(24000, 0, "pedal", scope="part"),
+        change(27000, 0.2),
+    ]
+    if backend == "native":
+        prepared_trace = sample_instrument.prepare_trace(prepared, events, seed=0)
+        assert prepared_trace == sample_instrument.prepare_trace(
+            document.body, events, seed=0
+        )
+    else:
+        prepared_trace = trace.prepare(document.body, events, seed=0)
+    actions = prepared_trace.actions
     renderer = sample_instrument.OfflineSampler(prepared, backend=backend)
     boundaries = sorted(
         {

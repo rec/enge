@@ -103,12 +103,17 @@ pub(crate) fn prepare_sampler_trace(
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
     let slots = PreparedSlots::from_json(document, limits).map_err(invalid)?;
+    prepare_trace(&slots, &events, seed)
+}
+
+fn prepare_trace(slots: &PreparedSlots, events: &[String], seed: u64) -> PyResult<String> {
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let events = events
         .iter()
         .map(|event| codec::parse_performance_event(event, Format::Json))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid)?;
-    let trace = trace::prepare(&slots, &events, seed).map_err(invalid)?;
+    let trace = trace::prepare(slots, &events, seed).map_err(invalid)?;
     serde_json::to_string(&trace).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -208,6 +213,10 @@ type PreparedMix = (Vec<Vec<f64>>, Vec<[f64; 5]>);
 
 #[pymethods]
 impl PreparedSampleSlots {
+    fn prepare_trace(&self, events: Vec<String>, seed: u64) -> PyResult<String> {
+        prepare_trace(&self.slots, &events, seed)
+    }
+
     fn resolved_settings(&self) -> PyResult<BTreeMap<&str, String>> {
         self.slots
             .settings()

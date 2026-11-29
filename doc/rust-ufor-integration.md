@@ -483,7 +483,8 @@ sustain state, and keyswitches from the same sampler declaration.
 The prepared slot settings retain authored category order, selection opt-outs,
 and explicit clears.
 Sampler render preparation decodes the complete authored score through Rust
-uFor's versioned codec and reuses the prepared slots. Enge supplies the
+uFor's versioned codec. Native rendering uses the same resolved slots for trace
+preparation, sample playback, and mixing. Enge supplies the
 decoded shapes. Rust checks them against the referenced assets and resolves
 the output and native sample rates.
 

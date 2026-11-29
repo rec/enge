@@ -34,6 +34,7 @@ from . import (
 
 class PreparedSampler(Model, frozen=True):
     document: instrument.SampleInstrumentScore
+    native_slots: _native.PreparedSampleSlots = Field(exclude=True)
     authored_settings: processing.SoundSettings | None = Field(
         default=None, exclude=True
     )
@@ -119,21 +120,27 @@ class NativeSampleVoice(Model, frozen=True):
 
 
 def prepare_trace(
-    definition: instrument.SampleInstrument,
+    definition: instrument.SampleInstrument | PreparedSampler,
     events: list[PerformanceEvent],
     seed: int,
     *,
     max_records: int = 10_000,
 ) -> trace.SampleTrace:
-    """Prepare sampler actions and lifecycle state in Rust uFor."""
-    return trace.SampleTrace.model_validate_json(
-        _native.prepare_sampler_trace(
+    """Prepare sampler actions in Rust uFor, reusing resolved slots when available.
+
+    The record limit applies when decoding an instrument body.
+    """
+    documents = [e.model_dump_json() for e in events]
+    if isinstance(definition, PreparedSampler):
+        prepared = definition.native_slots.prepare_trace(documents, seed)
+    else:
+        prepared = _native.prepare_sampler_trace(
             definition.model_dump_json(),
-            [e.model_dump_json() for e in events],
+            documents,
             seed,
             max_records=max_records,
         )
-    )
+    return trace.SampleTrace.model_validate_json(prepared)
 
 
 def _resolve_slots(
@@ -220,6 +227,7 @@ def prepare(
         )
     return PreparedSampler(
         document=score,
+        native_slots=prepared_slots,
         authored_settings=authored_settings
         if score.body.settings is not authored_settings
         else None,
