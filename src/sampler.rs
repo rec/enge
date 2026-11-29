@@ -19,7 +19,7 @@ use ufor::samples::crossfade::{ControlScope, Crossfade};
 use ufor::samples::cursor::{Cursor, CursorState};
 use ufor::samples::playback::{Mapping, ResolvedSlotPlayback, onset_gain};
 use ufor::samples::slots::PreparedSlots;
-use ufor::samples::variation::DrawEvent;
+use ufor::samples::trace;
 use ufor::score::Score;
 
 #[pyfunction]
@@ -145,72 +145,23 @@ pub(crate) fn prepare_sampler(
 }
 
 #[pyfunction]
-#[pyo3(signature = (seed, part, trigger_id, tick, ordinal))]
-pub(crate) fn draw_sample_range(
-    seed: u64,
-    part: String,
-    trigger_id: Option<String>,
-    tick: i64,
-    ordinal: u64,
-) -> PyResult<f64> {
-    let event = sample_draw_event(seed, part, trigger_id, tick, ordinal)?;
-    Ok(event.random_range_value())
-}
-
-#[pyfunction]
-#[pyo3(signature = (document, seed, part, trigger_id, tick, ordinal, identity))]
-pub(crate) fn resolve_sample_variation(
+#[pyo3(signature = (document, events, seed, *, max_records=10_000))]
+pub(crate) fn prepare_sampler_trace(
     document: &str,
+    events: Vec<String>,
     seed: u64,
-    part: String,
-    trigger_id: Option<String>,
-    tick: i64,
-    ordinal: u64,
-    identity: String,
+    max_records: usize,
 ) -> PyResult<String> {
-    let event = sample_draw_event(seed, part, trigger_id, tick, ordinal)?;
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let variation = codec::parse_sample_variation(document, Format::Json).map_err(invalid)?;
-    let identity = Identifier::new(identity).map_err(invalid)?;
-    let variation = variation.resolve(&event, &identity).map_err(invalid)?;
-    serde_json::to_string(&variation).map_err(|error| PyValueError::new_err(error.to_string()))
-}
-
-fn sample_draw_event(
-    seed: u64,
-    part: String,
-    trigger_id: Option<String>,
-    tick: i64,
-    ordinal: u64,
-) -> PyResult<DrawEvent> {
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    Ok(DrawEvent {
-        seed,
-        part: Identifier::new(part).map_err(invalid)?,
-        trigger_id: trigger_id
-            .map(Identifier::new)
-            .transpose()
-            .map_err(invalid)?,
-        tick,
-        ordinal,
-    })
-}
-
-#[pyfunction]
-pub(crate) fn advance_sample_selection(
-    mode: &str,
-    seed: u64,
-    document: &str,
-) -> PyResult<(String, String)> {
-    let mode = serde_json::from_value(serde_json::Value::String(mode.to_owned()))
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let sequence =
-        codec::parse_sample_selection_sequence(document, Format::Json).map_err(invalid)?;
-    let (choice, next) = sequence.advance(mode, seed).map_err(invalid)?;
-    let next =
-        serde_json::to_string(&next).map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Ok((choice.into(), next))
+    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
+    let slots = PreparedSlots::from_json(document, limits).map_err(invalid)?;
+    let events = events
+        .iter()
+        .map(|event| codec::parse_performance_event(event, Format::Json))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let trace = trace::prepare(&slots, &events, seed).map_err(invalid)?;
+    serde_json::to_string(&trace).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 // Integers stay integers across the binding, including frames beyond 2**53.
@@ -304,52 +255,6 @@ pub(crate) struct PreparedSampleSlots(Arc<PreparedSlots>);
 
 #[pymethods]
 impl PreparedSampleSlots {
-    #[new]
-    #[pyo3(signature = (document, *, max_records=10_000))]
-    fn new(document: &str, max_records: usize) -> PyResult<Self> {
-        PreparationLimits::new(max_records)
-            .and_then(|limits| PreparedSlots::from_json(document, limits))
-            .map(Arc::new)
-            .map(Self)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
-    }
-
-    fn matching_slots(&self, document: &str) -> PyResult<Vec<String>> {
-        let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-        let context =
-            codec::parse_sample_eligibility_context(document, Format::Json).map_err(invalid)?;
-        Ok(self
-            .0
-            .eligibility()
-            .matching_slots(&context)
-            .map_err(invalid)?
-            .into_iter()
-            .map(|name| name.as_str().to_owned())
-            .collect())
-    }
-
-    fn validate_event(&self, payload: &str) -> PyResult<()> {
-        crate::performance::validate_event_payload(payload, self.0.controls())
-    }
-
-    #[getter]
-    fn sustain_pressed(&self) -> bool {
-        self.0.sustain_pressed()
-    }
-
-    fn keyswitches(&self) -> PyResult<BTreeMap<i64, (Option<&str>, bool)>> {
-        Ok(self
-            .0
-            .latched_keys()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?
-            .iter()
-            .map(|switch| {
-                let articulation = switch.articulation.as_ref().map(Identifier::as_str);
-                (switch.key, (articulation, switch.consume))
-            })
-            .collect())
-    }
-
     fn resolved_settings(&self) -> PyResult<BTreeMap<&str, String>> {
         self.0
             .settings()

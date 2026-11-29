@@ -10,40 +10,37 @@ from test_dynamic_synth import change, dynamic_score, onset
 from test_synth import check_audio, score
 from ufor import synth_trace
 from ufor.envelfo import Envelope
-from ufor.events import ControlChange, PerformanceEvent, Release
-from ufor.instrument_trace import ActiveTrigger, RetirementCause, VoiceRetirement
+from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
+from ufor.instrument_trace import RetirementCause, TriggerRelease, VoiceRetirement
 from ufor.samples import instrument, trace
 from ufor.samples.enums import LoopMode
 from ufor.samples.playback import Loop, Playback, Slice
 from ufor.segments import Segment
 from ufor.synth import SynthInstrument
-from ufor.voice_release import KeyRelease, ReleaseRequest
 
-from enge import live, sample_instrument, sampler, synth, voice_admission, voice_release
+from enge import live, sample_instrument, sampler, synth
 from enge.synth import EngineError
 
 
-def test_native_release_plan_accepts_accumulated_trigger_history() -> None:
-    completed = [
-        ActiveTrigger(
-            part="main",
-            trigger_id=f"past-{i}",
-            key=60,
-            velocity=1,
-            physically_released=True,
-            logical_released=True,
+def test_native_trace_releases_latest_trigger_after_accumulating_history() -> None:
+    events: list[PerformanceEvent] = []
+    for i in range(2_048):
+        identity = f"note-{i}"
+        events.extend(
+            [
+                Trigger(
+                    tick=2 * i, ordinal=0, part="main", trigger_id=identity, key=60
+                ),
+                Release(tick=2 * i + 1, ordinal=0, part="main", trigger_id=identity),
+            ]
         )
-        for i in range(25_000)
-    ]
-    held = ActiveTrigger(part="main", trigger_id="held", key=60, velocity=1)
-    plan = voice_release.native_release_plan(
-        ReleaseRequest(
-            triggers=[*completed, held],
-            event=KeyRelease(part="main", trigger_id="held", sustain_pressed=False),
-        )
+    prepared = sample_instrument.prepare_trace(
+        sample_score(frames=32).body, events, 0, max_records=64
     )
-    assert plan.physical_index == len(completed)
-    assert plan.logical_indices == [len(completed)]
+    releases = [a for a in prepared.actions if isinstance(a, TriggerRelease)]
+    assert len(releases) == 2_048
+    assert releases[-1].trigger_id == "note-2047"
+    assert prepared.snapshots[-1].triggers[-1].logical_released
 
 
 def sample_score(
@@ -321,11 +318,9 @@ def test_native_trace_retires_oldest_then_retires_repeated_key(kind: str) -> Non
     else:
         raw = score().body.model_dump(mode="json")
         raw["voice_policy"] = policy
-        synth = SynthInstrument.model_validate(raw)
-        prepared = synth_trace.prepare(
-            synth, events, seed=0, admit_voices=voice_admission.native_retirements
-        )
-        assert prepared == synth_trace.prepare(synth, events, seed=0)
+        definition = SynthInstrument.model_validate(raw)
+        prepared = synth.prepare_trace(definition, events, seed=0)
+        assert prepared == synth_trace.prepare(definition, events, seed=0)
     assert [
         (a.voice_id, a.cause, a.action)
         for a in prepared.actions

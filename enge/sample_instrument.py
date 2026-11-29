@@ -19,9 +19,7 @@ from ufor.samples import (
     instrument,
     playback,
     processing,
-    selection,
     trace,
-    variation,
 )
 from ufor.streams import AudioType
 
@@ -32,8 +30,6 @@ from . import (
     native,
     sampler,
     synth,
-    voice_admission,
-    voice_release,
 )
 
 
@@ -124,33 +120,14 @@ def prepare_trace(
     *,
     max_records: int = 10_000,
 ) -> trace.SampleTrace:
-    """Prepare sampler actions with Rust uFor selection and variation."""
-    slots = _native.PreparedSampleSlots(
-        definition.model_dump_json(),
-        max_records=max_records,
-    )
-
-    def matching_slots(context: trace.EligibilityContext) -> list[str]:
-        return slots.matching_slots(dumps(context))
-
-    def validate_event(event: PerformanceEvent) -> None:
-        slots.validate_event(event.model_dump_json(exclude={"tick", "ordinal"}))
-
-    return trace.prepare(
-        definition,
-        events,
-        seed,
-        eligible_slots=matching_slots,
-        advance_selection=_advance_selection,
-        admit_voices=voice_admission.native_retirements,
-        release_plan=voice_release.native_release_plan,
-        prepare_start=_native.prepare_voice_start,
-        slot_settings=lambda _: _resolve_slots(slots),
-        draw_random_range=_native.draw_sample_range,
-        resolve_variation=_resolve_variation,
-        validate_event=validate_event,
-        prepare_keyswitches=lambda _: slots.keyswitches(),
-        prepare_sustain=lambda _sustain, _control: slots.sustain_pressed,
+    """Prepare sampler actions and lifecycle state in Rust uFor."""
+    return trace.SampleTrace.model_validate_json(
+        _native.prepare_sampler_trace(
+            definition.model_dump_json(),
+            [e.model_dump_json() for e in events],
+            seed,
+            max_records=max_records,
+        )
     )
 
 
@@ -161,37 +138,6 @@ def _resolve_slots(
         n: instrument.ResolvedSlotSettings.model_validate_json(t)
         for n, t in slots.resolved_settings().items()
     }
-
-
-def _advance_selection(
-    definition: selection.Selection, seed: int, sequence: selection.SelectionSequence
-) -> tuple[str, selection.SelectionSequence]:
-    choice, state = _native.advance_sample_selection(
-        definition.mode, seed, sequence.model_dump_json()
-    )
-    return choice, selection.SelectionSequence.model_validate_json(state)
-
-
-def _resolve_variation(
-    definition: variation.Variation,
-    seed: int,
-    part: str,
-    trigger_id: str | None,
-    tick: int,
-    ordinal: int,
-    identity: str,
-) -> variation.ResolvedVariation:
-    return variation.ResolvedVariation.model_validate_json(
-        _native.resolve_sample_variation(
-            definition.model_dump_json(),
-            seed,
-            part,
-            trigger_id,
-            tick,
-            ordinal,
-            identity,
-        )
-    )
 
 
 def prepare(

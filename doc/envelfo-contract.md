@@ -276,9 +276,8 @@ payloads through Rust uFor. This includes trigger control overrides,
 addressed control changes, and LFO and Envelfo command fields. The trace
 planner retains event order and voice lifecycle state.
 
-Native sampler trace preparation asks Rust uFor to validate and prepare its
-latched keyswitch lookup. The sampler trace applies switches per part and
-records explicit clears in its selection snapshot.
+Native sampler trace preparation applies latched keyswitches in Rust uFor
+per part and records explicit clears in its selection snapshot.
 
 Native sampler and synth-family traces prepare their initial sustain state
 from the declared unipolar control default using Rust uFor. A default equal
@@ -359,14 +358,12 @@ Crossfade preparation passed 671 focused macOS tests with zero heap
 operations inside 6,756 successful and seven failed callbacks. The generated
 report is `build/rust-ufor-sample-crossfade-audit.xml`.
 
-`sample_instrument.prepare_trace` prepares sampler actions using Rust uFor to
-filter slots in instrument declaration order, advance cycle, random, and
-shuffle take-selection partitions, and resolve seeded random ranges and voice
-variation. Native MIDI rendering uses this preparation path for sample
-instruments. Python supplies the event context, eligible candidates, and
-take or slot identity, manages trigger and voice lifecycle, and records the
-existing trace snapshots. The offline and live samplers consume the prepared
-actions.
+`sample_instrument.prepare_trace` sends the authored sampler body and
+performance events to Rust uFor. Rust filters slots in declaration order,
+advances cycle, random, and shuffle take-selection partitions, resolves
+seeded variation, and manages trigger and voice lifecycle. Native MIDI
+rendering uses the returned actions and snapshot. The offline and live
+samplers consume the same action format.
 Sampler eligibility passed 691 focused macOS tests with zero heap operations
 inside 7,383 successful and seven failed callbacks. The generated report is
 `build/rust-ufor-sample-eligibility-audit.xml`.
@@ -380,8 +377,8 @@ report is `build/rust-ufor-sample-variation-audit.xml`.
 Native MIDI trace preparation uses Rust uFor to plan voice retirements
 before starting a selected batch for sampler, synth, FM and noise. The
 planner applies chokes, per-part sampler pools in name order, then the
-instrument-wide policy. The sampler's Python trace supplies the selected
-batch and active voices. The Rust synth-family trace owns that state directly.
+instrument-wide policy. Rust owns the selected batch and active voices for
+both native trace paths.
 Voice admission passed 201 focused macOS tests with zero heap operations
 inside 3,421 successful and six failed callbacks. The generated report is
 `build/rust-ufor-voice-admission-audit.xml`.
@@ -389,10 +386,8 @@ inside 3,421 successful and six failed callbacks. The generated report is
 Native MIDI trace preparation also uses Rust uFor to classify key releases
 and sustain transitions for sampler, synth, FM and noise. The planner
 keeps sustain scoped to each part and returns deferred releases in onset
-order. Sampler Python applies the layers against its voice state and records
-the actions and snapshots. Its bridge reads the accumulated trigger history
-without applying score document limits to that state. Synth-family Rust
-applies the layers directly.
+order. Rust applies the release layers directly against accumulated trigger
+history and returns the actions and snapshots to Python.
 Release planning passed 204 focused macOS tests with zero heap operations
 inside 3,421 successful and six failed callbacks. The generated report is
 `build/rust-ufor-voice-release-audit.xml`.

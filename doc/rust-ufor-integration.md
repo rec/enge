@@ -399,10 +399,9 @@ file and live input, rendering and portamento. Closeout reran 50 focused cases
 covering converter and MIDI file behavior, synth pitch admission, persistent FM,
 pitch-independent noise, and sampler pitch and continuation. All passed.
 
-Python continues to resolve resources and references, assemble sampler traces,
-and validate complete instrument and effect settings. Native synth-family
-trace preparation runs in Rust and returns ordered actions and a lifecycle
-snapshot to Python. The
+Python continues to resolve resources and references and validate complete
+instrument and effect settings. Native synth-family and sampler trace
+preparation runs in Rust and returns ordered actions and snapshots to Python. The
 [native modulation contract](envelfo-contract.md#modulation-route-preparation-and-shared-mathematics)
 describes the later SoundSettings, FM, and initial effect target integration.
 Native generator preparation and synth-family command scheduling decode the

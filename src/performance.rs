@@ -4,20 +4,17 @@ use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
-use std::collections::BTreeMap;
 use ufor::codec::{self, Format};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
 use ufor::oscillator::{Oscillator, PhaseOrigin, phase_at_frame};
 use ufor::performance_binding::{ControlValue, HeldNotes, MidiBindings, RepeatedKeyRelease};
-use ufor::samples::controls::ControlDeclaration;
 use ufor::samples::playback::{self, sample_step, tuned_pitch_ratio};
 use ufor::samples::routing::{ChannelRoute, channel_matrix, sampler_matrix};
 use ufor::score::Score;
 use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
-use ufor::voice_start;
 use ufor::yamaha::Patch;
 
 use crate::score_library::{self, ScoreLibraryEntry};
@@ -54,15 +51,6 @@ pub(crate) fn prepare_hold_frames(seconds: &str, sample_rate: i64) -> PyResult<(
     ufor::quantity::exact(seconds, "seconds")
         .and_then(|seconds| duration_frames(seconds, sample_rate))
         .map(|frames| (frames.numerator(), frames.denominator()))
-        .map_err(|error| PyValueError::new_err(error.to_string()))
-}
-
-pub(crate) fn validate_event_payload(
-    payload: &str,
-    controls: &BTreeMap<Identifier, ControlDeclaration>,
-) -> PyResult<()> {
-    codec::parse_performance_payload(payload, Format::Json)
-        .and_then(|event| event.validate_controls(controls))
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -380,22 +368,6 @@ impl PreparedOscillator {
             .gain(note)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
-}
-
-#[pyfunction]
-#[pyo3(signature = (seed, voice_id, pitch_hz, frequency_offset_hz, is_noise))]
-pub(crate) fn prepare_voice_start(
-    seed: u64,
-    voice_id: String,
-    pitch_hz: Option<f64>,
-    frequency_offset_hz: f64,
-    is_noise: bool,
-) -> PyResult<(Option<f64>, u64, Option<u64>)> {
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let id = Identifier::new(voice_id).map_err(invalid)?;
-    let values = voice_start::prepare_values(seed, &id, pitch_hz, frequency_offset_hz, is_noise)
-        .map_err(invalid)?;
-    Ok((values.pitch_hz, values.envelfo_key, values.noise_key))
 }
 
 #[pyfunction]
