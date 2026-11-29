@@ -16,6 +16,7 @@ mod performance;
 mod queue;
 mod runtime;
 mod sampler;
+mod score_library;
 
 use numpy::ndarray::Array2;
 use numpy::{
@@ -213,6 +214,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_class::<live::LiveRuntime>()?;
     module.add_class::<performance::PreparedMidiBindings>()?;
+    module.add_function(wrap_pyfunction!(
+        score_library::materialize_instrument,
+        module
+    )?)?;
     module.add_class::<performance::MidiHeldNotes>()?;
     module.add_class::<performance::MidiFileClock>()?;
     module.add_class::<performance::PreparedVoiceEligibility>()?;

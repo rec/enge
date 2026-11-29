@@ -9,7 +9,6 @@ use ufor::codec::{self, Format};
 use ufor::control::schedule::{EventCoordinate, schedule_commands};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
-use ufor::library::{Entry, Library};
 use ufor::number::Rational;
 use ufor::oscillator::{Oscillator, PhaseOrigin, phase_at_frame};
 use ufor::performance_binding::{ControlValue, HeldNotes, MidiBindings, RepeatedKeyRelease};
@@ -23,16 +22,10 @@ use ufor::time::{PpqnClock, duration_frames};
 use ufor::voice_start;
 use ufor::yamaha::Patch;
 
+use crate::score_library::{self, ScoreLibraryEntry};
+
 type CommandCoordinate = (i64, u64, Option<(i64, i64)>);
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
-type ScoreLibraryEntry = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Vec<String>,
-    Option<String>,
-);
 
 #[pyfunction(signature = (model, patch, additional=None, additional2=None))]
 pub(crate) fn yamaha_patch_diagnostic(
@@ -157,23 +150,8 @@ impl PreparedMidiBindings {
         let limits = PreparationLimits::default();
         let prepare = || {
             let selector = selector.parse()?;
-            limits.check_records(entries.len())?;
-            let entries = entries
-                .into_iter()
-                .map(|(library, address, sha256, name, tags, document)| {
-                    // Keep an unsupported declaration's identity reserved so selection
-                    // cannot fall through to another matching score.
-                    if let Some(score) = document
-                        .as_deref()
-                        .and_then(|text| codec::parse_score(text, Format::Json, limits).ok())
-                    {
-                        Entry::new(library, address, sha256, score)
-                    } else {
-                        Entry::unavailable(library, address, sha256, name, tags)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Library::new(entries, max_depth, limits)?.prepare_midi_bindings(&selector, limits)
+            score_library::prepare(entries, max_depth, limits)?
+                .prepare_midi_bindings(&selector, limits)
         };
         prepare()
             .map(Self)

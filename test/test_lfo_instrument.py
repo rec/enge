@@ -13,13 +13,20 @@ from test_sample_instrument import sample_score
 from test_synth import check_audio, score
 from ufor import envelfo_random, instrument_trace, synth_trace
 from ufor.control import TempoMap
-from ufor.envelfo import LFO, EnvelfoParameter, EnvelfoScore, ParameterReference
+from ufor.envelfo import (
+    LFO,
+    EnvelfoOrigin,
+    EnvelfoParameter,
+    EnvelfoScore,
+    ParameterReference,
+)
 from ufor.events import EnvelfoChange, LFOChange, Release
 from ufor.library import Entry, Library
 from ufor.samples import instrument, processing, trace
 from ufor.synth import SynthInstrumentScore
 
 from enge import live, sample_instrument, synth
+from enge.score_library import materialize_instrument
 
 
 def lfo_settings(scope: str = "voice") -> processing.SoundSettings:
@@ -1949,17 +1956,24 @@ def test_trigger_envelfo_change_reaches_every_started_voice(
     check_audio(tmp_path / f"trigger-layers-{backend}.wav", actual, expected)
 
 
-def test_library_envelfo_materializes_before_synth_preparation(tmp_path: Path) -> None:
-    raw = lfo_score("synth").model_dump(mode="json")
-    raw["body"]["voices"][0]["envelfos"]["envelfo"] = {
+@pytest.mark.parametrize("kind", ["synth", "sampler"])
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+def test_library_materializes_envelfo_before_instrument_preparation(
+    tmp_path: Path, kind: str, backend: Literal["numpy", "native"]
+) -> None:
+    inline = lfo_score(kind)
+    owner = "voices" if kind == "synth" else "slots"
+    raw = inline.model_dump(mode="json")
+    raw["body"][owner][0]["envelfos"]["envelfo"] = {
         "kind": "reference",
         "scope": "voice",
         "score": {"selector": "envelfos:vibrato"},
         "parameters": {"speed": 6},
     }
-    authored = SynthInstrumentScore.model_validate(raw)
-    with pytest.raises(synth.EngineError, match="materialized before rendering"):
-        synth.prepare(authored)
+    authored = type(inline).model_validate(raw)
+    if isinstance(authored, SynthInstrumentScore):
+        with pytest.raises(synth.EngineError, match="materialized before rendering"):
+            synth.prepare(authored)
     library = Library(
         [
             Entry(
@@ -1988,31 +2002,33 @@ def test_library_envelfo_materializes_before_synth_preparation(tmp_path: Path) -
             ),
         ]
     )
-    materialized = library.materialize("envelfos:patch")
-    assert isinstance(materialized, SynthInstrumentScore)
-    inline = lfo_score("synth").model_dump(mode="json")
-    inline["body"]["voices"][0]["envelfos"]["envelfo"]["rate"] = "6"
-    expected = SynthInstrumentScore.model_validate(inline)
+    materialized = materialize_instrument(library, "envelfos:/patch.toml")
+    raw_inline = inline.model_dump(mode="json")
+    raw_inline["body"][owner][0]["envelfos"]["envelfo"]["rate"] = "6"
+    expected = type(inline).model_validate(raw_inline)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
-    actions = synth_trace.prepare(
-        materialized.body,
-        events,
-        seed=0,
-    ).actions
-    expected_actions = synth_trace.prepare(
-        expected.body,
-        events,
-        seed=0,
-    ).actions
-    renderer = synth.OfflineSynth(synth.prepare(materialized))
-    actual_audio = renderer.advance(actions, 0, 48000)
-    expected_audio = synth.OfflineSynth(synth.prepare(expected)).advance(
-        expected_actions, 0, 48000
-    )
+
+    def render(
+        document: SynthInstrumentScore | instrument.SampleInstrumentScore,
+    ) -> tuple[np.ndarray, EnvelfoOrigin | None]:
+        if isinstance(document, SynthInstrumentScore):
+            actions = synth.prepare_trace(document, events, seed=0).actions
+            renderer = synth.OfflineSynth(synth.prepare(document), backend)
+            audio = renderer.advance(actions, 0, 48000)
+            voice = renderer.snapshot().definition.instrument.voices[0]
+            return audio, voice.envelfos["envelfo"].origin
+        actions = sample_instrument.prepare_trace(document.body, events, seed=0).actions
+        assets = {"asset": np.full((96000, 2), 0.2)}
+        sampler = sample_instrument.OfflineSampler(
+            sample_instrument.prepare(document, assets), backend
+        )
+        audio = sampler.advance(actions, 0, 48000)
+        slot = sampler.snapshot().definition.body.slots[0]
+        return audio, slot.envelfos["envelfo"].origin
+
+    actual_audio, origin = render(materialized)
+    expected_audio, _ = render(expected)
     check_audio(tmp_path / "library-vibrato.wav", actual_audio, expected_audio)
-    origin = (
-        renderer.snapshot().definition.instrument.voices[0].envelfos["envelfo"].origin
-    )
     assert origin is not None
     assert origin.identity == "envelfos:/vibrato.toml"
     assert origin.sha256 == "c" * 64

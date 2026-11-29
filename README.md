@@ -509,6 +509,12 @@ ordinals. The converter owns no transport or audio, and the file importer
 delegates conversion to it. See the
 [converter contract](doc/performance-binding.md) for loss and restart behavior.
 
+For rendering from a uFor library, call
+`enge.score_library.materialize_instrument(library, selector)` before engine
+preparation. Rust uFor resolves presets and Envelfo uses. The returned score
+works with the standard instrument preparation functions, with sample assets
+still supplied by the host.
+
 `enge.midi.LiveInput(connection, converters=[...])` adapts a caller-owned,
 queue-mode `middy.midi.Input` configured for MIDI 1.0 bytes and decoded messages.
 `drain(frame=...)` polls at most 128 messages by default and returns named-part

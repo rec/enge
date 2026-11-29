@@ -12,6 +12,7 @@ from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Tuning
 
 from ._native import MidiHeldNotes, PreparedMidiBindings
+from .score_library import _authored_entries
 
 
 class MidiConverter:
@@ -72,17 +73,7 @@ class MidiConverter:
         converter._initialize(source, max_held_notes)
         converter._bindings = PreparedMidiBindings.from_library(
             selector,
-            [
-                (
-                    e.library,
-                    e.address,
-                    e.sha256,
-                    e.name,
-                    e.tags,
-                    e.score.model_dump_json() if e.score is not None else None,
-                )
-                for e in library.entries.values()
-            ],
+            _authored_entries(library),
             library.max_depth,
         )
         return converter

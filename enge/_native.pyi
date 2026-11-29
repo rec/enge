@@ -465,6 +465,11 @@ class PreparedMidiBindings:
     ) -> tuple[str, str, float] | None: ...
     def pitch_bend(self, channel: int, value: int) -> tuple[str, str, float] | None: ...
 
+def materialize_instrument(
+    selector: str,
+    entries: list[tuple[str, str, str | None, str | None, list[str], str | None]],
+    max_depth: int,
+) -> str: ...
 def yamaha_patch_diagnostic(
     model: str,
     patch: bytes,
