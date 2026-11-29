@@ -16,7 +16,7 @@ use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::yamaha::dx7;
-use ufor::yamaha::{Dx7Voice, Tx81zVoice, Wt11Voice};
+use ufor::yamaha::{Dx7Voice, FourOperatorGlobals, FourOperatorModel, Tx81zVoice, Wt11Voice};
 
 use crate::score_library::{self, LibrarySource};
 
@@ -88,6 +88,50 @@ pub(crate) fn prepare_tx81z_operators<'py>(
 }
 
 type Tx81zOperatorPair<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
+
+#[pyfunction]
+pub(crate) fn prepare_tx81z_globals<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+    wt11: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let model = if wt11 {
+        FourOperatorModel::Wt11
+    } else {
+        FourOperatorModel::Tx81z
+    };
+    let globals = FourOperatorGlobals::new(patch, model).map_err(PyValueError::new_err)?;
+    let result = PyDict::new(py);
+    for (name, value) in [
+        ("lfo_speed", globals.lfo_speed),
+        ("lfo_delay", globals.lfo_delay),
+        ("pitch_modulation_depth", globals.pitch_modulation_depth),
+        (
+            "amplitude_modulation_depth",
+            globals.amplitude_modulation_depth,
+        ),
+        ("lfo_waveform", globals.lfo_waveform),
+        (
+            "pitch_modulation_sensitivity",
+            globals.pitch_modulation_sensitivity,
+        ),
+        (
+            "amplitude_modulation_sensitivity",
+            globals.amplitude_modulation_sensitivity,
+        ),
+        ("transpose", globals.transpose),
+        ("portamento_time", globals.portamento_time),
+        ("foot_volume", globals.foot_volume),
+        ("breath_pitch_bias", globals.breath_pitch_bias),
+        ("breath_eg_bias", globals.breath_eg_bias),
+    ] {
+        result.set_item(name, value)?;
+    }
+    result.set_item("lfo_sync", globals.lfo_sync)?;
+    result.set_item("mono", globals.mono)?;
+    result.set_item("portamento_mode", globals.portamento_mode)?;
+    Ok(result)
+}
 
 type PreparedWt11<'py> = (
     Bound<'py, PyBytes>,

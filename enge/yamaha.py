@@ -2,6 +2,7 @@
 
 from math import exp, isfinite, log2, pi, sin
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,11 +13,15 @@ from ._native import (
     prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
+    prepare_tx81z_globals,
     prepare_tx81z_operators,
     prepare_wt11_patch,
 )
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
+
+if TYPE_CHECKING:
+    from ._native import Tx81zGlobals
 
 
 class TX81ZState(BaseModel, frozen=True):
@@ -222,21 +227,31 @@ class TX81ZRenderer:
             or start_frame < 0
         ):
             raise EngineError("Invalid TX81Z note, velocity or sample rate")
-        _, self.lfo_pitch_depth, self.lfo_amplitude_depth = tx81z_lfo_registers(voice)
+        self._globals = tx81z_voice_parameters(voice)
+        self.lfo_pitch_depth = _TX_LFO_REGISTERS[
+            self._globals["pitch_modulation_depth"]
+        ][1]
+        self.lfo_amplitude_depth = _TX_LFO_REGISTERS[
+            self._globals["amplitude_modulation_depth"]
+        ][2]
         for index, maximum in enumerate([7, 99, 99], start=20):
             if additional.data[index] > maximum:
                 raise EngineError(
                     f"TX81Z ACED parameter {index} must be from 0 through {maximum}"
                 )
-        self.pitch_modulation_sensitivity = voice.data[60]
-        self.amplitude_modulation_sensitivity = voice.data[61]
+        self.pitch_modulation_sensitivity = self._globals[
+            "pitch_modulation_sensitivity"
+        ]
+        self.amplitude_modulation_sensitivity = self._globals[
+            "amplitude_modulation_sensitivity"
+        ]
         self.amplitude_modulation_enabled = np.array(
             [o.amplitude_modulation_enable for o, _ in self._patch_operators]
         )
         self._eg_bias_sensitivities = tuple(
             o.eg_bias_sensitivity for o, _ in self._patch_operators
         )
-        sounding_note = note + voice.data[62] - 24
+        sounding_note = note + self._globals["transpose"] - 24
         if sounding_note < 13:
             sounding_note = 13 + (sounding_note - 13) % 12
         elif sounding_note > 108:
@@ -263,12 +278,12 @@ class TX81ZRenderer:
         self.start_pitch_hz = start_pitch_hz
         self.portamento = (
             TX81ZPortamento.start(
-                voice.data[66],
+                self._globals["portamento_time"],
                 sample_rate,
                 start_pitch_hz,
                 self.sounding_pitch_hz,
             )
-            if start_pitch_hz is not None and voice.data[66]
+            if start_pitch_hz is not None and self._globals["portamento_time"]
             else None
         )
         self.envelopes = TX81ZEnvelopeBank(
@@ -354,7 +369,11 @@ class TX81ZRenderer:
             or np.any((breath < 0) | (breath > 1))
         ):
             raise EngineError("TX81Z breath rows must have shape (frames,) in 0..1")
-        if breath is not None and self.voice.data[75] != 50 and np.any(breath):
+        if (
+            breath is not None
+            and self._globals["breath_pitch_bias"] != 50
+            and np.any(breath)
+        ):
             raise EngineError("TX81Z breath pitch bias is not implemented")
         if foot is not None and (
             foot.shape != (frames,)
@@ -385,8 +404,12 @@ class TX81ZRenderer:
             delay = (
                 raw[:, 2].astype(np.uint64) * 255 // raw[:, 3].astype(np.uint64)
             ).astype(np.int64)
-            pitch_depth = ((self.voice.data[56] * 165 >> 6) * delay) >> 8
-            amplitude_depth = ((self.voice.data[57] * 165 >> 6) * delay) >> 8
+            pitch_depth = (
+                (self._globals["pitch_modulation_depth"] * 165 >> 6) * delay
+            ) >> 8
+            amplitude_depth = (
+                (self._globals["amplitude_modulation_depth"] * 165 >> 6) * delay
+            ) >> 8
             if controller_depths is not None:
                 contributions = controller_depths[owners].astype(np.int64)
                 pitch_depth += contributions[:, 0]
@@ -400,7 +423,7 @@ class TX81ZRenderer:
         if self.portamento is not None:
             if (
                 portamento_enabled is not None
-                and not (self.voice.data[63] and self.voice.data[65])
+                and not (self._globals["mono"] and self._globals["portamento_mode"])
                 and (disabled := np.flatnonzero(portamento_enabled < 0.5)).size
             ):
                 at = int(disabled[0])
@@ -456,7 +479,7 @@ class TX81ZRenderer:
             levels = np.maximum(
                 2 ** (-127 / 8), self.levels * 2 ** (-bias.astype(float) / 8)
             )
-        if amount := self.voice.data[67]:
+        if amount := self._globals["foot_volume"]:
             cc = (
                 np.zeros(frames, dtype=np.int64)
                 if foot is None
@@ -588,9 +611,12 @@ class TX81ZRenderer:
             )
         return (
             _tx81z_bias_rows(
-                self._eg_bias_sensitivities, self.voice.data[76], breath, frames
+                self._eg_bias_sensitivities,
+                self._globals["breath_eg_bias"],
+                breath,
+                frames,
             )
-            if self.voice.data[76]
+            if self._globals["breath_eg_bias"]
             else None
         )
 
@@ -781,7 +807,7 @@ class WT11Renderer(TX81ZRenderer):
         self.eg_bias_zero = np.stack(
             [
                 _tx81z_bias_rows(self._eg_bias_sensitivities, a, None, 1)[0]
-                for a in (self.voice.data[76], eg_bias)
+                for a in (self._globals["breath_eg_bias"], eg_bias)
             ]
         )
         self.pitch_envelope = DX7PitchEnvelope(
@@ -882,7 +908,7 @@ class WT11Renderer(TX81ZRenderer):
         if not amount:
             return super()._eg_bias_rows(frames, breath, None)
         bc = _tx81z_bias_rows(
-            self._eg_bias_sensitivities, self.voice.data[76], breath, frames
+            self._eg_bias_sensitivities, self._globals["breath_eg_bias"], breath, frames
         )
         at = _tx81z_bias_rows(self._eg_bias_sensitivities, amount, aftertouch, frames)
         # Both controllers lift one operator attenuation baseline.
@@ -1178,21 +1204,23 @@ def tx81z_lfo_registers(
     voice: tx81z.TX81ZVoice | wt11.WT11Voice,
 ) -> tuple[int, int, int]:
     """Validate globals and prepare native LFS, PMD and AMD register values."""
-    for index, maximum in enumerate(_TX_GLOBAL_LIMITS, start=54):
-        if isinstance(voice, wt11.WT11Voice) and index == 75:
-            maximum = 100
-        if voice.data[index] > maximum:
-            model = "WT11" if isinstance(voice, wt11.WT11Voice) else "TX81Z"
-            raise EngineError(
-                f"{model} VCED parameter {index} must be from 0 through {maximum}"
-            )
-    speed = voice.data[54]
-    rate = (660 * speed) >> 8 if voice.data[59] == 3 else _TX_LFO_REGISTERS[speed][0]
+    globals = tx81z_voice_parameters(voice)
     return (
-        rate,
-        _TX_LFO_REGISTERS[voice.data[56]][1],
-        _TX_LFO_REGISTERS[voice.data[57]][2],
+        tx81z_lfo_rate(globals["lfo_speed"], globals["lfo_waveform"]),
+        _TX_LFO_REGISTERS[globals["pitch_modulation_depth"]][1],
+        _TX_LFO_REGISTERS[globals["amplitude_modulation_depth"]][2],
     )
+
+
+def tx81z_voice_parameters(voice: tx81z.TX81ZVoice | wt11.WT11Voice) -> "Tx81zGlobals":
+    try:
+        return prepare_tx81z_globals(voice.data, isinstance(voice, wt11.WT11Voice))
+    except ValueError as error:
+        raise EngineError(str(error)) from error
+
+
+def tx81z_lfo_rate(speed: int, waveform: int) -> int:
+    return (660 * speed) >> 8 if waveform == 3 else _TX_LFO_REGISTERS[speed][0]
 
 
 def tx81z_detune_step(detune: int, key_code: int) -> int:
@@ -2427,33 +2455,6 @@ _TX_VELOCITY_ATTENUATION = [
     [6, 5, 4, 3, 2, 1, 0],
     [6, 5, 4, 3, 2, 1, 0],
     [6, 5, 4, 3, 2, 1, 0],
-]
-
-# VCED global parameters 54..76, from the TX81Z manual's edit-buffer table.
-_TX_GLOBAL_LIMITS = [
-    99,  # LFO speed
-    99,  # LFO delay
-    99,  # Pitch modulation depth
-    99,  # Amplitude modulation depth
-    1,  # LFO sync
-    3,  # LFO waveform
-    7,  # Pitch modulation sensitivity
-    3,  # Amplitude modulation sensitivity
-    48,  # Transpose
-    1,  # Poly/mono
-    12,  # Pitch bend range
-    1,  # Portamento mode
-    99,  # Portamento time
-    99,  # Foot control volume
-    1,  # Sustain
-    1,  # Portamento
-    1,  # Chorus
-    99,  # Modulation wheel pitch
-    99,  # Modulation wheel amplitude
-    99,  # Breath control pitch
-    99,  # Breath control amplitude
-    99,  # Breath control pitch bias
-    99,  # Breath control EG bias
 ]
 
 # Hexter's provisional full-depth amplitude reduction ratios for AMS 0..3.

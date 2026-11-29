@@ -47,7 +47,7 @@ from ufor import tx81z, wt11
 from ufor.dx7 import DX7Voice
 
 from .synth import EngineError
-from .yamaha import dx7_global_parameters, tx81z_lfo_registers
+from .yamaha import dx7_global_parameters, tx81z_lfo_rate, tx81z_voice_parameters
 
 
 class DX7LFOSnapshot(BaseModel, frozen=True):
@@ -214,20 +214,23 @@ class TX81ZLFOContext:
         *,
         secondary: tx81z.TX81ZVoice | None = None,
     ) -> None:
-        rate, _, _ = tx81z_lfo_registers(voice)
+        globals = tx81z_voice_parameters(voice)
+        second = tx81z_voice_parameters(secondary) if secondary else None
         self.state = TX81ZLFOSnapshot(
-            rate=rate,
-            sync=bool(voice.data[58]),
-            waveform=voice.data[59],
+            rate=tx81z_lfo_rate(globals["lfo_speed"], globals["lfo_waveform"]),
+            sync=globals["lfo_sync"],
+            waveform=globals["lfo_waveform"],
             sample_rate=sample_rate,
             clock_hz=clock_hz,
-            delay=voice.data[55],
-            delay_progress=0 if voice.data[55] else 1,
-            secondary_rate=tx81z_lfo_registers(secondary)[0] if secondary else None,
-            secondary_waveform=secondary.data[59] if secondary else 0,
-            secondary_sync=bool(secondary.data[58]) if secondary else False,
-            secondary_delay=secondary.data[55] if secondary else 0,
-            secondary_delay_progress=0 if secondary and secondary.data[55] else 1,
+            delay=globals["lfo_delay"],
+            delay_progress=0 if globals["lfo_delay"] else 1,
+            secondary_rate=tx81z_lfo_rate(second["lfo_speed"], second["lfo_waveform"])
+            if second
+            else None,
+            secondary_waveform=second["lfo_waveform"] if second else 0,
+            secondary_sync=second["lfo_sync"] if second else False,
+            secondary_delay=second["lfo_delay"] if second else 0,
+            secondary_delay_progress=0 if second and second["lfo_delay"] else 1,
         )
 
     def snapshot(self) -> TX81ZLFOSnapshot:

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict
 
 import numpy as np
 
@@ -560,6 +560,25 @@ def materialize_instrument(
 def prepare_tx81z_operators(
     patch: bytes, additional: bytes
 ) -> list[tuple[dict[str, object], dict[str, object]]]: ...
+
+class Tx81zGlobals(TypedDict):
+    lfo_speed: int
+    lfo_delay: int
+    pitch_modulation_depth: int
+    amplitude_modulation_depth: int
+    lfo_sync: bool
+    lfo_waveform: int
+    pitch_modulation_sensitivity: int
+    amplitude_modulation_sensitivity: int
+    transpose: int
+    mono: bool
+    portamento_mode: bool
+    portamento_time: int
+    foot_volume: int
+    breath_pitch_bias: int
+    breath_eg_bias: int
+
+def prepare_tx81z_globals(patch: bytes, wt11: bool) -> Tx81zGlobals: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[
