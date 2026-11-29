@@ -16,19 +16,78 @@ use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::yamaha::dx7;
-use ufor::yamaha::{Dx7Voice, Patch, Wt11Voice};
+use ufor::yamaha::{Dx7Voice, Tx81zVoice, Wt11Voice};
 
 use crate::score_library::{self, LibrarySource};
 
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
 #[pyfunction]
-pub(crate) fn tx81z_patch_diagnostic(patch: &[u8], additional: &[u8]) -> Option<String> {
-    match Patch::tx81z(patch, additional) {
-        Ok(patch) => patch.parameter_diagnostic(),
-        Err(error) => Some(error.to_string()),
+pub(crate) fn prepare_tx81z_operators<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+    additional: &[u8],
+) -> PyResult<Vec<Tx81zOperatorPair<'py>>> {
+    let voice = Tx81zVoice::new(patch, additional)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let operators = voice.operators().map_err(PyValueError::new_err)?;
+    for operator in operators.iter().rev() {
+        for (value, flag) in [
+            (
+                operator.amplitude_modulation_enable,
+                "amplitude modulation enable",
+            ),
+            (operator.fixed_frequency, "fixed frequency flag"),
+        ] {
+            if value > 1 {
+                return Err(PyValueError::new_err(format!(
+                    "TX81Z operator {} {flag} must be 0 or 1",
+                    operator.number
+                )));
+            }
+        }
     }
+    operators
+        .into_iter()
+        .map(|operator| {
+            let voice = PyDict::new(py);
+            voice.set_item("number", operator.number)?;
+            for (field, value) in [
+                ("attack_rate", operator.attack_rate),
+                ("decay_1_rate", operator.decay_1_rate),
+                ("decay_2_rate", operator.decay_2_rate),
+                ("release_rate", operator.release_rate),
+                ("decay_1_level", operator.decay_1_level),
+                ("level_scaling", operator.level_scaling),
+                ("rate_scaling", operator.rate_scaling),
+                ("eg_bias_sensitivity", operator.eg_bias_sensitivity),
+                (
+                    "key_velocity_sensitivity",
+                    operator.key_velocity_sensitivity,
+                ),
+                ("output_level", operator.output_level),
+                ("coarse", operator.coarse),
+                ("detune", operator.detune),
+            ] {
+                voice.set_item(field, value)?;
+            }
+            voice.set_item(
+                "amplitude_modulation_enable",
+                operator.amplitude_modulation_enable != 0,
+            )?;
+            let extra = PyDict::new(py);
+            extra.set_item("number", operator.number)?;
+            extra.set_item("fixed_frequency", operator.fixed_frequency != 0)?;
+            extra.set_item("fixed_frequency_range", operator.fixed_frequency_range)?;
+            extra.set_item("fine", operator.fine)?;
+            extra.set_item("waveform", operator.waveform)?;
+            extra.set_item("eg_shift", operator.eg_shift)?;
+            Ok((voice, extra))
+        })
+        .collect()
 }
+
+type Tx81zOperatorPair<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
 
 type PreparedWt11<'py> = (
     Bound<'py, PyBytes>,

@@ -217,7 +217,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<performance::MidiFileClock>()?;
     module.add_class::<performance::PreparedOscillator>()?;
     module.add_function(wrap_pyfunction!(
-        performance::tx81z_patch_diagnostic,
+        performance::prepare_tx81z_operators,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_wt11_patch, module)?)?;

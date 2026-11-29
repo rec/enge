@@ -557,7 +557,9 @@ def materialize_instrument(
     source: Path | list[tuple[str, str, str | None, str | None, list[str], str | None]],
     max_depth: int,
 ) -> str: ...
-def tx81z_patch_diagnostic(patch: bytes, additional: bytes) -> str | None: ...
+def prepare_tx81z_operators(
+    patch: bytes, additional: bytes
+) -> list[tuple[dict[str, object], dict[str, object]]]: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[

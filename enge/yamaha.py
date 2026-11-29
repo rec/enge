@@ -12,8 +12,8 @@ from ._native import (
     prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
+    prepare_tx81z_operators,
     prepare_wt11_patch,
-    tx81z_patch_diagnostic,
 )
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
@@ -204,19 +204,17 @@ class TX81ZRenderer:
         *,
         start_frame: int = 0,
     ) -> None:
-        if (
-            diagnostic := tx81z_patch_diagnostic(voice.data, additional.data)
-        ) is not None:
-            raise EngineError(diagnostic)
-        for i in range(4):
-            if voice.data[i * 13 + 8] > 1:
-                raise EngineError(
-                    f"TX81Z operator {4 - i} amplitude modulation enable must be 0 or 1"
-                )
-            if additional.data[i * 5] > 1:
-                raise EngineError(
-                    f"TX81Z operator {4 - i} fixed frequency flag must be 0 or 1"
-                )
+        try:
+            raw_operators = prepare_tx81z_operators(voice.data, additional.data)
+        except ValueError as error:
+            raise EngineError(str(error)) from error
+        self._patch_operators = [
+            (
+                tx81z.TX81ZOperator.model_validate(o),
+                tx81z.TX81ZAdditionalOperator.model_validate(a),
+            )
+            for o, a in raw_operators
+        ]
         if (
             not 0 <= note <= 127
             or not 0 <= velocity <= 127
@@ -233,7 +231,10 @@ class TX81ZRenderer:
         self.pitch_modulation_sensitivity = voice.data[60]
         self.amplitude_modulation_sensitivity = voice.data[61]
         self.amplitude_modulation_enabled = np.array(
-            [o.amplitude_modulation_enable for o in voice.operators]
+            [o.amplitude_modulation_enable for o, _ in self._patch_operators]
+        )
+        self._eg_bias_sensitivities = tuple(
+            o.eg_bias_sensitivity for o, _ in self._patch_operators
         )
         sounding_note = note + voice.data[62] - 24
         if sounding_note < 13:
@@ -273,12 +274,12 @@ class TX81ZRenderer:
         self.envelopes = TX81ZEnvelopeBank(
             envelopes=[
                 TX81ZEnvelope.start(
-                    voice.operator(i),
-                    additional.operator(i),
+                    o,
+                    a,
                     key_code,
                     additional.data[20],
                 )
-                for i in range(1, 5)
+                for o, a in self._patch_operators
             ],
             sample_rate=sample_rate,
         )
@@ -287,9 +288,7 @@ class TX81ZRenderer:
         self.envelopes.remainder = completed % 3 * 64 * sample_rate
         frequencies = []
         detune_offsets = []
-        for number in range(1, 5):
-            operator = voice.operator(number)
-            extension = additional.operator(number)
+        for operator, extension in self._patch_operators:
             frequency = tx81z_base_frequency(operator, extension, sounding_note)
             offset = 0.0
             if not extension.fixed_frequency:
@@ -303,18 +302,14 @@ class TX81ZRenderer:
             detune_offsets.append(offset)
         self.frequencies = np.array(frequencies)
         self.detune_offsets = np.array(detune_offsets)
-        self.ratio_operators = [
-            not additional.operator(i).fixed_frequency for i in range(1, 5)
-        ]
+        self.ratio_operators = [not a.fixed_frequency for _, a in self._patch_operators]
         self.levels = np.array(
             [
-                tx81z_output_gain(
-                    voice.operator(i), voice.algorithm, sounding_note, velocity
-                )
-                for i in range(1, 5)
+                tx81z_output_gain(o, voice.algorithm, sounding_note, velocity)
+                for o, _ in self._patch_operators
             ]
         )
-        self.waveforms = [additional.operator(i).waveform for i in range(1, 5)]
+        self.waveforms = [a.waveform for _, a in self._patch_operators]
         self.operators = TX81ZState()
 
     def render(
@@ -434,8 +429,7 @@ class TX81ZRenderer:
                 detune_offsets = detune_offsets.copy()
                 for i in range(4):
                     if self.ratio_operators[i]:
-                        operator = self.voice.operator(i + 1)
-                        extension = self.additional.operator(i + 1)
+                        operator, extension = self._patch_operators[i]
                         base = _tx81z_ratio_steps(
                             operator, extension, self.sounding_note, delta, detune=False
                         ) * (self.envelopes.clock_hz / (64 * 2**20))
@@ -593,7 +587,9 @@ class TX81ZRenderer:
                 "TX81Z aftertouch must be routed through its breath control"
             )
         return (
-            _tx81z_bias_rows(self.voice, self.voice.data[76], breath, frames)
+            _tx81z_bias_rows(
+                self._eg_bias_sensitivities, self.voice.data[76], breath, frames
+            )
             if self.voice.data[76]
             else None
         )
@@ -784,7 +780,7 @@ class WT11Renderer(TX81ZRenderer):
         self._aftertouch_eg_bias = eg_bias
         self.eg_bias_zero = np.stack(
             [
-                _tx81z_bias_rows(self.voice, a, None, 1)[0]
+                _tx81z_bias_rows(self._eg_bias_sensitivities, a, None, 1)[0]
                 for a in (self.voice.data[76], eg_bias)
             ]
         )
@@ -885,8 +881,10 @@ class WT11Renderer(TX81ZRenderer):
         amount = self._aftertouch_eg_bias
         if not amount:
             return super()._eg_bias_rows(frames, breath, None)
-        bc = _tx81z_bias_rows(self.voice, self.voice.data[76], breath, frames)
-        at = _tx81z_bias_rows(self.voice, amount, aftertouch, frames)
+        bc = _tx81z_bias_rows(
+            self._eg_bias_sensitivities, self.voice.data[76], breath, frames
+        )
+        at = _tx81z_bias_rows(self._eg_bias_sensitivities, amount, aftertouch, frames)
         # Both controllers lift one operator attenuation baseline.
         baseline = np.maximum(self.eg_bias_zero[0], self.eg_bias_zero[1])
         relief = np.maximum(self.eg_bias_zero[0] - bc, self.eg_bias_zero[1] - at)
@@ -1441,7 +1439,10 @@ def _tx81z_ratio_steps(
 
 
 def _tx81z_bias_rows(
-    voice: tx81z.TX81ZVoice, amount: int, positions: np.ndarray | None, frames: int
+    sensitivities: tuple[int, ...],
+    amount: int,
+    positions: np.ndarray | None,
+    frames: int,
 ) -> np.ndarray:
     cc = (
         np.zeros(frames, dtype=np.int64)
@@ -1449,10 +1450,7 @@ def _tx81z_bias_rows(
         else (127 * positions).astype(np.int64)
     )
     return np.column_stack(
-        [
-            _TX_BREATH_ATTENUATION[amount, o.eg_bias_sensitivity, cc]
-            for o in voice.operators
-        ]
+        [_TX_BREATH_ATTENUATION[amount, s, cc] for s in sensitivities]
     ).astype(np.int64)
 
 
