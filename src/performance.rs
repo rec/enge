@@ -17,7 +17,7 @@ use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::yamaha::Patch;
 
-use crate::score_library::{self, ScoreLibraryEntry};
+use crate::score_library::{self, LibrarySource};
 
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
@@ -127,15 +127,11 @@ impl PreparedMidiBindings {
     }
 
     #[staticmethod]
-    fn from_library(
-        selector: &str,
-        entries: Vec<ScoreLibraryEntry>,
-        max_depth: usize,
-    ) -> PyResult<Self> {
+    fn from_library(selector: &str, source: LibrarySource, max_depth: usize) -> PyResult<Self> {
         let limits = PreparationLimits::default();
         let prepare = || {
             let selector = selector.parse()?;
-            score_library::prepare(entries, max_depth, limits)?
+            score_library::prepare(source, max_depth, limits)?
                 .prepare_midi_bindings(&selector, limits)
         };
         prepare()

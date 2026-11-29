@@ -514,6 +514,8 @@ For rendering from a uFor library, call
 preparation. Rust uFor resolves presets and Envelfo uses. The returned score
 works with the standard instrument preparation functions, with sample assets
 still supplied by the host.
+The `library` argument also accepts a `Path` to an explicit `library.toml`
+for native discovery of declarative scores.
 
 `enge.midi.LiveInput(connection, converters=[...])` adapts a caller-owned,
 queue-mode `middy.midi.Input` configured for MIDI 1.0 bytes and decoded messages.

@@ -1,14 +1,15 @@
-//! Native preparation from the host's authored uFor library entries.
+//! Native preparation from local files or host-provided uFor entries.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::path::PathBuf;
 use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
 use ufor::error::Error;
-use ufor::library::{Entry, Library};
+use ufor::library::{Entry, Library, files};
 use ufor::score::Score;
 
-pub(crate) type ScoreLibraryEntry = (
+type ScoreLibraryEntry = (
     String,
     String,
     Option<String>,
@@ -17,11 +18,23 @@ pub(crate) type ScoreLibraryEntry = (
     Option<String>,
 );
 
+#[derive(FromPyObject)]
+pub(crate) enum LibrarySource {
+    Configuration(PathBuf),
+    Entries(Vec<ScoreLibraryEntry>),
+}
+
 pub(crate) fn prepare(
-    entries: Vec<ScoreLibraryEntry>,
+    source: LibrarySource,
     max_depth: usize,
     limits: PreparationLimits,
 ) -> Result<Library, Error> {
+    let entries = match source {
+        LibrarySource::Configuration(config) => {
+            return files::read(&config, max_depth, files::FileLimits::default(), limits);
+        }
+        LibrarySource::Entries(entries) => entries,
+    };
     if entries.len() > limits.max_records() {
         return Err(Error::Limit("score library entries"));
     }
@@ -45,13 +58,13 @@ pub(crate) fn prepare(
 #[pyfunction]
 pub(crate) fn materialize_instrument(
     selector: &str,
-    entries: Vec<ScoreLibraryEntry>,
+    source: LibrarySource,
     max_depth: usize,
 ) -> PyResult<String> {
     let limits = PreparationLimits::default();
     let materialize = || {
         let selector = selector.parse()?;
-        let library = prepare(entries, max_depth, limits)?;
+        let library = prepare(source, max_depth, limits)?;
         let score = library.materialize(&selector, limits)?;
         if !matches!(score, Score::Instrument(_) | Score::SynthInstrument(_)) {
             return Err(Error::Invalid("expected an instrument score".into()));

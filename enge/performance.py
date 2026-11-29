@@ -1,6 +1,7 @@
 """Caller-driven MIDI 1 conversion using resolved uFor performance bindings."""
 
 from json import dumps
+from pathlib import Path
 from typing import NoReturn, Self
 
 from middy import messages
@@ -12,7 +13,7 @@ from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Tuning
 
 from ._native import MidiHeldNotes, PreparedMidiBindings
-from .score_library import _authored_entries
+from .score_library import _library_source
 
 
 class MidiConverter:
@@ -64,17 +65,16 @@ class MidiConverter:
         cls,
         *,
         source: str,
-        library: Library,
+        library: Library | Path,
         selector: str,
         max_held_notes: int = 4096,
     ) -> Self:
-        """Prepare a library binding and its referenced controls and tunings in Rust."""
+        """Resolve MIDI bindings from a Library or an explicit library.toml path."""
         converter = cls.__new__(cls)
         converter._initialize(source, max_held_notes)
         converter._bindings = PreparedMidiBindings.from_library(
             selector,
-            _authored_entries(library),
-            library.max_depth,
+            *_library_source(library),
         )
         return converter
 

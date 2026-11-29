@@ -54,8 +54,11 @@ converter = MidiConverter(
 events = converter.feed(message, tick=destination_tick, ordinal=input_ordinal)
 ```
 
-For a library supplied by the host, configure the converter with
+For a score library, configure the converter with
 `MidiConverter.from_library(source="keyboard-a", library=library, selector="session:/midi/input")`.
+Pass a `Path` to an explicit `library.toml` to discover declarative scores and
+prepare their bindings in Rust. Pass a host-provided `Library` when the host
+supplies authored entries, including executed Python scores.
 
 The host supplies integer destination ticks and nonnegative integer ordinals.
 Pairs `(tick, ordinal)` must increase strictly, including ignored messages;

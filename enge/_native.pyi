@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -487,7 +488,8 @@ class PreparedMidiBindings:
     @staticmethod
     def from_library(
         selector: str,
-        entries: list[tuple[str, str, str | None, str | None, list[str], str | None]],
+        source: Path
+        | list[tuple[str, str, str | None, str | None, list[str], str | None]],
         max_depth: int,
     ) -> PreparedMidiBindings: ...
     def parts(self) -> list[str]: ...
@@ -499,7 +501,7 @@ class PreparedMidiBindings:
 
 def materialize_instrument(
     selector: str,
-    entries: list[tuple[str, str, str | None, str | None, list[str], str | None]],
+    source: Path | list[tuple[str, str, str | None, str | None, list[str], str | None]],
     max_depth: int,
 ) -> str: ...
 def yamaha_patch_diagnostic(

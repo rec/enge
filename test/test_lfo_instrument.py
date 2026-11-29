@@ -1,4 +1,5 @@
 from fractions import Fraction
+from hashlib import sha256
 from itertools import pairwise
 from math import ceil
 from pathlib import Path
@@ -12,6 +13,7 @@ from test_dynamic_synth import onset
 from test_sample_instrument import sample_score
 from test_synth import check_audio, score
 from ufor import envelfo_random, instrument_trace, synth_trace
+from ufor.codec import score_toml
 from ufor.control import TempoMap
 from ufor.envelfo import (
     LFO,
@@ -2002,7 +2004,22 @@ def test_library_materializes_envelfo_before_instrument_preparation(
             ),
         ]
     )
-    materialized = materialize_instrument(library, "envelfos:/patch.toml")
+    source: Library | Path = library
+    expected_digest = "c" * 64
+    if backend == "native":
+        root = tmp_path / "scores"
+        root.mkdir()
+        for entry in library.entries.values():
+            assert entry.score is not None
+            (root / entry.address.lstrip("/")).write_text(
+                score_toml(entry.score), encoding="utf-8"
+            )
+        source = tmp_path / "library.toml"
+        source.write_text(
+            '[[libraries]]\nname = "envelfos"\nroot = "scores"\n', encoding="utf-8"
+        )
+        expected_digest = sha256((root / "vibrato.toml").read_bytes()).hexdigest()
+    materialized = materialize_instrument(source, "envelfos:/patch.toml")
     raw_inline = inline.model_dump(mode="json")
     raw_inline["body"][owner][0]["envelfos"]["envelfo"]["rate"] = "6"
     expected = type(inline).model_validate(raw_inline)
@@ -2031,7 +2048,7 @@ def test_library_materializes_envelfo_before_instrument_preparation(
     check_audio(tmp_path / "library-vibrato.wav", actual_audio, expected_audio)
     assert origin is not None
     assert origin.identity == "envelfos:/vibrato.toml"
-    assert origin.sha256 == "c" * 64
+    assert origin.sha256 == expected_digest
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])

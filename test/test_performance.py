@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -5,6 +6,7 @@ from middy import messages, ump
 from test_sample_instrument import sample_score
 from test_synth import score
 from ufor import events, performance_binding
+from ufor.codec import score_toml
 from ufor.interface import ScoreReference
 from ufor.library import Entry, Library
 from ufor.musical import TuningScore
@@ -59,10 +61,13 @@ def converter(
 
 
 @pytest.mark.parametrize("engine", ["synth", "sampler"])
+@pytest.mark.parametrize("from_files", [False, True])
 def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
     binding: performance_binding.PerformanceBindingScore,
     instrument: SynthInstrumentScore,
     engine: str,
+    from_files: bool,
+    tmp_path: Path,
 ) -> None:
     authored = binding.model_dump()
     authored["body"]["instrument"] = {"path": "../instruments/main.toml"}
@@ -96,8 +101,21 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
             ]
         ]
     )
+    source: Library | Path = library
+    if from_files:
+        root = tmp_path / "local scores"
+        for entry in library.entries.values():
+            assert entry.score is not None
+            path = root / entry.address.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(score_toml(entry.score), encoding="utf-8")
+        source = tmp_path / "library.toml"
+        source.write_text(
+            '[[libraries]]\nname = "session"\nroot = "local scores"\n',
+            encoding="utf-8",
+        )
     converter = MidiConverter.from_library(
-        source="keyboard", library=library, selector="session:/midi/input"
+        source="keyboard", library=source, selector="session:/midi/input"
     )
     control = converter.feed(
         messages.ControlChange(channel=2, controller=11, value=127), tick=2, ordinal=0
