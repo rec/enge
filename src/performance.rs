@@ -442,6 +442,18 @@ impl PreparedMidiBindings {
     fn channel_pressure(&self, channel: u8, value: u8) -> PyResult<Option<(&str, &str, f64)>> {
         control_value(self.0.channel_pressure(channel, value))
     }
+
+    fn polyphonic_pressure(
+        &self,
+        channel: u8,
+        key: u8,
+        value: u8,
+    ) -> PyResult<Option<(&str, f64)>> {
+        self.0
+            .polyphonic_pressure(channel, key, value)
+            .map(|route| route.map(|(part, pressure)| (part.as_str(), pressure)))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
 }
 
 fn control_value(

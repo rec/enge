@@ -289,6 +289,28 @@ def test_channel_pressure_uses_the_bound_part_control(
         ]
 
 
+def test_polyphonic_pressure_routes_the_supplied_key_without_an_onset(
+    binding: performance_binding.PerformanceBindingScore,
+    instrument: SynthInstrumentScore,
+) -> None:
+    raw = binding.model_dump()
+    raw["body"]["midi"][0]["polyphonic_pressure"] = True
+    converter = MidiConverter(
+        source="keys",
+        binding=performance_binding.PerformanceBindingScore.model_validate(raw),
+        instrument=instrument,
+    )
+    assert (
+        converter.feed(
+            messages.PolyPressure(channel=16, note=60, pressure=127), tick=0, ordinal=0
+        )
+        == []
+    )
+    assert converter.feed(
+        messages.PolyPressure(channel=1, note=61, pressure=64), tick=0, ordinal=1
+    ) == [events.KeyPressure(tick=0, ordinal=1, part="main", key=61, value=64 / 127)]
+
+
 def test_unmapped_messages_have_no_implicit_musical_effect(
     converter: MidiConverter, binding: performance_binding.PerformanceBindingScore
 ) -> None:
@@ -297,6 +319,7 @@ def test_unmapped_messages_have_no_implicit_musical_effect(
         messages.NoteOff(channel=16, note=60, velocity=0),
         messages.ProgramChange(channel=1, program=2),
         messages.ChannelPressure(channel=1, pressure=127),
+        messages.PolyPressure(channel=1, note=60, pressure=127),
         messages.TimingClock(),
         messages.SysEx(data=b"\x7d\x01"),
     ]

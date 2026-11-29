@@ -128,6 +128,18 @@ class MidiConverter:
         channel = message.channel
         if channel is None:
             self._fail("MIDI converter requires a channel on channel messages")
+        if isinstance(message, messages.PolyPressure):
+            pressure = self._bindings.polyphonic_pressure(
+                channel, message.note, message.pressure
+            )
+            if pressure is None:
+                return []
+            part, value = pressure
+            return [
+                events.KeyPressure(
+                    tick=tick, ordinal=ordinal, part=part, key=message.note, value=value
+                )
+            ]
         if isinstance(
             message,
             messages.ControlChange | messages.PitchBend | messages.ChannelPressure,
@@ -223,10 +235,7 @@ def converter_parts(converters: list[MidiConverter]) -> list[str]:
     return parts
 
 
-_IGNORED_CHANNEL_MESSAGES = (
-    messages.PolyPressure,
-    messages.ProgramChange,
-)
+_IGNORED_CHANNEL_MESSAGES = (messages.ProgramChange,)
 
 _PERFORMANCE_MESSAGES = (
     messages.NoteOn,
@@ -234,6 +243,7 @@ _PERFORMANCE_MESSAGES = (
     messages.ControlChange,
     messages.PitchBend,
     messages.ChannelPressure,
+    messages.PolyPressure,
 )
 
 _CHANNEL_MESSAGES = (*_PERFORMANCE_MESSAGES, *_IGNORED_CHANNEL_MESSAGES)

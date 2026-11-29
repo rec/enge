@@ -548,6 +548,9 @@ class PreparedMidiBindings:
     def channel_pressure(
         self, channel: int, value: int
     ) -> tuple[str, str, float] | None: ...
+    def polyphonic_pressure(
+        self, channel: int, key: int, value: int
+    ) -> tuple[str, float] | None: ...
 
 def materialize_instrument(
     selector: str,

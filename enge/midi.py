@@ -4,7 +4,7 @@ from pathlib import Path
 
 from middy import events, file_io, messages, midi, smf
 from pydantic import BaseModel
-from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
+from ufor.events import ControlChange, KeyPressure, PerformanceEvent, Release, Trigger
 from ufor.number import MAX_INTEGER
 
 from . import _native
@@ -64,7 +64,9 @@ class LiveInput:
                     for event in converter.feed(
                         item, tick=frame, ordinal=self._ordinal
                     ):
-                        assert isinstance(event, Trigger | Release | ControlChange)
+                        assert isinstance(
+                            event, Trigger | Release | ControlChange | KeyPressure
+                        )
                         assert event.part is not None
                         parts[event.part].append(event)
                 self._ordinal += 1
@@ -138,7 +140,9 @@ def read_midi(
                     for converted in converter.feed(
                         message, tick=frame, ordinal=ordinal
                     ):
-                        assert isinstance(converted, Trigger | Release | ControlChange)
+                        assert isinstance(
+                            converted, Trigger | Release | ControlChange | KeyPressure
+                        )
                         assert converted.part is not None
                         parts[converted.part].append(converted)
         for converter in converters:
