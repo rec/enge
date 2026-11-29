@@ -214,7 +214,9 @@ class TX81ZRenderer:
         start_frame: int = 0,
     ) -> None:
         try:
-            raw_operators = prepare_tx81z_operators(voice.data, additional.data)
+            algorithm, feedback, raw_operators = prepare_tx81z_operators(
+                voice.data, additional.data
+            )
         except ValueError as error:
             raise EngineError(str(error)) from error
         self._patch_operators = [
@@ -224,6 +226,8 @@ class TX81ZRenderer:
             )
             for o, a in raw_operators
         ]
+        self._algorithm = algorithm
+        self._feedback_level = feedback
         if (
             not 0 <= note <= 127
             or not 0 <= velocity <= 127
@@ -326,12 +330,12 @@ class TX81ZRenderer:
         self.ratio_operators = [not a.fixed_frequency for _, a in self._patch_operators]
         self.levels = np.array(
             [
-                tx81z_output_gain(o, voice.algorithm, sounding_note, velocity)
+                tx81z_output_gain(o, algorithm, sounding_note, velocity)
                 for o, _ in self._patch_operators
             ]
         )
         self.waveforms = [a.waveform for _, a in self._patch_operators]
-        _, _, carriers, _ = _tx81z_algorithm(voice.algorithm)
+        _, _, carriers, _ = _tx81z_algorithm(algorithm)
         self._carrier_mask = np.array([i in carriers for i in range(4)])
         self.operators = TX81ZState()
 
@@ -509,12 +513,12 @@ class TX81ZRenderer:
             np.remainder(frequencies / (self.envelopes.clock_hz / 64), 1) * 2**20
         ).astype(np.int64)
         output, self.operators = tx81z_operator_ticks(
-            self.voice.algorithm,
+            self._algorithm,
             self.waveforms,
             self.operators,
             steps,
             gains,
-            self.voice.feedback,
+            self._feedback_level,
         )
         observed = np.concatenate([[[self.held_output]], output])[ends]
         if ticks:
@@ -782,9 +786,14 @@ class WT11Renderer(TX81ZRenderer):
         start_frame: int = 0,
     ) -> None:
         try:
-            ordered_voice, ordered_additional, rates, levels, aftertouch = (
-                prepare_wt11_patch(voice.data, additional.data, additional2.data)
-            )
+            (
+                ordered_voice,
+                ordered_additional,
+                rates,
+                levels,
+                aftertouch,
+                breath_pitch_bias,
+            ) = prepare_wt11_patch(voice.data, additional.data, additional2.data)
         except ValueError as error:
             raise EngineError(str(error)) from error
         pitch_depth, amplitude_depth, pitch_bias, eg_bias = aftertouch
@@ -792,12 +801,8 @@ class WT11Renderer(TX81ZRenderer):
             raise EngineError(
                 "WT11 aftertouch assignments for pitch bias are not implemented"
             )
-        data = bytearray(ordered_voice)
-        # WT11 permits bias 100; the TX81Z core cannot interpret that domain.
-        # Bias is guarded below, so the core receives only the neutral value.
-        data[75] = 50
         super().__init__(
-            tx81z.TX81ZVoice(data=bytes(data)),
+            tx81z.TX81ZVoice(data=ordered_voice),
             tx81z.TX81ZAdditional(data=ordered_additional),
             note,
             velocity,
@@ -809,6 +814,7 @@ class WT11Renderer(TX81ZRenderer):
         self.wt11_voice = voice.model_copy(deep=True)
         self.wt11_additional = additional.model_copy(deep=True)
         self.wt11_additional2 = additional2.model_copy(deep=True)
+        self._wt11_breath_pitch_bias = breath_pitch_bias
         self._aftertouch_depths = (pitch_depth, amplitude_depth)
         self._aftertouch_eg_bias = eg_bias
         self.has_aftertouch_assignments = bool(
@@ -865,7 +871,7 @@ class WT11Renderer(TX81ZRenderer):
                 contributions + (0 if controller_depths is None else controller_depths),
                 255,
             )
-        if breath is not None and self.wt11_voice.data[75] != 50 and np.any(breath):
+        if breath is not None and self._wt11_breath_pitch_bias != 50 and np.any(breath):
             raise EngineError("WT11 breath pitch bias is not implemented")
         pitch = self.pitch_envelope.model_copy(deep=True)
         cents = np.array([1200 * log2(pitch.sample()) for _ in range(frames)])

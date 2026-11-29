@@ -30,7 +30,7 @@ pub(crate) fn prepare_tx81z_operators<'py>(
     py: Python<'py>,
     patch: &[u8],
     additional: &[u8],
-) -> PyResult<Vec<Tx81zOperatorPair<'py>>> {
+) -> PyResult<PreparedTx81z<'py>> {
     let voice = Tx81zVoice::new(patch, additional)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let operators = voice.operators().map_err(PyValueError::new_err)?;
@@ -50,7 +50,7 @@ pub(crate) fn prepare_tx81z_operators<'py>(
             }
         }
     }
-    operators
+    let operators = operators
         .into_iter()
         .map(|operator| {
             let voice = PyDict::new(py);
@@ -87,9 +87,11 @@ pub(crate) fn prepare_tx81z_operators<'py>(
             extra.set_item("eg_shift", operator.eg_shift)?;
             Ok((voice, extra))
         })
-        .collect()
+        .collect::<PyResult<_>>()?;
+    Ok((voice.algorithm(), voice.feedback(), operators))
 }
 
+type PreparedTx81z<'py> = (u8, u8, Vec<Tx81zOperatorPair<'py>>);
 type Tx81zOperatorPair<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
 
 #[pyfunction]
@@ -160,6 +162,7 @@ type PreparedWt11<'py> = (
     (u8, u8, u8),
     (u8, u8, u8),
     (u8, u8, u8, u8),
+    u8,
 );
 
 #[pyfunction]
@@ -297,7 +300,10 @@ pub(crate) fn prepare_wt11_patch<'py>(
     if let Some(error) = voice.parameter_diagnostic() {
         return Err(PyValueError::new_err(error));
     }
-    let (ordered_voice, ordered_additional) = voice.tx81z_operator_order();
+    let (mut ordered_voice, ordered_additional) = voice.tx81z_operator_order();
+    // Keep the authored bias for WT11 admission and give the TX81Z core neutral bias.
+    let breath_pitch_bias = ordered_voice[75];
+    ordered_voice[75] = 50;
     let pitch = voice.pitch_envelope().map_err(PyValueError::new_err)?;
     let [rate1, rate2, rate3] = pitch.rates;
     let [level1, level2, level3] = pitch.levels;
@@ -313,6 +319,7 @@ pub(crate) fn prepare_wt11_patch<'py>(
             aftertouch.pitch_bias,
             aftertouch.eg_bias,
         ),
+        breath_pitch_bias,
     ))
 }
 

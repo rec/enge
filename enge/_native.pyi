@@ -559,7 +559,7 @@ def materialize_instrument(
 ) -> str: ...
 def prepare_tx81z_operators(
     patch: bytes, additional: bytes
-) -> list[tuple[dict[str, object], dict[str, object]]]: ...
+) -> tuple[int, int, list[tuple[dict[str, object], dict[str, object]]]]: ...
 
 class Tx81zGlobals(TypedDict):
     lfo_speed: int
@@ -591,7 +591,12 @@ def prepare_tx81z_algorithm(
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[
-    bytes, bytes, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]
+    bytes,
+    bytes,
+    tuple[int, int, int],
+    tuple[int, int, int],
+    tuple[int, int, int, int],
+    int,
 ]: ...
 def prepare_dx7_globals(patch: bytes) -> list[int]: ...
 def prepare_dx7_algorithm(
