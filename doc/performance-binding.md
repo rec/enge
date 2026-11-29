@@ -11,9 +11,12 @@ transport and audio-clock integration remain host responsibilities.
 Construct one converter per independent input source. Supply a
 `PerformanceBindingScore` and its resolved `SynthInstrumentScore` or
 `SampleInstrumentScore`. Synth, FM and noise share the synth instrument model.
-The host resolves score references, verifies any hashes and ensures that the
-supplied instrument is the referenced target. This adapter does not introduce
-another score loader or infer identity from document names.
+With the direct constructor, the host resolves score references, verifies any
+hashes and ensures that the supplied instrument is the referenced target.
+For scores from a uFor `Library`, `MidiConverter.from_library` takes the library
+and a binding selector. Rust uFor resolves the authored instrument and tuning
+references and checks their pins against the source digests recorded by the host.
+The host still owns discovery and source reading.
 The host must serialize feed, loss, finish and restart calls on each instance;
 the converter does not add threads or locks.
 
@@ -50,6 +53,9 @@ converter = MidiConverter(
 )
 events = converter.feed(message, tick=destination_tick, ordinal=input_ordinal)
 ```
+
+For a library supplied by the host, configure the converter with
+`MidiConverter.from_library(source="keyboard-a", library=library, selector="session:/midi/input")`.
 
 The host supplies integer destination ticks and nonnegative integer ordinals.
 Pairs `(tick, ordinal)` must increase strictly, including ignored messages;

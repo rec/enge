@@ -6,6 +6,9 @@ from test_sample_instrument import sample_score
 from test_synth import score
 from ufor import events, performance_binding
 from ufor.interface import ScoreReference
+from ufor.library import Entry, Library
+from ufor.musical import TuningScore
+from ufor.preset import PresetScore
 from ufor.samples.instrument import SampleInstrumentScore
 from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Computed, FrequencyTable, Tuning
@@ -53,6 +56,78 @@ def converter(
     instrument: SynthInstrumentScore,
 ) -> MidiConverter:
     return MidiConverter(source="keyboard", binding=binding, instrument=instrument)
+
+
+@pytest.mark.parametrize("engine", ["synth", "sampler"])
+def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
+    binding: performance_binding.PerformanceBindingScore,
+    instrument: SynthInstrumentScore,
+    engine: str,
+) -> None:
+    authored = binding.model_dump()
+    authored["body"]["instrument"] = {"path": "../instruments/main.toml"}
+    authored["body"]["midi"][0]["tuning"] = {"selector": "session:concert pitch"}
+    binding = performance_binding.PerformanceBindingScore.model_validate(authored)
+    tuning = TuningScore(
+        name="tuning",
+        title="A4 at 432 Hz",
+        body=Tuning(source=FrequencyTable(first_note=69, frequencies=["432"])),
+    )
+    preset = PresetScore(
+        name="concert pitch",
+        title="Concert pitch",
+        score=ScoreReference(path="tuning.toml"),
+    )
+    target: SynthInstrumentScore | SampleInstrumentScore = instrument
+    if engine == "sampler":
+        sampler = sample_score().model_dump()
+        sampler["body"]["settings"]["controls"] = instrument.model_dump()["body"][
+            "controls"
+        ]
+        target = SampleInstrumentScore.model_validate(sampler)
+    library = Library(
+        [
+            Entry(library="session", address=address, name=s.name, score=s)
+            for address, s in [
+                ("/midi/input.toml", binding),
+                ("/instruments/main.toml", target),
+                ("/pitch/concert.toml", preset),
+                ("/pitch/tuning.toml", tuning),
+            ]
+        ]
+    )
+    converter = MidiConverter.from_library(
+        source="keyboard", library=library, selector="session:/midi/input"
+    )
+    control = converter.feed(
+        messages.ControlChange(channel=2, controller=11, value=127), tick=2, ordinal=0
+    )[0]
+    assert isinstance(control, events.ControlChange)
+    assert (control.part, control.control, control.value) == ("main", "expression", 1)
+    event = converter.feed(
+        messages.NoteOn(channel=2, note=69, velocity=70), tick=2, ordinal=1
+    )[0]
+    assert isinstance(event, events.Trigger)
+    assert (event.part, event.pitch_hz, event.tick, event.ordinal) == (
+        "main",
+        432,
+        2,
+        1,
+    )
+    release = converter.feed(
+        messages.NoteOff(channel=2, note=69, velocity=0), tick=3, ordinal=0
+    )[0]
+    assert isinstance(release, events.Release)
+    assert release.trigger_id == event.trigger_id
+
+    library = Library(
+        list(library.entries.values())
+        + [Entry(library="other", address="/input.py", name=binding.name)]
+    )
+    with pytest.raises(ValueError, match="ambiguous selector"):
+        MidiConverter.from_library(
+            source="keyboard", library=library, selector=binding.name
+        )
 
 
 def test_notes_preserve_exact_host_time_velocity_and_source_identity(

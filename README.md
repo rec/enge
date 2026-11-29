@@ -503,8 +503,10 @@ of middy require Rust, CMake and a C++20 compiler. See
 `enge.performance.MidiConverter` converts decoded middy messages through an
 explicit uFor performance binding, with declared CC/bend targets, tuning,
 oldest/newest repeated-key pairing and bounded per-source state. Hosts supply
-resolved definitions and exact destination ticks/ordinals. It owns no transport
-or audio; the file importer delegates conversion to it. See the
+resolved definitions or a uFor `Library` and binding selector via
+`MidiConverter.from_library`. Hosts also supply exact destination ticks and
+ordinals. The converter owns no transport or audio, and the file importer
+delegates conversion to it. See the
 [converter contract](doc/performance-binding.md) for loss and restart behavior.
 
 `enge.midi.LiveInput(connection, converters=[...])` adapts a caller-owned,

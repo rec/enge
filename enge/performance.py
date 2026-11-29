@@ -1,11 +1,12 @@
 """Caller-driven MIDI 1 conversion using resolved uFor performance bindings."""
 
 from json import dumps
-from typing import NoReturn
+from typing import NoReturn, Self
 
 from middy import messages
 from ufor import events, performance_binding
 from ufor.base import identifier
+from ufor.library import Library
 from ufor.samples.instrument import SampleInstrumentScore
 from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Tuning
@@ -16,7 +17,7 @@ from ._native import MidiHeldNotes, PreparedMidiBindings
 class MidiConverter:
     """Pair notes from one source; own no transport, clock, files or audio.
 
-    The host resolves references and supplies destination ticks and ordinals in
+    The host supplies destination ticks and ordinals in
     strictly increasing (tick, ordinal) order. Source names must be unique among
     converters whose output will be merged. Restart preserves the ID counter.
     The host must serialize all calls on an instance.
@@ -31,9 +32,7 @@ class MidiConverter:
         tunings: dict[str, Tuning] | None = None,
         max_held_notes: int = 4096,
     ) -> None:
-        if type(max_held_notes) is not int or max_held_notes < 1:
-            raise ValueError("max_held_notes must be a positive integer")
-        self._notes = MidiHeldNotes(identifier(source), max_held_notes)
+        self._initialize(source, max_held_notes)
         entries = binding.body.midi
         declarations = (
             instrument.body.settings
@@ -58,6 +57,40 @@ class MidiConverter:
                 }
             ),
         )
+
+    @classmethod
+    def from_library(
+        cls,
+        *,
+        source: str,
+        library: Library,
+        selector: str,
+        max_held_notes: int = 4096,
+    ) -> Self:
+        """Prepare a library binding and its referenced controls and tunings in Rust."""
+        converter = cls.__new__(cls)
+        converter._initialize(source, max_held_notes)
+        converter._bindings = PreparedMidiBindings.from_library(
+            selector,
+            [
+                (
+                    e.library,
+                    e.address,
+                    e.sha256,
+                    e.name,
+                    e.tags,
+                    e.score.model_dump_json() if e.score is not None else None,
+                )
+                for e in library.entries.values()
+            ],
+            library.max_depth,
+        )
+        return converter
+
+    def _initialize(self, source: str, max_held_notes: int) -> None:
+        if type(max_held_notes) is not int or max_held_notes < 1:
+            raise ValueError("max_held_notes must be a positive integer")
+        self._notes = MidiHeldNotes(identifier(source), max_held_notes)
         self._last: tuple[int, int] | None = None
 
     @property
