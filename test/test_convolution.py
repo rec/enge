@@ -81,6 +81,14 @@ def direct_convolution(
     return expected
 
 
+def test_effect_preparation_checks_authored_impulse_assets_and_capacity() -> None:
+    graph = convolution_graph(257)
+    with pytest.raises(ValueError, match="unknown convolution asset"):
+        effects.prepare(graph.model_copy(update={"assets": []}), 48000)
+    with pytest.raises(ValueError, match="maximum_block_frames must be positive"):
+        effects.prepare(graph.model_copy(update={"maximum_block_frames": 0}), 48000)
+
+
 @pytest.mark.parametrize(
     "length,partition", [(1, 1), (255, 256), (256, 256), (257, 256), (513, 128)]
 )

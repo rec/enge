@@ -35,13 +35,14 @@ uses that machinery, including common/slot remapping.
 | enge | Supported audio profiles, parameter/source indices, frames/clocks, voice ownership, prepared storage, rendering and callback policy |
 | Python host | Authoring, resource/reference resolution and orchestration until explicitly migrated |
 
-Rust uFor's score codec supports tuning, scale, oscillator, EnveLFO, sequence,
-automation, performance binding, and synth instrument scores. Native synth-family
-MIDI trace preparation validates the complete score, including its ports and
-timebases. Python resolves instrument resources and validates the remaining
-instrument and effect document types. The partial binding validator
-reports unresolved reference, follower, event and target requirements. Enge
-discharges applicable requirements before building an executable plan.
+Rust uFor validates synth and sampler score documents during native preparation,
+including their ports and timebases. It also checks sampler asset and slice
+references. Enge sends the complete authored effect graph to Rust for topology,
+modulation, capacity, timebase and convolution asset validation. The host
+supplies decoded impulse audio and enge checks that it matches the declared
+rate, channel layout and extent. The partial binding validator reports
+unresolved reference, follower, event and target requirements. Enge discharges
+applicable requirements before building an executable plan.
 
 ## Implementation stages
 

@@ -1601,22 +1601,7 @@ def prepare(
 ) -> PreparedEffects:
     if sample_rate <= 0:
         raise EngineError("Effect sample rate must be positive")
-    native_graph = _native.PreparedEffectGraph(
-        definition.model_dump_json(
-            include={
-                "scope",
-                "owner",
-                "inputs",
-                "processors",
-                "connections",
-                "output",
-                "modulation",
-                "bindings",
-                "envelfos",
-                "event_connections",
-            }
-        ),
-    )
+    native_graph = _native.PreparedEffectGraph(definition.model_dump_json())
     definition = synth.expand_patch_outputs(definition)
     order, layouts, channels, latencies = native_graph.topology(sample_rate)
     if tempo_map is None and any(
