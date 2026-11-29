@@ -499,12 +499,12 @@ def prepare_voice_start(
     frequency_offset_hz: float,
     is_noise: bool,
 ) -> tuple[float | None, int, int | None]: ...
-def prepare_sample_assets(
+def prepare_sampler(
     document: str,
     decoded_shapes: dict[str, tuple[int, ...]],
     *,
     max_records: int = 10000,
-) -> tuple[int, dict[str, int]]: ...
+) -> tuple[int, dict[str, int], PreparedSampleSlots]: ...
 def advance_sample_selection(
     mode: str, seed: int, document: str
 ) -> tuple[str, str]: ...

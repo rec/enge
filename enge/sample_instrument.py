@@ -211,7 +211,7 @@ def prepare(
     output = score.outputs[0].stream
     assert isinstance(output, AudioType)
     try:
-        sample_rate, native_rates = _native.prepare_sample_assets(
+        sample_rate, native_rates, prepared_slots = _native.prepare_sampler(
             score.model_dump_json(),
             {n: a.shape for n, a in audio.items()},
             max_records=max_records,
@@ -242,9 +242,6 @@ def prepare(
     settings: dict[str, processing.SoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
-    prepared_slots = _native.PreparedSampleSlots(
-        score.body.model_dump_json(), max_records=max_records
-    )
     resolved_slots = _resolve_slots(prepared_slots)
     instrument_processing = score.body.settings.processing
     common_bands = [

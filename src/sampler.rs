@@ -16,19 +16,27 @@ use ufor::samples::cursor::{Cursor, CursorState};
 use ufor::samples::playback::{Mapping, ResolvedSlotPlayback, onset_gain};
 use ufor::samples::slots::PreparedSlots;
 use ufor::samples::variation::DrawEvent;
+use ufor::score::Score;
 
 #[pyfunction]
 #[pyo3(signature = (document, decoded_shapes, *, max_records=10_000))]
-pub(crate) fn prepare_sample_assets(
+pub(crate) fn prepare_sampler(
     document: &str,
     decoded_shapes: BTreeMap<String, Vec<usize>>,
     max_records: usize,
-) -> PyResult<(i64, BTreeMap<String, i64>)> {
+) -> PyResult<(i64, BTreeMap<String, i64>, PreparedSampleSlots)> {
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
-    codec::parse_sample_score_inventory(document, Format::Json, limits)
-        .and_then(|inventory| inventory.integer_rates(&decoded_shapes))
-        .map_err(invalid)
+    let Score::Instrument(score) =
+        codec::parse_score(document, Format::Json, limits).map_err(invalid)?
+    else {
+        return Err(PyValueError::new_err("Expected a sample instrument score"));
+    };
+    let (output, rates) = score
+        .inventory()
+        .integer_rates(&decoded_shapes)
+        .map_err(invalid)?;
+    Ok((output, rates, PreparedSampleSlots(score.into_slots())))
 }
 
 #[pyfunction]
@@ -187,7 +195,7 @@ impl SampleBuffer {
 }
 
 #[pyclass(frozen)]
-pub(crate) struct PreparedSampleSlots(PreparedSlots);
+pub(crate) struct PreparedSampleSlots(Arc<PreparedSlots>);
 
 #[pymethods]
 impl PreparedSampleSlots {
@@ -196,6 +204,7 @@ impl PreparedSampleSlots {
     fn new(document: &str, max_records: usize) -> PyResult<Self> {
         PreparationLimits::new(max_records)
             .and_then(|limits| PreparedSlots::from_json(document, limits))
+            .map(Arc::new)
             .map(Self)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }

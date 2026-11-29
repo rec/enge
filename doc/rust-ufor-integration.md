@@ -444,10 +444,10 @@ group references. Trace preparation uses the prepared control domains,
 sustain state, and keyswitches from the same sampler declaration.
 The prepared slot settings retain authored category order, selection opt-outs,
 and explicit clears.
-Sampler render preparation sends the complete authored score for inventory
-validation, including the public ports and slice-to-asset channel routes.
-Enge supplies the decoded shapes. Rust checks them against the referenced
-assets and resolves the output and native sample rates.
+Sampler render preparation decodes the complete authored score through Rust
+uFor's versioned codec and reuses the prepared slots. Enge supplies the
+decoded shapes. Rust checks them against the referenced assets and resolves
+the output and native sample rates.
 
 uFor's shared corpora define the portable contracts. Enge's consumer tests
 exercise the conversion and host behavior using existing audio regressions and
