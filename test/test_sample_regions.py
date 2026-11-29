@@ -168,3 +168,10 @@ def test_looped_region_requires_an_explicit_playback_policy() -> None:
     phrase = phrase.model_copy(update={"notes": [looped, *phrase.notes[1:]]})
     with pytest.raises(ValidationError, match="playback policy"):
         render_regions(phrase, [looped], {}, [0])
+
+
+def test_region_preparation_rejects_an_edited_note_with_the_same_identity() -> None:
+    phrase = _phrase()
+    edited = phrase.notes[0].model_copy(update={"selection_key": 61})
+    with pytest.raises(ValidationError, match="must belong to the source phrase"):
+        render_regions(phrase, [edited], {}, [0])

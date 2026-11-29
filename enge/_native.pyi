@@ -422,6 +422,16 @@ class SampleCrossfades:
 
 def plan_voice_retirements(document: str) -> str: ...
 def plan_voice_release(document: str) -> str: ...
+def prepare_sample_regions(
+    document: str,
+    selected: str,
+    decoded_shapes: dict[str, list[int]],
+    channels: list[int],
+    seam_fade_frames: int,
+    gate: bool,
+    *,
+    max_records: int = 10000,
+) -> list[tuple[str, str, int, int]]: ...
 
 class PreparedSampleSlots:
     def __init__(self, document: str, *, max_records: int = 10000) -> None: ...

@@ -449,6 +449,12 @@ uFor's versioned codec and reuses the prepared slots. Enge supplies the
 decoded shapes. Rust checks them against the referenced assets and resolves
 the output and native sample rates.
 
+The sample-region player prepares both rendering backends through Rust.
+uFor validates the captured phrase and source-note ledger. Enge checks the
+selected notes against that ledger, applies the authored gate or whole-region
+policy, joins contiguous spans, and checks channel and seam-fade constraints
+before creating sampler cursors.
+
 uFor's shared corpora define the portable contracts. Enge's consumer tests
 exercise the conversion and host behavior using existing audio regressions and
 standalone core expectations.
