@@ -2815,7 +2815,7 @@ def test_staged_marker_cues_another_envelfo_at_exact_time(
         np.testing.assert_allclose(native_replay, native_second, atol=0)
 
 
-@pytest.mark.parametrize("child_kind", ["lfo", "stages"])
+@pytest.mark.parametrize("child_kind", ["lfo", "stages", "stage-done"])
 @pytest.mark.parametrize("backend", ["numpy", "native"])
 def test_patch_named_event_output_cues_stage(
     tmp_path: Path, backend: Literal["numpy", "native"], child_kind: str
@@ -2827,18 +2827,32 @@ def test_patch_named_event_output_cues_stage(
         "rate": "1",
         "markers": [{"name": "peak", "position": "1/4"}],
     }
-    if child_kind == "stages":
+    if child_kind != "lfo":
         pulse = {
             "kind": "stages",
             "initial_stage": "playing",
-            "stages": [{"name": "playing", "envelfo": pulse}],
+            "stages": [
+                {
+                    "name": "playing",
+                    "envelfo": pulse
+                    if child_kind == "stages"
+                    else {
+                        "kind": "envelope",
+                        "segments": [{"duration": "1/4 s", "to": 1}],
+                    },
+                }
+            ],
         }
     voice["envelfos"] = {
         "patch": {
             "kind": "patch",
             "envelfos": {"carrier": {"kind": "lfo", "rate": "1"}, "pulse": pulse},
             "outputs": {"signal": "carrier"},
-            "event_outputs": {"strike": "pulse.peak"},
+            "event_outputs": {
+                "strike": "pulse.stage.done"
+                if child_kind == "stage-done"
+                else "pulse.peak"
+            },
         },
         "level": {
             "kind": "stages",

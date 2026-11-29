@@ -83,7 +83,7 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         if not isinstance(parent, envelfo.Patch):
             continue
         for order, connection in enumerate(parent.events):
-            child_name, _, port = connection.source.partition(".")
+            child_name, port = connection.source_endpoint
             threshold = isinstance(parent.envelfos[child_name], envelfo.Threshold)
             if connection.action == "cue" and not threshold:
                 # Preparation already materialized these as voice connections.
@@ -108,7 +108,7 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         source_binding = bindings[connection.source]
         source_body = settings.envelfos[source_binding.reference]
         if isinstance(source_body, envelfo.Patch):
-            child, _, port = source_body.event_outputs[connection.port].partition(".")
+            child, port = source_body.event_output_source(connection.port)
             source = f"patch-{source_binding.reference}-{child}"
         else:
             source, port = outputs[connection.source], connection.port

@@ -284,6 +284,8 @@ and applies its host release and event routing policy.
 Native modulation preparation uses the same dependency rules to admit Patch
 children with no modulation route. It resolves selected signal outputs through
 both Patch bindings and direct child bindings created during expansion.
+The Python graph and native compiler resolve Patch event endpoints through
+uFor, preserving full local port names such as `stage.done`.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

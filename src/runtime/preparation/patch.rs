@@ -249,10 +249,7 @@ impl PreparedPatch {
                 ) {
                     continue;
                 }
-                let (source, port) = connection
-                    .source()
-                    .split_once('.')
-                    .expect("validated Patch event");
+                let (source, port) = connection.source_endpoint();
                 let node = parent
                     .envelfos()
                     .iter()
@@ -387,10 +384,7 @@ impl PreparedPatch {
                 continue;
             }
             for (order, connection) in parent.events().iter().enumerate() {
-                let (source, port) = connection
-                    .source()
-                    .split_once('.')
-                    .expect("validated Patch event");
+                let (source, port) = connection.source_endpoint();
                 if source != child {
                     continue;
                 }
@@ -441,13 +435,9 @@ impl PreparedPatch {
                 if binding.reference().as_str() != parent_name {
                     continue;
                 }
-                let source = parent
-                    .event_outputs()
-                    .iter()
-                    .find(|(n, _)| n.as_str() == connection.port())
-                    .map(|(_, v)| v)
-                    .ok_or_else(|| invalid("Unknown Patch event output"))?;
-                let (origin, port) = source.split_once('.').expect("validated Patch output");
+                let (origin, port) = parent
+                    .event_output_source(connection.port())
+                    .map_err(invalid)?;
                 if origin != child {
                     continue;
                 }

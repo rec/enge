@@ -697,7 +697,7 @@ def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
         parent = voice.envelfos[source_binding.reference]
         if not isinstance(parent, Patch):
             continue
-        child_name, _, port = parent.event_outputs[connection.port].partition(".")
+        child_name, port = parent.event_output_source(connection.port)
         if isinstance(parent.envelfos[child_name], Threshold):
             continue
         child_envelfo = f"patch-{source_binding.reference}-{child_name}"
@@ -721,7 +721,7 @@ def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
         for connection in parent.events:
             if connection.action != "cue":
                 continue
-            child_name, _, port = connection.source.partition(".")
+            child_name, port = connection.source_endpoint
             if isinstance(parent.envelfos[child_name], Threshold):
                 continue
             source_envelfo = f"patch-{parent_name}-{child_name}"
