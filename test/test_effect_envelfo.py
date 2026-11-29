@@ -154,21 +154,19 @@ def test_native_effect_controls_check_authored_processor_identity_and_defaults()
     None
 ):
     graph, _, _, _ = modulated_graph("gain")
-    document = graph.modulation.model_dump_json()
-    processors = [(0, graph.processors[0].model_dump_json())]
-    targets, routes = _native.prepare_effect_controls(
-        document, processors, [(0, 0)], []
-    )
+    targets, routes = _native.PreparedEffectGraph(
+        graph.model_dump_json()
+    ).control_plan()
     assert targets == [(0, 0, -12, 0)]
     assert routes == [(0, -1, 0, 0, [(-1, -3), (1, 3)], -1, 1, "motion")]
-    with pytest.raises(ValueError, match="node does not match processor"):
-        _native.prepare_effect_controls(document, [], [(0, 0)], [])
-    with pytest.raises(ValueError, match="node does not match processor"):
-        _native.prepare_effect_controls(document, processors, [(1, 0)], [])
-    data = json.loads(document)
-    data["parameters"][0]["default"] = -3
+    data = graph.model_dump(mode="json")
+    data["processors"][0]["name"] = "wrong"
+    with pytest.raises(ValueError, match="unknown effect modulation target processor"):
+        _native.PreparedEffectGraph(json.dumps(data))
+    data["processors"][0]["name"] = graph.processors[0].name
+    data["modulation"]["parameters"][0]["default"] = -3
     with pytest.raises(ValueError, match="default must match the processor"):
-        _native.prepare_effect_controls(json.dumps(data), processors, [(0, 0)], [])
+        _native.PreparedEffectGraph(json.dumps(data))
 
 
 def test_effect_preparation_checks_authored_generator_references() -> None:
@@ -191,12 +189,8 @@ def test_native_delay_control_bounds_combine_base_and_depth() -> None:
         "default": 0,
     }
     document["parameters"].append(depth)
-    processors = [(0, graph.processors[0].model_dump_json())]
-    slots = [(0, 0), (0, 3)]
     audio_effects.EffectGraph.model_validate(raw)
-    targets, _ = _native.prepare_effect_controls(
-        json.dumps(document), processors, slots, []
-    )
+    targets, _ = _native.PreparedEffectGraph(json.dumps(raw)).control_plan()
     assert targets == [(0, 0, 0.003, 0.007), (0, 3, 0, 0.002)]
     depth["maximum"] = 0.004
     with pytest.raises(
@@ -206,7 +200,7 @@ def test_native_delay_control_bounds_combine_base_and_depth() -> None:
     with pytest.raises(
         ValueError, match="modulation domains exceed the prepared delay span"
     ):
-        _native.prepare_effect_controls(json.dumps(document), processors, slots, [])
+        _native.PreparedEffectGraph(json.dumps(raw))
 
 
 @pytest.mark.parametrize(

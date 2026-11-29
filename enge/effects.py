@@ -2183,34 +2183,8 @@ def native_live_graph(
             for p in ordered
         ],
         port_names,
-        _native_control_plan(definition),
+        definition.native_graph.control_plan(),
         impulses,
-    )
-
-
-def _native_control_plan(definition: PreparedEffects) -> EffectControlPlan:
-    graph = definition.definition
-    nodes = {n: i for i, n in enumerate(definition.order)}
-    target_owners = {p.target.name for p in graph.modulation.parameters}
-    return _native.prepare_effect_controls(
-        graph.modulation.model_dump_json(),
-        [
-            (nodes[p.name], p.model_dump_json())
-            for p in graph.processors
-            if p.name in target_owners
-        ],
-        [
-            (
-                nodes[p.target.name],
-                definition.parameter_slots[p.target.name][p.target.parameter],
-            )
-            for p in graph.modulation.parameters
-        ],
-        [
-            (b.name, nodes[b.processor])
-            for b in graph.bindings
-            if isinstance(b, FollowerBinding)
-        ],
     )
 
 

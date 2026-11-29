@@ -49,6 +49,9 @@ Enge's Rust adapter orders actions in the host frame window, resolves parameter
 and input slots, and emits command rows with normalized values and authored
 bypass fades. The offline effects paths reuse the same parameter slot table.
 Queue admission stays with the live runtime.
+The control plan uses the topology's validated modulation, processor identities,
+and follower bindings directly. It resolves the target and follower indices
+from the same prepared graph used for live effect actions.
 
 ## Implementation stages
 

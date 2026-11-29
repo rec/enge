@@ -5,14 +5,14 @@ use super::runtime::controls::Definitions;
 use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use ufor::codec::{self, Format};
-use ufor::control::Scope;
 use ufor::effects::actions::PreparedAction;
 use ufor::effects::topology::Topology;
-use ufor::envelfo::{PreparationLimits, preparation_records};
+use ufor::envelfo::PreparationLimits;
 use ufor::identifier::Identifier;
-use ufor::modulation::{Interpolation, Modulation, Operation};
+use ufor::modulation::{Interpolation, Operation};
+use ufor::samples::processing::Binding;
 
 type GraphTopology = (
     Vec<String>,
@@ -141,22 +141,12 @@ impl PreparedEffectGraph {
                     value,
                     duration_frames,
                 } => {
-                    let slot = self
-                        .slots
-                        .get(processor.as_str())
-                        .and_then(|slots| slots.get(parameter.as_str()))
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "no native slot for {}.{}",
-                                processor.as_str(),
-                                parameter.as_str()
-                            ))
-                        })?;
+                    let slot = self.parameter_slot(processor, parameter)?;
                     [
                         offset,
                         0.0,
                         self.nodes[processor] as f64,
-                        *slot as f64,
+                        slot as f64,
                         value,
                         duration_frames as f64,
                     ]
@@ -204,117 +194,82 @@ impl PreparedEffectGraph {
             .map(|rows| rows.into_pyarray(py))
             .map_err(invalid)
     }
+
+    fn control_plan(&self) -> PyResult<Definitions> {
+        let modulation = self.topology.modulation();
+        let mut addresses = BTreeMap::new();
+        let mut targets = Vec::with_capacity(modulation.parameters().len());
+        for parameter in modulation.parameters() {
+            let target = parameter.target();
+            let node = self.nodes[target.name()];
+            let field = self.parameter_slot(target.name(), target.parameter())?;
+            addresses.insert(target, targets.len());
+            targets.push((node, field, parameter.minimum(), parameter.maximum()));
+        }
+        let sources: BTreeMap<_, _> = modulation
+            .sources()
+            .iter()
+            .map(|source| (source.name(), source))
+            .collect();
+        let follower_nodes = self
+            .topology
+            .bindings()
+            .iter()
+            .filter_map(|binding| {
+                let Binding::Follower(binding) = binding else {
+                    return None;
+                };
+                Some(
+                    i64::try_from(self.nodes[binding.processor()])
+                        .map(|node| (binding.name(), node))
+                        .map_err(invalid),
+                )
+            })
+            .collect::<PyResult<BTreeMap<_, _>>>()?;
+        let mut routes: Vec<_> = modulation.routes().iter().collect();
+        routes.sort_by(|a, b| a.source().cmp(b.source()).then(a.name().cmp(b.name())));
+        let routes = routes
+            .into_iter()
+            .map(|route| {
+                let source = sources[route.source()];
+                (
+                    addresses[route.target()],
+                    follower_nodes.get(route.source()).copied().unwrap_or(-1),
+                    u8::from(route.operation() == Operation::Multiply),
+                    match route.interpolation() {
+                        Interpolation::Linear => 0,
+                        Interpolation::Step => 1,
+                        Interpolation::Exponential => 2,
+                    },
+                    route
+                        .points()
+                        .iter()
+                        .map(|point| (point.input(), point.amount()))
+                        .collect(),
+                    source.minimum(),
+                    source.maximum(),
+                    route.name().as_str().to_owned(),
+                )
+            })
+            .collect();
+        Ok((targets, routes))
+    }
 }
 
-#[pyfunction]
-#[pyo3(signature = (document, processors, slots, followers, *, max_records=10000))]
-pub(crate) fn prepare_effect_controls(
-    document: &str,
-    processors: Vec<(usize, String)>,
-    slots: Vec<(usize, usize)>,
-    followers: Vec<(String, usize)>,
-    max_records: usize,
-) -> PyResult<Definitions> {
-    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
-    let mut records = slots
-        .len()
-        .checked_add(followers.len())
-        .and_then(|n| n.checked_add(processors.len()))
-        .ok_or_else(|| invalid("effect preparation record overflow"))?;
-    limits.check_records(records).map_err(invalid)?;
-    let characters = std::iter::once(document)
-        .chain(processors.iter().map(|(_, text)| text.as_str()))
-        .flat_map(str::chars)
-        .take(codec::MAX_SCORE_CHARACTERS + 1)
-        .count();
-    if characters > codec::MAX_SCORE_CHARACTERS {
-        return Err(invalid(
-            "effect preparation exceeds document character limit",
-        ));
+impl PreparedEffectGraph {
+    fn parameter_slot(&self, processor: &Identifier, parameter: &Identifier) -> PyResult<usize> {
+        self.slots
+            .get(processor.as_str())
+            .and_then(|slots| slots.get(parameter.as_str()))
+            .copied()
+            .ok_or_else(|| {
+                invalid(format!(
+                    "no native slot for {}.{}",
+                    processor.as_str(),
+                    parameter.as_str()
+                ))
+            })
     }
-    let data = codec::parse_value(document, Format::Json).map_err(invalid)?;
-    let remaining = PreparationLimits::new(max_records - records).map_err(invalid)?;
-    records += preparation_records(&data, remaining).map_err(invalid)?;
-    let modulation = Modulation::decode(data, max_records).map_err(invalid)?;
-    if slots.len() != modulation.parameters().len() {
-        return Err(invalid("effect slots must match modulation parameters"));
-    }
-    let mut definitions = BTreeMap::new();
-    let mut names = BTreeSet::new();
-    for (node, text) in processors {
-        let available = PreparationLimits::new(max_records - records).map_err(invalid)?;
-        let definition =
-            codec::parse_effect_processor(&text, Format::Json, available).map_err(invalid)?;
-        let data = serde_json::to_value(&definition).map_err(invalid)?;
-        records += preparation_records(&data, available).map_err(invalid)?;
-        if !names.insert(definition.name().clone())
-            || definitions.insert(node, definition).is_some()
-        {
-            return Err(invalid("duplicate effect processor slot or name"));
-        }
-    }
-    let mut addresses = BTreeMap::new();
-    let mut targets = Vec::with_capacity(slots.len());
-    let mut parameters_by_node = BTreeMap::<_, Vec<_>>::new();
-    for (parameter, (node, field)) in modulation.parameters().iter().zip(slots) {
-        if parameter.scope() != Scope::Voice {
-            return Err(invalid("effect parameters belong to one graph instance"));
-        }
-        if !definitions.contains_key(&node) {
-            return Err(invalid("effect target node does not match processor"));
-        }
-        parameters_by_node.entry(node).or_default().push(parameter);
-        addresses.insert(parameter.target(), targets.len());
-        targets.push((node, field, parameter.minimum(), parameter.maximum()));
-    }
-    for (node, parameters) in parameters_by_node {
-        definitions[&node]
-            .validate_parameters(parameters)
-            .map_err(invalid)?;
-    }
-    let sources: BTreeMap<_, _> = modulation
-        .sources()
-        .iter()
-        .map(|source| (source.name(), source))
-        .collect();
-    let mut follower_nodes = BTreeMap::new();
-    for (name, node) in followers {
-        let name = Identifier::new(name).map_err(invalid)?;
-        if !sources.contains_key(&name)
-            || follower_nodes
-                .insert(name, i64::try_from(node).map_err(invalid)?)
-                .is_some()
-        {
-            return Err(invalid("unknown or duplicate effect follower source"));
-        }
-    }
-    let mut routes: Vec<_> = modulation.routes().iter().collect();
-    routes.sort_by(|a, b| a.source().cmp(b.source()).then(a.name().cmp(b.name())));
-    let routes = routes
-        .into_iter()
-        .map(|route| {
-            let source = sources[route.source()];
-            (
-                addresses[route.target()],
-                follower_nodes.get(route.source()).copied().unwrap_or(-1),
-                u8::from(route.operation() == Operation::Multiply),
-                match route.interpolation() {
-                    Interpolation::Linear => 0,
-                    Interpolation::Step => 1,
-                    Interpolation::Exponential => 2,
-                },
-                route
-                    .points()
-                    .iter()
-                    .map(|point| (point.input(), point.amount()))
-                    .collect(),
-                source.minimum(),
-                source.maximum(),
-                route.name().as_str().to_owned(),
-            )
-        })
-        .collect();
-    Ok((targets, routes))
 }
 
 fn invalid(error: impl std::fmt::Display) -> PyErr {
