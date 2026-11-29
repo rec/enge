@@ -17,9 +17,9 @@ use ufor::samples::processing::{Binding, GeneratorBinding};
 use ufor::voice_start::envelfo_stream_key;
 
 pub(crate) type GeneratorSlots = (
-    Vec<(String, usize)>,
-    Vec<(String, usize)>,
-    Vec<(String, usize)>,
+    BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
 );
 pub(crate) type TransformMaps = Vec<(usize, Vec<(f64, f64)>)>;
 pub(crate) type Detectors = Vec<((String, String), usize)>;
@@ -512,8 +512,7 @@ impl Layout {
         .into_iter()
         .enumerate()
         {
-            let mut result = BTreeMap::new();
-            for (name, index) in rows {
+            for (name, &index) in &rows {
                 let body = context
                     .generators
                     .get(&Identifier::new(name.clone()).map_err(invalid)?)
@@ -526,12 +525,11 @@ impl Layout {
                             | (1, Body::Envelope(_) | Body::SampleHold(_))
                             | (2, Body::Stages(_))
                     )
-                    || result.insert(name, index).is_some()
                 {
-                    return Err(invalid("Invalid or duplicate generator slot metadata"));
+                    return Err(invalid("Invalid generator slot metadata"));
                 }
             }
-            maps.push(result);
+            maps.push(rows);
         }
         let mut parameters = BTreeMap::new();
         for (name, parameter, index) in targets {

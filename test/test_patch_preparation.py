@@ -228,5 +228,5 @@ def generator_bank(instrument: bool = False) -> _native.GeneratorBank:
     )
 
 
-SLOTS = ([("patch-gesture-clock", 0)], [], [])
+SLOTS = ({"patch-gesture-clock": 0}, {}, {})
 TARGETS = [("processing", "amplitude", 0)]

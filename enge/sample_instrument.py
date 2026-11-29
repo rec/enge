@@ -1031,10 +1031,8 @@ class PersistentSampler(OfflineSampler):
                         (metadata.envelopes, prepared[12], envelope),
                         (metadata.stages, prepared[16], stage),
                     ):
-                        for name, indices in sources.items():
-                            target.setdefault(name, []).extend(
-                                base + i for i in indices
-                            )
+                        for name, index in sources.items():
+                            target.setdefault(name, []).append(base + index)
                     metadata.scopes.extend(sorted(prepared[13]))
                     metadata.patch_targets.extend(
                         sorted(synth._patch_child_names(template))

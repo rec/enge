@@ -271,7 +271,8 @@ construction. SampleHold ranges come from canonical definitions. Native route
 preparation derives stream keys from the generator reference and includes them
 in the named-envelope slot metadata.
 Native route preparation also assigns shared LFO, Envelope and Stages state
-owners. Host dispatch uses each generator reference's owner slot.
+owners. Host dispatch and the Patch compiler use the same maps from generator
+reference to owner slot.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

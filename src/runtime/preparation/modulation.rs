@@ -473,16 +473,22 @@ impl SourceMap {
         }
         self.indices.entry(name.to_owned()).or_default().push(index);
     }
-    fn retain_owners(&mut self, owners: &mut [usize]) {
-        for indices in self.indices.values_mut() {
-            let Some((&owner, routes)) = indices.split_first() else {
-                continue;
-            };
+    fn into_owner_slots<'py>(
+        self,
+        py: Python<'py>,
+        owners: &mut [usize],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for name in self.order {
+            let (&owner, routes) = self.indices[&name]
+                .split_first()
+                .expect("source map contains a route");
             for &route in routes {
                 owners[route] = owner;
             }
-            indices.truncate(1);
+            result.set_item(name, owner)?;
         }
+        Ok(result)
     }
     fn into_python(self, py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let result = PyDict::new(py);
@@ -653,7 +659,7 @@ impl Prepared {
     }
 
     fn into_python(
-        mut self,
+        self,
         py: Python<'_>,
         values: Vec<f64>,
         filters: Array2<f64>,
@@ -662,12 +668,8 @@ impl Prepared {
         targets: Vec<(String, String, usize)>,
     ) -> PyResult<Py<PyTuple>> {
         let mut lfo_owners: Vec<_> = (0..self.lfos.len()).collect();
-        self.lfo_sources.retain_owners(&mut lfo_owners);
-        self.voice_lfo_sources.retain_owners(&mut lfo_owners);
         let mut envelope_owners: Vec<_> = (0..self.envelopes.len()).collect();
-        self.named_sources.retain_owners(&mut envelope_owners);
         let mut stage_owners: Vec<_> = (0..self.stages.len()).collect();
-        self.stage_sources.retain_owners(&mut stage_owners);
 
         let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(24);
         macro_rules! field {
@@ -697,15 +699,21 @@ impl Prepared {
             .into_pyarray(py)
         );
         field!(self.lfo_documents);
-        field!(self.lfo_sources.into_python(py)?);
-        field!(self.voice_lfo_sources.into_python(py)?);
+        field!(self.lfo_sources.into_owner_slots(py, &mut lfo_owners)?);
+        field!(
+            self.voice_lfo_sources
+                .into_owner_slots(py, &mut lfo_owners)?
+        );
         field!(self.envelopes);
         field!(self.envelope_parameters);
-        field!(self.named_sources.into_python(py)?);
+        field!(
+            self.named_sources
+                .into_owner_slots(py, &mut envelope_owners)?
+        );
         field!(PySet::new(py, self.scopes)?);
         field!(filters.into_pyarray(py));
         field!(self.stages);
-        field!(self.stage_sources.into_python(py)?);
+        field!(self.stage_sources.into_owner_slots(py, &mut stage_owners)?);
         field!(self.connections);
         field!(self.maps);
         field!(self.event_bindings);

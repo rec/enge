@@ -2161,34 +2161,33 @@ class PersistentSynth:
                         )
                         count += 1
             elif isinstance(action, instrument_trace.LFOObservation):
-                sources = self.lfo_sources.get(action.name)
-                if not sources:
+                source = self.lfo_sources.get(action.name)
+                if source is None:
                     raise EngineError(f"Unknown instrument LFO: {action.name}")
-                for source in sources:
-                    self._encode_action(
-                        count,
-                        offset,
-                        8,
-                        source,
-                        (
-                            "reset",
-                            "rate",
-                            "pause",
-                            "resume",
-                            "reverse",
-                            "seek",
-                            "shift",
-                        ).index(action.action),
-                        action.rate
-                        if action.rate is not None
-                        else action.position
-                        if action.position is not None
-                        else action.offset
-                        if action.offset is not None
-                        else 0,
-                        0,
-                    )
-                    count += 1
+                self._encode_action(
+                    count,
+                    offset,
+                    8,
+                    source,
+                    (
+                        "reset",
+                        "rate",
+                        "pause",
+                        "resume",
+                        "reverse",
+                        "seek",
+                        "shift",
+                    ).index(action.action),
+                    action.rate
+                    if action.rate is not None
+                    else action.position
+                    if action.position is not None
+                    else action.offset
+                    if action.offset is not None
+                    else 0,
+                    0,
+                )
+                count += 1
             elif isinstance(action, instrument_trace.EnvelfoObservation):
                 if action.target == "envelope":
                     operator = 0
@@ -2261,7 +2260,7 @@ class PersistentSynth:
                         (10, self.staged_envelfo_sources),
                         (11, self.voice_lfo_sources),
                     ):
-                        for source in sources.get(action.name, []):
+                        if (source := sources.get(action.name)) is not None:
                             self._encode_action(
                                 count,
                                 offset,
@@ -2794,15 +2793,15 @@ PersistentModulation = tuple[
     list[str],
     np.ndarray,
     list[str],
-    dict[str, list[int]],
-    dict[str, list[int]],
+    dict[str, int],
+    dict[str, int],
     list[str],
     list[tuple[int, int, bool, int | None]],
-    dict[str, list[int]],
+    dict[str, int],
     set[str],
     np.ndarray,
     list[tuple[str, int | None, int]],
-    dict[str, list[int]],
+    dict[str, int],
     list[tuple[int, str, int, str, int, int, int, int, tuple[int, int]]],
     list[list[tuple[int, list[tuple[float, float]]]]],
     dict[int, str],
@@ -2852,9 +2851,9 @@ def _prepare_native_generators(
         prepared[20],
         prepared[21],
         (
-            [(n, v[0]) for n, v in (lfo_sources | voice_lfo_sources).items()],
-            [(n, v[0]) for n, v in named_envelfo_sources.items()],
-            [(n, v[0]) for n, v in staged_envelfo_sources.items()],
+            lfo_sources | voice_lfo_sources,
+            named_envelfo_sources,
+            staged_envelfo_sources,
         ),
         prepared[22],
     )
