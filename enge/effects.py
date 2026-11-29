@@ -2257,93 +2257,24 @@ def native_live_actions(
         raise EngineError("Effect action is outside the native live interval")
     if not ordered_actions:
         return np.empty((0, 6), dtype=np.float64)
-    definition.native_graph.validate_actions(
-        [a.model_dump_json() for a in ordered_actions]
-    )
     graph = definition.definition
     processors = {p.name: p for p in graph.processors}
-    nodes = {name: i for i, name in enumerate(definition.order)}
-    rows: list[list[float]] = []
+    slots: list[int | None] = []
     for action in ordered_actions:
+        slot = None
         if isinstance(action, audio_effects.ParameterAction):
-            processor = processors[action.processor]
-            parameter = _native_parameter(processor, action.parameter)
-            target = action.value
-            duration = action.duration_frames
-        elif isinstance(action, audio_effects.BypassAction):
-            processor = processors[action.processor]
-            assert not isinstance(
-                processor,
-                (
-                    audio_effects.ChannelMatrix,
-                    audio_effects.Convolution,
-                    audio_effects.Mixer,
-                    audio_effects.Crossfader,
-                    audio_effects.Follower,
-                ),
-            )
-            assert not isinstance(processor, audio_effects.MultibandCompressor)
-            parameter = 2
-            target = 0.0 if action.bypassed else 1.0
-            duration = processor.bypass_fade_frames
-        elif isinstance(action, audio_effects.FreezeAction) and isinstance(
-            processors[action.processor], audio_effects.Granulator
-        ):
-            rows.append(
-                [
-                    action.tick - start,
-                    1,
-                    nodes[action.processor],
-                    0,
-                    int(action.frozen),
-                    0,
-                ]
-            )
-            continue
-        elif isinstance(
-            action, (audio_effects.CaptureAction, audio_effects.CaptureReleaseAction)
-        ):
-            rows.append(
-                [
-                    action.tick - start,
-                    5 if isinstance(action, audio_effects.CaptureReleaseAction) else 4,
-                    nodes[action.processor],
-                    0,
-                    0,
-                    0,
-                ]
-            )
-            continue
-        elif isinstance(action, audio_effects.InputEndAction):
-            rows.append(
-                [
-                    action.tick - start,
-                    2,
-                    next(
-                        i for i, v in enumerate(graph.inputs) if v.name == action.input
-                    ),
-                    0,
-                    0,
-                    0,
-                ]
-            )
-            continue
-        elif isinstance(action, audio_effects.StopAction):
-            rows.append([action.tick - start, 3, 0, 0, 0, 0])
-            continue
-        else:
-            raise EngineError("Unsupported native live effect action")
-        rows.append(
-            [
-                action.tick - start,
-                0,
-                nodes[action.processor],
-                parameter,
-                target,
-                duration,
-            ]
-        )
-    return np.asarray(rows, dtype=np.float64).reshape(-1, 6)
+            try:
+                slot = _native_parameter(processors[action.processor], action.parameter)
+            except (KeyError, ValueError):
+                # Rust reports invalid targets before checking their native slots.
+                pass
+        slots.append(slot)
+    return definition.native_graph.encode_actions(
+        [a.model_dump_json() for a in ordered_actions],
+        slots,
+        [i.name for i in graph.inputs],
+        start,
+    )
 
 
 def serial_graph(

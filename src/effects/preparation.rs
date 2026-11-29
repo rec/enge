@@ -1,10 +1,12 @@
 //! Compile effect control tables from authored modulation declarations.
 use super::runtime::controls::Definitions;
+use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use ufor::codec::{self, Format};
 use ufor::control::Scope;
+use ufor::effects::actions::PreparedAction;
 use ufor::effects::topology::Topology;
 use ufor::envelfo::{PreparationLimits, preparation_records};
 use ufor::identifier::Identifier;
@@ -61,6 +63,104 @@ impl PreparedEffectGraph {
             self.0.validate_action(&action).map_err(invalid)?;
         }
         Ok(())
+    }
+
+    fn encode_actions<'py>(
+        &self,
+        py: Python<'py>,
+        documents: Vec<String>,
+        parameter_slots: Vec<Option<usize>>,
+        input_names: Vec<String>,
+        start: i64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        if documents.len() != parameter_slots.len() {
+            return Err(invalid("effect action slots must match the action list"));
+        }
+        let nodes: BTreeMap<_, _> = self
+            .0
+            .order()
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name, index))
+            .collect();
+        let inputs: BTreeMap<_, _> = input_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), index))
+            .collect();
+        let count = documents.len();
+        let mut rows = Vec::with_capacity(count * 6);
+        for (document, slot) in documents.into_iter().zip(parameter_slots) {
+            let action = codec::parse_effect_action(&document, Format::Json).map_err(invalid)?;
+            let offset = action
+                .tick()
+                .checked_sub(start)
+                .ok_or_else(|| invalid("effect action frame offset exceeds its range"))?
+                as f64;
+            let row = match self.0.prepare_action(&action).map_err(invalid)? {
+                PreparedAction::Parameter {
+                    processor,
+                    parameter,
+                    value,
+                    duration_frames,
+                } => {
+                    let slot = slot.ok_or_else(|| {
+                        invalid(format!(
+                            "no native slot for {}.{}",
+                            processor.as_str(),
+                            parameter.as_str()
+                        ))
+                    })?;
+                    [
+                        offset,
+                        0.0,
+                        nodes[processor] as f64,
+                        slot as f64,
+                        value,
+                        duration_frames as f64,
+                    ]
+                }
+                PreparedAction::Bypass {
+                    processor,
+                    bypassed,
+                    duration_frames,
+                } => [
+                    offset,
+                    0.0,
+                    nodes[processor] as f64,
+                    2.0,
+                    f64::from(u8::from(!bypassed)),
+                    duration_frames as f64,
+                ],
+                PreparedAction::Freeze { processor, frozen } => [
+                    offset,
+                    1.0,
+                    nodes[processor] as f64,
+                    0.0,
+                    f64::from(u8::from(frozen)),
+                    0.0,
+                ],
+                PreparedAction::InputEnd { input } => {
+                    let index = inputs
+                        .get(input.as_str())
+                        .ok_or_else(|| invalid("no native slot for effect input"))?;
+                    [offset, 2.0, *index as f64, 0.0, 0.0, 0.0]
+                }
+                PreparedAction::Stop => [offset, 3.0, 0.0, 0.0, 0.0, 0.0],
+                PreparedAction::Capture { processor, release } => [
+                    offset,
+                    if release { 5.0 } else { 4.0 },
+                    nodes[processor] as f64,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            };
+            rows.extend_from_slice(&row);
+        }
+        Array2::from_shape_vec((count, 6), rows)
+            .map(|rows| rows.into_pyarray(py))
+            .map_err(invalid)
     }
 }
 
