@@ -22,6 +22,8 @@ bytes, while rendering validates the implemented parameter domains. General FM
 and Yamaha templates retain separate definitions and state.
 The WT11 renderer uses Rust uFor to decode the pitch envelope and aftertouch
 assignments and put the operator blocks in the TX81Z core's order.
+The DX7 renderer and shared LFO clock use Rust uFor to decode and validate
+global voice parameters.
 
 The implemented profile includes operator algorithms/waveforms and envelopes,
 shared LFO clocks, fixed/ratio frequency modes, tuning, declared controller

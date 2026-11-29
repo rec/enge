@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ufor import tx81z, wt11
 from ufor.dx7 import DX7Operator, DX7Voice
 
-from ._native import prepare_wt11_patch, yamaha_patch_diagnostic
+from ._native import prepare_dx7_globals, prepare_wt11_patch, yamaha_patch_diagnostic
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
 
@@ -1163,26 +1163,10 @@ def dx7_operator_sample(phase: int, attenuation: int) -> int:
 
 def dx7_global_parameters(voice: DX7Voice) -> list[int]:
     """Decode and validate globals in unpacked parameter order 136..144."""
-    if voice.packed:
-        data = voice.data
-        parameters = [
-            (data[111] >> 3) & 1,
-            *data[112:116],
-            data[116] & 1,
-            (data[116] >> 1) & 7,
-            data[116] >> 4,
-            data[117],
-        ]
-    else:
-        parameters = list(voice.data[136:145])
-        if any(voice.data[i + 17] > 1 for i in range(0, 126, 21)):
-            raise EngineError("DX7 oscillator mode must be 0 or 1")
-    for index, (value, maximum) in enumerate(
-        zip(parameters, _DX7_GLOBAL_LIMITS, strict=True), start=136
-    ):
-        if value > maximum:
-            raise EngineError(f"DX7 parameter {index} must be from 0 through {maximum}")
-    return parameters
+    try:
+        return prepare_dx7_globals(voice.data)
+    except ValueError as error:
+        raise EngineError(str(error)) from error
 
 
 def tx81z_lfo_registers(
@@ -2487,19 +2471,6 @@ _TX_GLOBAL_LIMITS = [
     99,  # Breath control amplitude
     99,  # Breath control pitch bias
     99,  # Breath control EG bias
-]
-
-# Unpacked DX7 globals 136..144; packed globals decode to the same order.
-_DX7_GLOBAL_LIMITS = [
-    1,  # Oscillator sync
-    99,  # LFO speed
-    99,  # LFO delay
-    99,  # Pitch modulation depth
-    99,  # Amplitude modulation depth
-    1,  # LFO sync
-    5,  # LFO waveform, including sample-and-hold
-    7,  # Pitch modulation sensitivity
-    48,  # Transpose
 ]
 
 # Hexter's provisional full-depth amplitude reduction ratios for AMS 0..3.

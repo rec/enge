@@ -3,7 +3,7 @@
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt};
+use pyo3::types::{PyBytes, PyInt, PyList};
 use ufor::codec::{self, Format};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
@@ -15,7 +15,7 @@ use ufor::score::Score;
 use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
-use ufor::yamaha::{Patch, Wt11Voice};
+use ufor::yamaha::{Dx7Voice, Patch, Wt11Voice};
 
 use crate::score_library::{self, LibrarySource};
 
@@ -49,6 +49,16 @@ type PreparedWt11<'py> = (
     (u8, u8, u8),
     (u8, u8, u8, u8),
 );
+
+#[pyfunction]
+pub(crate) fn prepare_dx7_globals<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+) -> PyResult<Bound<'py, PyList>> {
+    let voice = Dx7Voice::new(patch).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let parameters = voice.global_parameters().map_err(PyValueError::new_err)?;
+    PyList::new(py, parameters)
+}
 
 #[pyfunction]
 pub(crate) fn prepare_wt11_patch<'py>(
