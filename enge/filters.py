@@ -1,7 +1,11 @@
 """Trapezoidal voice filters with explicit, serializable integrator state."""
 
+from __future__ import annotations
+
+from functools import lru_cache
+from json import dumps
 from math import pi, tan
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from ufor.base import Model
@@ -11,6 +15,9 @@ from ufor.samples.processing import (
     FilterResponse,
     ResonantFilter,
 )
+
+if TYPE_CHECKING:
+    from . import _native
 
 
 class FilterState(Model, frozen=True):
@@ -34,10 +41,22 @@ def parameters(
     frames: int,
     values: np.ndarray | None = None,
     start: int = 0,
+    *,
+    backend: Literal["numpy", "native"] = "numpy",
 ) -> np.ndarray:
     """Resolve (frames, filters, cutoff/Q), applying only authored boundaries."""
     if rate <= 0:
         raise ValueError("Filter sample rate must be positive")
+    if backend == "native":
+        if frames < 0 or (
+            values is not None and values.shape != (frames, len(definitions), 2)
+        ):
+            raise ValueError("Filter parameters must have shape (frames, filters, 2)")
+        return _prepared_parameters(tuple(definitions), rate).resolve(
+            frames,
+            np.asarray(values, dtype=np.float64) if values is not None else None,
+            start,
+        )
     if values is None:
         values = np.tile(
             np.array([[f.cutoff_hz, f.q] for f in definitions]).reshape(-1, 2),
@@ -65,6 +84,17 @@ def parameters(
             )
         np.clip(cutoff, minimum, upper, out=cutoff)
     return values
+
+
+@lru_cache
+def _prepared_parameters(
+    definitions: tuple[ResonantFilter, ...], rate: int
+) -> _native.PreparedFilterParameters:
+    from . import _native
+
+    return _native.PreparedFilterParameters(
+        dumps([d.model_dump(mode="json") for d in definitions]), rate
+    )
 
 
 def native_inputs(

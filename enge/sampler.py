@@ -362,6 +362,7 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
             count,
             None if filter_parameters is None else filter_parameters[:count],
             self.frame_count,
+            backend=self.backend,
         )
         if count and self.backend == "native":
             from . import native_sample

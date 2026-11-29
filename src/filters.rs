@@ -4,8 +4,11 @@ use numpy::ndarray::{Array2, Array3};
 use numpy::{
     IntoPyArray, PyArray2, PyArray3, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::f64::consts::PI;
+use ufor::codec::{self, Format};
+use ufor::samples::processing::ResonantFilter;
 
 pub type Inputs<'py> = (
     Vec<u8>,
@@ -13,6 +16,84 @@ pub type Inputs<'py> = (
     PyReadonlyArray3<'py, f64>,
 );
 type RenderedFilters<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>);
+
+#[pyclass(frozen, skip_from_py_object)]
+pub(crate) struct PreparedFilterParameters {
+    filters: Vec<(ResonantFilter, Option<(f64, f64)>)>,
+}
+
+#[pymethods]
+impl PreparedFilterParameters {
+    #[new]
+    fn new(document: &str, rate: i64) -> PyResult<Self> {
+        if rate <= 0 {
+            return Err(PyValueError::new_err("Filter sample rate must be positive"));
+        }
+        let document = codec::parse_value(document, Format::Json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let definitions: Vec<ResonantFilter> = serde_json::from_value(document)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            filters: definitions
+                .into_iter()
+                .map(|filter| {
+                    let bounds = filter.cutoff_bounds(rate as f64).ok();
+                    (filter, bounds)
+                })
+                .collect(),
+        })
+    }
+
+    #[pyo3(signature = (frames, values=None, start=0))]
+    fn resolve<'py>(
+        &self,
+        py: Python<'py>,
+        frames: usize,
+        values: Option<PyReadonlyArray3<'py, f64>>,
+        start: i64,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let mut values = if let Some(values) = values {
+            if values.shape() != [frames, self.filters.len(), 2] {
+                return Err(PyValueError::new_err(
+                    "Filter parameters must have shape (frames, filters, 2)",
+                ));
+            }
+            values.as_array().to_owned()
+        } else {
+            Array3::from_shape_fn((frames, self.filters.len(), 2), |(_, filter, field)| {
+                let definition = &self.filters[filter].0;
+                if field == 0 {
+                    definition.cutoff_hz()
+                } else {
+                    definition.q()
+                }
+            })
+        };
+        for (index, (filter, bounds)) in self.filters.iter().enumerate() {
+            let name = filter.name().as_str();
+            let (minimum, maximum) = bounds.ok_or_else(|| {
+                PyValueError::new_err(format!("Filter {name}: invalid cutoff bounds"))
+            })?;
+            for (frame, mut row) in values
+                .index_axis_mut(numpy::ndarray::Axis(1), index)
+                .outer_iter_mut()
+                .enumerate()
+            {
+                let cutoff = filter.boundary().resolve(row[0], minimum, maximum);
+                let q = row[1];
+                if let Some(cutoff) = cutoff.filter(|_| q.is_finite() && q > 0.0) {
+                    row[0] = cutoff;
+                } else {
+                    let frame = i128::from(start) + frame as i128;
+                    return Err(PyValueError::new_err(format!(
+                        "Filter {name}: invalid cutoff/Q at frame {frame}"
+                    )));
+                }
+            }
+        }
+        Ok(values.into_pyarray(py))
+    }
+}
 
 #[derive(Clone)]
 pub struct FilterBank {

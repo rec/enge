@@ -111,7 +111,12 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             return output
         rate = self.definition.sample_rate
         values = filters.parameters(
-            self.definition.filters, rate, count, filter_values, self.frame_count
+            self.definition.filters,
+            rate,
+            count,
+            filter_values,
+            self.frame_count,
+            backend=self.backend,
         )
         envelopes = np.column_stack(
             [self.amplitude_samples(count, operator.name) for operator in operators]
@@ -397,6 +402,7 @@ class OfflineFM:
                 self.definition.sample_rate,
                 start,
                 count,
+                backend=self.backend,
             )
             operators = template.fm.operators
             frequencies = np.empty((count, len(operators)))

@@ -75,6 +75,7 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             count,
             filter_values,
             self.frame_count,
+            backend=self.backend,
         )
         if self.backend == "native":
             from . import _native
@@ -310,6 +311,7 @@ class OfflineNoise:
                 self.definition.sample_rate,
                 start,
                 count,
+                backend=self.backend,
             )
             output += renderer.render(
                 frames,

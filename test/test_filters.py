@@ -166,23 +166,25 @@ def test_switching_cutoff_cannot_amplify_zero_input_state(
     check_audio(tmp_path / "zero-input-decay.wav", actual, expected)
 
 
-def test_filter_boundary_policy_is_applied_after_modulation() -> None:
+def test_filter_boundary_policy_is_applied_after_modulation(
+    backend: Literal["numpy", "native"],
+) -> None:
     definition = processing.ResonantFilter(
         name="tone", response="lowpass", cutoff_hz=1000
     )
     values = np.array([[[0.5, 0.7]], [[24000, 2]]])
     with pytest.raises(ValueError, match="tone: invalid cutoff/Q at frame 123"):
-        filters.parameters([definition], 48000, 2, values, start=123)
+        filters.parameters([definition], 48000, 2, values, start=123, backend=backend)
     clipped = definition.model_copy(
         update={"boundary": processing.FilterBoundary.clamp}
     )
-    actual = filters.parameters([clipped], 48000, 2, values)
+    actual = filters.parameters([clipped], 48000, 2, values, backend=backend)
     np.testing.assert_array_equal(actual[:, 0, 0], [1, 23976])
     assert values[0, 0, 0] == 0.5
     for invalid in (0, -1, np.inf, np.nan):
         values[0, 0, 1] = invalid
         with pytest.raises(ValueError, match="cutoff/Q"):
-            filters.parameters([clipped], 48000, 2, values)
+            filters.parameters([clipped], 48000, 2, values, backend=backend)
 
 
 @pytest.mark.parametrize("q", [1e-310, 1e300])

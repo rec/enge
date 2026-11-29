@@ -184,6 +184,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         heap_audit::take_native_call_audit,
         module
     )?)?;
+    module.add_class::<filters::PreparedFilterParameters>()?;
     module.add_function(wrap_pyfunction!(filters::render_filters, module)?)?;
     module.add_function(wrap_pyfunction!(render, module)?)?;
     module.add_function(wrap_pyfunction!(fm::render_fm, module)?)?;

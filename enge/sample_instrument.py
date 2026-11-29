@@ -608,10 +608,18 @@ class OfflineSampler:
                     exhausted = True
                     break
                 tuning, gains, common_filters = self.controls.parameters(
-                    common, voice.instrument_sources, start + offset, size
+                    common,
+                    voice.instrument_sources,
+                    start + offset,
+                    size,
+                    backend=self.backend,
                 )
                 slot_tuning, slot_gains, slot_filters = self.controls.parameters(
-                    settings, voice.slot_sources, start + offset, size
+                    settings,
+                    voice.slot_sources,
+                    start + offset,
+                    size,
+                    backend=self.backend,
                 )
                 if self.backend == "native":
                     try:
@@ -767,7 +775,10 @@ class PersistentSampler(OfflineSampler):
                 *common.processing.filters,
             ]
             filter_values = filters.parameters(
-                filter_definitions, self.definition.sample_rate, 1
+                filter_definitions,
+                self.definition.sample_rate,
+                1,
+                backend="native",
             )
             filter_states = filters.initial_states(
                 filter_definitions,

@@ -402,6 +402,7 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
             count,
             None if filter_parameters is None else filter_parameters[:count],
             self.frame_count,
+            backend=self.backend,
         )
         if count and self.backend == "native":
             states = np.array([[s.position, s.error] for s in self.oscillators])
@@ -1651,7 +1652,13 @@ class ControlRenderer:
         self.cached_controls.clear()
 
     def parameters(
-        self, settings: SoundSettings, sources: dict[str, int], start: int, frames: int
+        self,
+        settings: SoundSettings,
+        sources: dict[str, int],
+        start: int,
+        frames: int,
+        *,
+        backend: Literal["numpy", "native"] = "numpy",
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return processing_parameters(
             settings,
@@ -1659,6 +1666,7 @@ class ControlRenderer:
             self.sample_rate,
             start,
             frames,
+            backend=backend,
         )
 
 
@@ -1843,7 +1851,11 @@ class OfflineSynth:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         template = self.templates[voice.template]
         tuning, gains, filter_values = self.controls.parameters(
-            template, voice.sources, start, frames
+            template,
+            voice.sources,
+            start,
+            frames,
+            backend=self.backend,
         )
         if self.backend == "native":
             try:
@@ -2461,6 +2473,8 @@ def processing_parameters(
     rate: int,
     start: int,
     frames: int,
+    *,
+    backend: Literal["numpy", "native"] = "numpy",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract shared processing arrays from resolved instrument targets."""
     tuning = values.get(
@@ -2487,6 +2501,7 @@ def processing_parameters(
             frames,
             filter_values,
             start,
+            backend=backend,
         ),
     )
 
