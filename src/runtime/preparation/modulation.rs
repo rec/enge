@@ -4,6 +4,7 @@ use super::fm::PreparedFm;
 use super::patch::PatchDeclarations;
 use super::{ValidatedGenerator, exact, invalid};
 use crate::amplitude::frame_time;
+use crate::effects::preparation::PreparedEffectGraph;
 use crate::runtime::core_error;
 use numpy::IntoPyArray;
 use numpy::ndarray::Array2;
@@ -38,7 +39,7 @@ type StageConnection = (
 /// Resolve authored defaults before applying renderer profile bounds and indices.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, fm=None, max_records=10000))]
+#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, fm=None, effect_graph=None, max_records=10000))]
 pub(crate) fn prepare_modulation(
     py: Python<'_>,
     sample_rate: f64,
@@ -47,11 +48,17 @@ pub(crate) fn prepare_modulation(
     mut targets: Vec<TargetInput>,
     sound_settings: Option<&str>,
     fm: Option<&PreparedFm>,
+    effect_graph: Option<&PreparedEffectGraph>,
     max_records: usize,
 ) -> PyResult<Py<PyTuple>> {
     let rate = frame_time(sample_rate)?;
     if sample_rate <= 0.0 {
         return Err(invalid("Invalid modulation host metadata"));
+    }
+    if effect_graph.is_some() && (!targets.is_empty() || sound_settings.is_some() || fm.is_some()) {
+        return Err(invalid(
+            "Effect generator targets come from the prepared effect graph",
+        ));
     }
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
     let engine_target = |target: &Target| fm.and_then(|graph| graph.graph.resolve_target(target));
@@ -117,7 +124,37 @@ pub(crate) fn prepare_modulation(
     let remaining = max_records
         .checked_sub(metadata)
         .ok_or_else(|| invalid("Preparation exceeds record limit"))?;
-    let declarations = Context::parse(&context, &generators, remaining)?;
+    let declarations = Context::parse(
+        &context,
+        &generators,
+        remaining,
+        effect_graph.map(PreparedEffectGraph::modulation),
+    )?;
+    let metadata = if effect_graph.is_some() {
+        targets.extend(declarations.modulation.parameters().iter().enumerate().map(
+            |(index, p)| {
+                (
+                    p.target().name().as_str().to_owned(),
+                    p.target().parameter().as_str().to_owned(),
+                    index,
+                    Some(p.default_value()),
+                    p.minimum(),
+                    p.maximum(),
+                )
+            },
+        ));
+        limits
+            .check_records(
+                declarations
+                    .records
+                    .checked_add(targets.len())
+                    .ok_or_else(|| invalid("Preparation size overflow"))?,
+            )
+            .map_err(invalid)?;
+        targets.len()
+    } else {
+        metadata
+    };
     let mut values = vec![
         0.0;
         targets

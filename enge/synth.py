@@ -2842,8 +2842,11 @@ def _persistent_modulation(
     | None = None,
     *,
     fm: _native.PreparedFm | None = None,
+    effect_graph: _native.PreparedEffectGraph | None = None,
     additional_targets: list[tuple[str, str]] | None = None,
 ) -> PersistentModulation:
+    if source_parameters is None and effect_graph is not None:
+        source_parameters = []
     if source_parameters is None:
         if not isinstance(template, SoundSettings):
             raise EngineError(
@@ -2874,8 +2877,16 @@ def _persistent_modulation(
         sample_rate,
         json.dumps(
             {
-                "modulation": template.modulation.model_dump(mode="json"),
-                "bindings": [b.model_dump(mode="json") for b in template.bindings],
+                "modulation": template.modulation.model_dump(
+                    mode="json",
+                    include={"sources"} if effect_graph is not None else None,
+                ),
+                "bindings": [
+                    b.model_dump(mode="json")
+                    for b in template.bindings
+                    if effect_graph is None
+                    or isinstance(b, processing.GeneratorBinding)
+                ],
                 "controls": {
                     n: v.model_dump(mode="json") for n, v in declarations.items()
                 },
@@ -2892,6 +2903,7 @@ def _persistent_modulation(
             else None
         ),
         fm=fm,
+        effect_graph=effect_graph,
     )
 
 

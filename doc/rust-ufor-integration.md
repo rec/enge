@@ -52,6 +52,10 @@ Queue admission stays with the live runtime.
 The control plan uses the topology's validated modulation, processor identities,
 and follower bindings directly. It resolves the target and follower indices
 from the same prepared graph used for live effect actions.
+Native effect preparation assigns one intermediate target per generator route,
+keeping add and multiply contributions separate until the control plan applies
+them. The live runtime derives their destinations from the ordered control plan.
+Python supplies the expanded generator declarations and host tempo map.
 
 ## Implementation stages
 
@@ -333,7 +337,7 @@ dependency commit `4b0bd5b` pins that implementation. No dependency package
 versions or Python pins change.
 
 `prepare_modulation(sample_rate, context, generators, targets, *, sound_settings=None,
-fm=None, max_records=10000)` compiles canonical declarations and separate host
+fm=None, effect_graph=None, max_records=10000)` compiles canonical declarations and separate host
 metadata into indexed tables and retains the declarations used to configure
 Patches. Source maps retain insertion order.
 Routes within each category retain `(source, route)` order. Control scopes,

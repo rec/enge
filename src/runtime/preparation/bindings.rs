@@ -2,12 +2,12 @@
 
 use super::invalid;
 use pyo3::prelude::*;
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use ufor::codec::{self, Format};
 use ufor::envelfo::{self, Body, Generator, PreparationLimits};
 use ufor::identifier::Identifier;
-use ufor::modulation::Modulation;
+use ufor::modulation::{Modulation, Operation, Source};
 use ufor::samples::controls::ControlDeclaration;
 use ufor::samples::processing::{Binding, EnvelfoEventConnection};
 
@@ -26,6 +26,7 @@ impl Context {
         text: &str,
         documents: &[(String, String)],
         maximum: usize,
+        effect: Option<&Modulation>,
     ) -> PyResult<Self> {
         let limits = PreparationLimits::new(maximum).map_err(invalid)?;
         let characters = documents
@@ -37,7 +38,10 @@ impl Context {
         if characters > codec::MAX_SCORE_CHARACTERS {
             return Err(invalid("Preparation exceeds document character limit"));
         }
-        let document = codec::parse_value(text, Format::Json).map_err(invalid)?;
+        let mut document = codec::parse_value(text, Format::Json).map_err(invalid)?;
+        if let Some(effect) = effect {
+            project_effect_routes(&mut document, effect)?;
+        }
         let mut records = envelfo::preparation_records(&document, limits).map_err(invalid)?;
         let Value::Object(mut fields) = document else {
             return Err(invalid("Binding declarations require an object"));
@@ -124,4 +128,61 @@ impl Context {
             records,
         })
     }
+}
+
+fn project_effect_routes(context: &mut Value, effect: &Modulation) -> PyResult<()> {
+    let fields = context
+        .as_object_mut()
+        .ok_or_else(|| invalid("Binding declarations require an object"))?;
+    let bindings: Vec<Binding> = serde_json::from_value(
+        fields
+            .get("bindings")
+            .cloned()
+            .ok_or_else(|| invalid("Missing binding declarations"))?,
+    )
+    .map_err(invalid)?;
+    let names = bindings
+        .iter()
+        .filter_map(|binding| match binding {
+            Binding::Generator(binding) => Some(binding.name()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut sources: Vec<Source> = serde_json::from_value(
+        fields
+            .get_mut("modulation")
+            .and_then(|value| value.get_mut("sources"))
+            .ok_or_else(|| invalid("Missing effect generator sources"))?
+            .take(),
+    )
+    .map_err(invalid)?;
+    sources.retain(|source| names.contains(source.name()));
+    let mut routes = effect
+        .routes()
+        .iter()
+        .filter(|route| names.contains(route.source()))
+        .collect::<Vec<_>>();
+    routes.sort_by_key(|route| (route.source(), route.name()));
+    let mut parameters = Vec::with_capacity(routes.len());
+    let mut projected = Vec::with_capacity(routes.len());
+    for route in routes {
+        let target = json!({"name": route.name(), "parameter": "value"});
+        parameters.push(json!({
+            "target": target, "scope": "voice", "unit": "ratio",
+            "default": if route.operation() == Operation::Add { 0.0 } else { 1.0 },
+            "minimum": -f64::MAX, "maximum": f64::MAX,
+        }));
+        projected.push(json!({
+            "name": route.name(), "source": route.source(), "target": target,
+            "operation": route.operation(), "unit": "ratio", "points": route.points(),
+            "interpolation": route.interpolation(),
+        }));
+    }
+    fields.insert(
+        "modulation".to_owned(),
+        json!({
+            "sources": sources, "parameters": parameters, "routes": projected,
+        }),
+    );
+    Ok(())
 }

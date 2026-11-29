@@ -56,6 +56,7 @@ def prepare_modulation(
     *,
     sound_settings: str | None = None,
     fm: PreparedFm | None = None,
+    effect_graph: PreparedEffectGraph | None = None,
     max_records: int = 10000,
 ) -> tuple[
     np.ndarray,
@@ -186,7 +187,6 @@ class LiveRuntime:
         self,
         generators: GeneratorBank,
         maps: list[list[tuple[int, list[tuple[float, float]]]]],
-        targets: list[int],
     ) -> None: ...
     def active_slots(self, source: int) -> list[bool]: ...
     def active_contexts(self, source: int) -> list[bool]: ...

@@ -11,7 +11,7 @@ use ufor::effects::actions::PreparedAction;
 use ufor::effects::topology::Topology;
 use ufor::envelfo::PreparationLimits;
 use ufor::identifier::Identifier;
-use ufor::modulation::{Interpolation, Operation};
+use ufor::modulation::{Interpolation, Modulation, Operation};
 use ufor::samples::processing::Binding;
 
 type GraphTopology = (
@@ -257,6 +257,10 @@ impl PreparedEffectGraph {
 }
 
 impl PreparedEffectGraph {
+    pub(crate) fn modulation(&self) -> &Modulation {
+        self.topology.modulation()
+    }
+
     fn parameter_slot(&self, processor: &Identifier, parameter: &Identifier) -> PyResult<usize> {
         self.slots
             .get(processor.as_str())

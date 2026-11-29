@@ -2192,25 +2192,14 @@ def configure_native_generators(
     runtime: _native.LiveRuntime, definition: PreparedEffects
 ) -> None:
     """Prepare the shared Rust generator executor for one effect instance."""
-    graph = effect_controls.generator_graph(definition.definition)
-    if not graph.bindings:
+    graph = definition.definition
+    if not any(isinstance(b, processing.GeneratorBinding) for b in graph.bindings):
         return
-    parameters = graph.modulation.parameters
     prepared = synth._persistent_modulation(
         definition.sample_rate,
         {},
         graph,
-        [
-            (
-                (p.target.name, p.target.parameter),
-                i,
-                modulation.Operation.add,
-                p.default,
-                p.minimum,
-                p.maximum,
-            )
-            for i, p in enumerate(parameters)
-        ],
+        effect_graph=definition.native_graph,
     )
     bank, _, transforms = synth._prepare_native_generators(
         definition.sample_rate,
@@ -2219,14 +2208,9 @@ def configure_native_generators(
         prepared,
         definition.tempo_map,
     )
-    routes = sorted(
-        definition.definition.modulation.routes, key=lambda r: (r.source, r.name)
-    )
-    route_indices = {r.name: i for i, r in enumerate(routes)}
     runtime.set_effect_generators(
         bank,
         [*prepared[18][1:], transforms],
-        [route_indices[p.target.name] for p in parameters],
     )
 
 

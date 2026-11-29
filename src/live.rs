@@ -282,26 +282,25 @@ impl LiveRuntime {
         &mut self,
         generators: &GeneratorBank,
         maps: Vec<Vec<(usize, Vec<(f64, f64)>)>>,
-        targets: Vec<usize>,
     ) -> PyResult<()> {
         let effects = self
             .effects
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("Effect graph is not prepared"))?;
+        let targets: Vec<_> = effects
+            .controls
+            .definitions
+            .1
+            .iter()
+            .enumerate()
+            .filter_map(|(index, route)| (route.1 == -1).then_some(index))
+            .collect();
         if self.frame != 0
             || effects.generators.is_some()
             || generators.rate != self.rate
             || generators.patch_states.len() != 1
             || generators.parameter_count != targets.len()
             || maps.len() != 4
-            || targets.iter().any(|route| {
-                effects
-                    .controls
-                    .definitions
-                    .1
-                    .get(*route)
-                    .is_none_or(|r| r.1 != -1)
-            })
         {
             return Err(PyValueError::new_err("Invalid live effect generator setup"));
         }
