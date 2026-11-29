@@ -2534,6 +2534,15 @@ def processing_parameters(
     backend: Literal["numpy", "native"] = "numpy",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract shared processing arrays from resolved instrument targets."""
+    if backend == "native":
+        return filters.prepared_parameters(
+            tuple(settings.processing.filters), rate
+        ).resolve_processing(
+            {k: np.asarray(v, dtype=np.float64) for k, v in values.items()},
+            settings.processing.tuning_cents,
+            start,
+            frames,
+        )
     tuning = values.get(
         ("processing", "tuning_cents"),
         np.full(frames, settings.processing.tuning_cents, dtype=np.float64),
@@ -2558,7 +2567,6 @@ def processing_parameters(
             frames,
             filter_values,
             start,
-            backend=backend,
         ),
     )
 

@@ -6,7 +6,7 @@ import pytest
 from test_synth import check_audio
 from ufor.samples import processing
 
-from enge import _native, filters
+from enge import _native, filters, synth
 
 
 def matrix_filter(
@@ -185,6 +185,34 @@ def test_filter_boundary_policy_is_applied_after_modulation(
         values[0, 0, 1] = invalid
         with pytest.raises(ValueError, match="cutoff/Q"):
             filters.parameters([clipped], 48000, 2, values, backend=backend)
+
+
+def test_processing_arrays_apply_defaults_and_filter_overrides(
+    backend: Literal["numpy", "native"],
+) -> None:
+    settings = processing.SoundSettings(
+        processing=processing.Processing(
+            tuning_cents=12,
+            filters=[
+                processing.ResonantFilter(
+                    name="tone", response="lowpass", cutoff_hz=1000, boundary="clamp"
+                )
+            ],
+        )
+    )
+    cutoff = np.array([0.5])
+    values = {
+        ("processing", "amplitude"): np.array([0.25, 0, 0.75])[::2],
+        ("filter-tone", "cutoff_hz"): cutoff,
+        ("filter-tone", "q"): np.array([0.5, 2]),
+    }
+    tuning, gains, parameters = synth.processing_parameters(
+        settings, values, 48000, 120, 2, backend=backend
+    )
+    np.testing.assert_array_equal(tuning, [12, 12])
+    np.testing.assert_array_equal(gains, [0.25, 0.75])
+    np.testing.assert_array_equal(parameters[:, 0], [[1, 0.5], [1, 2]])
+    np.testing.assert_array_equal(cutoff, [0.5])
 
 
 @pytest.mark.parametrize("q", [1e-310, 1e300])

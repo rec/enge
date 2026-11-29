@@ -548,6 +548,9 @@ Rust uFor to compute the sample-rate and Nyquist bounds. Sampler preparation
 reuses those indexed filter rows. Persistent instrument and effect renderers
 use uFor's allocation-free error or clamp policy for each cutoff and continue
 to use enge's trapezoidal filter coefficients and integrator state.
+The native offline parameter adapter prepares tuning, amplitude and resonant
+filter arrays from resolved modulation targets. It reuses the same uFor
+cutoff policy for the resulting filter values.
 The authored cutoff remains the default used for target validation. The
 runtime cutoff fallback for an undeclared parameter uses the clamped value.
 Existing runtime capabilities govern which targets get slots. Python retains

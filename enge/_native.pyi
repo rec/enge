@@ -428,6 +428,13 @@ class PreparedFilterParameters:
     def resolve(
         self, frames: int, values: np.ndarray | None = None, start: int = 0
     ) -> np.ndarray: ...
+    def resolve_processing(
+        self,
+        values: dict[tuple[str, str], np.ndarray],
+        tuning_default: float,
+        start: int,
+        frames: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
 def render_filters(
     samples: np.ndarray,

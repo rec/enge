@@ -2,8 +2,8 @@
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::{Array2, Array3, Axis};
 use numpy::{
-    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-    PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -19,6 +19,11 @@ pub type Inputs<'py> = (
 );
 type RenderedFilters<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>);
 type ParameterArrays<'py> = BTreeMap<(String, String), PyReadonlyArray1<'py, f64>>;
+type VoiceParameters<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray3<f64>>,
+);
 
 #[pyclass(frozen, skip_from_py_object)]
 pub(crate) struct PreparedSampleEqualizer {
@@ -146,7 +151,13 @@ fn coefficients_array(c: BiquadCoefficients) -> [f64; 5] {
 
 #[pyclass(frozen, skip_from_py_object)]
 pub(crate) struct PreparedFilterParameters {
-    filters: Vec<(ResonantFilter, Option<(f64, f64)>)>,
+    filters: Vec<PreparedResonantFilter>,
+}
+
+struct PreparedResonantFilter {
+    definition: ResonantFilter,
+    bounds: Option<(f64, f64)>,
+    targets: [(String, String); 2],
 }
 
 #[pymethods]
@@ -164,8 +175,13 @@ impl PreparedFilterParameters {
             filters: definitions
                 .into_iter()
                 .map(|filter| {
+                    let target = format!("filter-{}", filter.name().as_str());
                     let bounds = filter.cutoff_bounds(rate as f64).ok();
-                    (filter, bounds)
+                    PreparedResonantFilter {
+                        definition: filter,
+                        bounds,
+                        targets: ["cutoff_hz", "q"].map(|field| (target.clone(), field.to_owned())),
+                    }
                 })
                 .collect(),
         })
@@ -191,18 +207,59 @@ impl PreparedFilterParameters {
                 values.as_array().to_owned()
             }
         } else {
-            Array3::from_shape_fn((frames, self.filters.len(), 2), |(_, filter, field)| {
-                let definition = &self.filters[filter].0;
-                if field == 0 {
-                    definition.cutoff_hz()
-                } else {
-                    definition.q()
-                }
-            })
+            self.default_values(frames)
         };
-        for (index, (filter, bounds)) in self.filters.iter().enumerate() {
+        self.apply_boundaries(&mut values, start)?;
+        Ok(values.into_pyarray(py))
+    }
+
+    fn resolve_processing<'py>(
+        &self,
+        py: Python<'py>,
+        values: ParameterArrays<'py>,
+        tuning_default: f64,
+        start: i64,
+        frames: usize,
+    ) -> PyResult<VoiceParameters<'py>> {
+        let tuning = processing_array(py, &values, "tuning_cents", tuning_default, frames);
+        let gains = processing_array(py, &values, "amplitude", 1.0, frames);
+        let mut parameters = self.default_values(frames);
+        for (prepared, mut band) in self.filters.iter().zip(parameters.axis_iter_mut(Axis(1))) {
+            for (field, target) in prepared.targets.iter().enumerate() {
+                if let Some(series) = values.get(target) {
+                    let view = series.as_array();
+                    if view.len() != frames && view.len() != 1 {
+                        return Err(PyValueError::new_err(
+                            "Filter parameters must match the frame count",
+                        ));
+                    }
+                    let mut column = band.column_mut(field);
+                    if view.len() == 1 {
+                        column.fill(view[0]);
+                    } else {
+                        column.assign(&view);
+                    }
+                }
+            }
+        }
+        self.apply_boundaries(&mut parameters, start)?;
+        Ok((tuning, gains, parameters.into_pyarray(py)))
+    }
+}
+
+impl PreparedFilterParameters {
+    fn default_values(&self, frames: usize) -> Array3<f64> {
+        Array3::from_shape_fn((frames, self.filters.len(), 2), |(_, filter, field)| {
+            let definition = &self.filters[filter].definition;
+            [definition.cutoff_hz(), definition.q()][field]
+        })
+    }
+
+    fn apply_boundaries(&self, values: &mut Array3<f64>, start: i64) -> PyResult<()> {
+        for (index, prepared) in self.filters.iter().enumerate() {
+            let filter = &prepared.definition;
             let name = filter.name().as_str();
-            let (minimum, maximum) = bounds.ok_or_else(|| {
+            let (minimum, maximum) = prepared.bounds.ok_or_else(|| {
                 PyValueError::new_err(format!("Filter {name}: invalid cutoff bounds"))
             })?;
             for (frame, mut row) in values
@@ -222,8 +279,21 @@ impl PreparedFilterParameters {
                 }
             }
         }
-        Ok(values.into_pyarray(py))
+        Ok(())
     }
+}
+
+fn processing_array<'py>(
+    py: Python<'py>,
+    values: &ParameterArrays<'py>,
+    field: &str,
+    default: f64,
+    frames: usize,
+) -> Bound<'py, PyArray1<f64>> {
+    if let Some(array) = values.get(&("processing".to_owned(), field.to_owned())) {
+        return (**array).clone();
+    }
+    vec![default; frames].into_pyarray(py)
 }
 
 #[derive(Clone)]

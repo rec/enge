@@ -52,7 +52,7 @@ def parameters(
             values is not None and values.shape != (frames, len(definitions), 2)
         ):
             raise ValueError("Filter parameters must have shape (frames, filters, 2)")
-        return _prepared_parameters(tuple(definitions), rate).resolve(
+        return prepared_parameters(tuple(definitions), rate).resolve(
             frames,
             np.asarray(values, dtype=np.float64) if values is not None else None,
             start,
@@ -87,7 +87,7 @@ def parameters(
 
 
 @lru_cache
-def _prepared_parameters(
+def prepared_parameters(
     definitions: tuple[ResonantFilter, ...], rate: int
 ) -> _native.PreparedFilterParameters:
     from . import _native
