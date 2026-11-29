@@ -9,6 +9,7 @@ from ufor import tx81z, wt11
 from ufor.dx7 import DX7Operator, DX7Voice
 
 from ._native import (
+    prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
     prepare_wt11_patch,
@@ -1008,7 +1009,9 @@ class DX7Renderer:
             else np.zeros(6, dtype=np.int64)
         )
         self.feedback = [0, 0]
-        self.order = _operator_order(voice)
+        self.order, self._modulation_sources, self._carriers, self._feedback_route = (
+            prepare_dx7_algorithm(voice.algorithm)
+        )
         self.phase_steps = np.array(
             [
                 round(float(f) * 2**24 / self.sample_rate) % 2**24
@@ -1086,10 +1089,7 @@ class DX7Renderer:
         ):
             raise EngineError("DX7 shared LFO rows must have shape (frames, 2) in 0..1")
         output = np.empty((frames, 1))
-        topology = self.voice.topology
-        carriers = [operator - 1 for operator in topology.carriers]
-        feedback_source = topology.feedback.source - 1
-        feedback_destination = topology.feedback.destination - 1
+        feedback_source, feedback_destination = self._feedback_route
         # Provisional Dexed Mk I scaling for the two long loops and algorithm 32.
         feedback_shift = (
             9 - self.voice.feedback + (2 if self.voice.algorithm in (4, 6, 32) else 0)
@@ -1118,9 +1118,7 @@ class DX7Renderer:
             values = [0] * 6
             for operator in self.order:
                 phase_modulation = sum(
-                    values[edge.source - 1]
-                    for edge in topology.edges
-                    if edge.destination - 1 == operator
+                    values[i] for i in self._modulation_sources[operator]
                 )
                 if operator == feedback_destination and self.voice.feedback:
                     phase_modulation += sum(self.feedback) >> feedback_shift
@@ -1134,7 +1132,7 @@ class DX7Renderer:
                 values[operator] = dx7_operator_sample(
                     int(self.phases[operator]) + phase_modulation, attenuation
                 )
-            output[frame, 0] = sum(values[carrier] for carrier in carriers) / 2**24
+            output[frame, 0] = sum(values[i] for i in self._carriers) / 2**24
             self.feedback[0] = self.feedback[1]
             self.feedback[1] = values[feedback_source]
             steps = self.frequencies * pitch_ratio / self.sample_rate
@@ -1440,28 +1438,6 @@ def _tx81z_ratio_steps(
     if detune:
         steps = steps + tx81z_detune_step(operator.detune, (note - 13) // 3)
     return (steps * (int(multiple * 16) + additional.fine)) >> 4
-
-
-def _operator_order(voice: DX7Voice) -> list[int]:
-    pending = [0] * 6
-    successors = [[] for _ in range(6)]
-    for edge in voice.topology.edges:
-        source = edge.source - 1
-        destination = edge.destination - 1
-        pending[destination] += 1
-        successors[source].append(destination)
-    ready = [index for index, degree in enumerate(pending) if degree == 0]
-    result: list[int] = []
-    while ready:
-        operator = ready.pop()
-        result.append(operator)
-        for destination in successors[operator]:
-            pending[destination] -= 1
-            if pending[destination] == 0:
-                ready.append(destination)
-    if len(result) != 6:
-        raise EngineError("DX7 algorithm contains a current-sample cycle")
-    return result
 
 
 def _tx81z_bias_rows(

@@ -3,9 +3,27 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_synth import check_audio
-from ufor.dx7 import DX7Voice
+from ufor.dx7 import DX7Voice, dx7_algorithm
 
+from enge._native import prepare_dx7_algorithm
 from enge.yamaha import DX7Renderer, DX7Snapshot
+
+
+def test_dx7_native_routing_matches_all_authoring_algorithms() -> None:
+    for number in range(1, 33):
+        reference = dx7_algorithm(number)
+        order, sources, carriers, feedback = prepare_dx7_algorithm(number)
+        assert sources == [
+            [e.source - 1 for e in reference.edges if e.destination == n]
+            for n in range(1, 7)
+        ]
+        assert carriers == [n - 1 for n in reference.carriers]
+        assert feedback == (
+            reference.feedback.source - 1,
+            reference.feedback.destination - 1,
+        )
+        for edge in reference.edges:
+            assert order.index(edge.source - 1) < order.index(edge.destination - 1)
 
 
 @pytest.mark.parametrize("case", range(176))

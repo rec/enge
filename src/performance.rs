@@ -15,6 +15,7 @@ use ufor::score::Score;
 use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
+use ufor::yamaha::dx7;
 use ufor::yamaha::{Dx7Voice, Patch, Wt11Voice};
 
 use crate::score_library::{self, LibrarySource};
@@ -46,6 +47,29 @@ pub(crate) fn prepare_dx7_globals<'py>(
     let parameters = voice.global_parameters().map_err(PyValueError::new_err)?;
     PyList::new(py, parameters)
 }
+
+#[pyfunction]
+pub(crate) fn prepare_dx7_algorithm(number: u8) -> PyResult<Dx7Routing> {
+    let algorithm =
+        dx7::algorithm(number).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let mut sources = std::array::from_fn(|_| Vec::new());
+    for &(source, destination) in algorithm.edges() {
+        sources[destination - 1].push(source - 1);
+    }
+    let (source, destination) = algorithm.feedback();
+    Ok((
+        algorithm.operator_order().map(|number| number - 1),
+        sources,
+        algorithm
+            .carriers()
+            .iter()
+            .map(|number| number - 1)
+            .collect(),
+        (source - 1, destination - 1),
+    ))
+}
+
+type Dx7Routing = ([usize; 6], [Vec<usize>; 6], Vec<usize>, (usize, usize));
 
 #[pyfunction]
 pub(crate) fn prepare_dx7_operators<'py>(
