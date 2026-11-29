@@ -204,12 +204,41 @@ pub(crate) fn prepare_modulation(
         .iter()
         .flat_map(|c| [c.source().clone(), c.destination().clone()])
         .collect();
+    let mut routes: Vec<_> = declarations.modulation.routes().iter().collect();
+    routes.sort_by_key(|r| (r.source(), r.name()));
+    let routed: BTreeSet<_> = routes.iter().map(|r| r.source()).collect();
+    let mut patch_outputs: BTreeMap<&Identifier, Vec<&Identifier>> = BTreeMap::new();
+    let mut projected = BTreeSet::new();
+    for binding in &declarations.bindings {
+        let Binding::Generator(binding) = binding else {
+            continue;
+        };
+        if let Some(output) = binding.output() {
+            patch_outputs
+                .entry(binding.reference())
+                .or_default()
+                .push(output);
+        } else {
+            projected.insert(binding.reference().as_str());
+        }
+    }
     let mut children = BTreeSet::new();
     for (name, generator) in &declarations.generators {
-        if let Body::Patch(parent) = generator.body() {
-            for (child, _) in parent.envelfos() {
-                children.insert(format!("patch-{}-{}", name.as_str(), child.as_str()));
-            }
+        let Body::Patch(parent) = generator.body() else {
+            continue;
+        };
+        let mut outputs = patch_outputs.remove(name).unwrap_or_default();
+        // Direct outputs can arrive as bindings to the projected literal child.
+        outputs.extend(parent.outputs().iter().filter_map(|(output, child)| {
+            projected
+                .contains(format!("patch-{}-{}", name.as_str(), child.as_str()).as_str())
+                .then_some(output)
+        }));
+        if outputs.is_empty() {
+            continue;
+        }
+        for child in parent.generator_dependencies(&outputs).map_err(invalid)? {
+            children.insert(format!("patch-{}-{}", name.as_str(), child.as_str()));
         }
     }
     for binding in &declarations.bindings {
@@ -219,9 +248,6 @@ pub(crate) fn prepare_modulation(
             }
         }
     }
-    let mut routes: Vec<_> = declarations.modulation.routes().iter().collect();
-    routes.sort_by_key(|r| (r.source(), r.name()));
-    let routed: BTreeSet<_> = routes.iter().map(|r| r.source()).collect();
     if sources
         .keys()
         .filter(|n| !routed.contains(**n))

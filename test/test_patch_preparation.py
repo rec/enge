@@ -77,6 +77,38 @@ def test_patch_preparation_matches_authoring_order_and_rejects_cycles() -> None:
         patch_declarations(binding_context(), documents)
 
 
+@pytest.mark.parametrize("export_marker", [False, True])
+def test_route_free_patch_child_requires_a_signal_or_event_dependency(
+    export_marker: bool,
+) -> None:
+    context = json.loads(binding_context())
+    context["modulation"]["sources"].append(
+        {"name": "spare", "scope": "voice", "minimum": -1, "maximum": 1}
+    )
+    context["bindings"].append(
+        {"kind": "envelfo", "name": "spare", "reference": "patch-gesture-spare"}
+    )
+    documents = patch_documents()
+    parent = json.loads(documents[0][1])
+    spare = json.loads(documents[1][1])
+    parent["envelfos"]["spare"] = spare
+    parent["envelfos"]["spare-out"] = {"kind": "affine", "input": "spare"}
+    parent["outputs"]["spare"] = "spare-out"
+    if export_marker:
+        parent["event_outputs"] = {"pulse": "spare.pulse"}
+    documents[0] = ("gesture", json.dumps(parent))
+    documents.append(("patch-gesture-spare", json.dumps(spare)))
+    targets = [(n, p, i, 1, 0, 2) for n, p, i in TARGETS]
+    if export_marker:
+        prepared = _native.prepare_modulation(
+            48000, json.dumps(context), documents, targets
+        )
+        assert prepared[9] == {"patch-gesture-spare": 0}
+    else:
+        with pytest.raises(ValueError, match="requires routes for modulation sources"):
+            _native.prepare_modulation(48000, json.dumps(context), documents, targets)
+
+
 def test_patch_budget_combines_declarations_and_host_metadata() -> None:
     bank = generator_bank()
     # Eight context records, nine generator records and six layout references.

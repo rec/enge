@@ -281,6 +281,9 @@ multiple routes share one definition.
 Enge's Patch expansion calls uFor to select literal generators reachable from
 the bound outputs and event wiring. Enge assigns the synthetic binding names
 and applies its host release and event routing policy.
+Native modulation preparation uses the same dependency rules to admit Patch
+children with no modulation route. It resolves selected signal outputs through
+both Patch bindings and direct child bindings created during expansion.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 
