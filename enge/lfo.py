@@ -9,6 +9,8 @@ from envelfo import runtime
 from ufor.envelfo import LFO, EnvelfoState, LFOState
 from ufor.oscillator import Waveform
 
+from . import _native
+
 
 def lfo_samples(
     definition: LFO,
@@ -42,10 +44,24 @@ def lfo_samples(
         raise ValueError("LFO query precedes its current state")
     if not frames:
         return np.empty((0, 2))
+    if backend == "native":
+        return _native.render_lfo(
+            definition.model_dump_json(),
+            (
+                position.at.as_integer_ratio(),
+                position.coordinate.as_integer_ratio(),
+                position.age.as_integer_ratio(),
+                position.rate.as_integer_ratio(),
+            ),
+            start,
+            frames,
+            sample_rate,
+            control_interval,
+        )
     interval = control_interval
     if definition.shape != Waveform.sine or position.rate * interval * 2 >= sample_rate:
         interval = 1
-    if frames == 1 and interval == 1 and backend == "numpy":
+    if frames == 1 and interval == 1:
         value = runtime.envelfo_at(definition, state, at)
         return np.array([[value.value, value.weight]])
     weights = _activation_spans(definition, current, at, frames, sample_rate)
@@ -59,28 +75,18 @@ def lfo_samples(
         if interval == 1
         else np.array([[0, count, 1, 0, 0, 1, 0, 0]], dtype=float)
     )
-    if backend == "native":
-        from . import _native
-
-        output = _native.render_lfo(
-            [Waveform.sine, Waveform.square, Waveform.triangle].index(definition.shape),
-            spans,
-            sample_weights,
-            count,
-        )
-    else:
-        output = np.empty((count, 2))
-        for span in spans:
-            begin, end = int(span[0]), int(span[1])
-            phase = span[2] + np.arange(end - begin) * span[3]
-            if definition.shape == Waveform.sine:
-                values = np.sin(2 * np.pi * phase)
-            elif definition.shape == Waveform.square:
-                values = np.full(end - begin, 1 if span[4] else -1)
-            else:
-                values = 2 * phase - 1 if span[4] else 1 - 2 * phase
-            output[begin:end, 0] = np.clip(values, -1, 1)
-        output[:, 1] = _weights(sample_weights, count)
+    output = np.empty((count, 2))
+    for span in spans:
+        begin, end = int(span[0]), int(span[1])
+        phase = span[2] + np.arange(end - begin) * span[3]
+        if definition.shape == Waveform.sine:
+            values = np.sin(2 * np.pi * phase)
+        elif definition.shape == Waveform.square:
+            values = np.full(end - begin, 1 if span[4] else -1)
+        else:
+            values = 2 * phase - 1 if span[4] else 1 - 2 * phase
+        output[begin:end, 0] = np.clip(values, -1, 1)
+    output[:, 1] = _weights(sample_weights, count)
     if interval != 1:
         output = np.column_stack(
             (

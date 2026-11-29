@@ -1,65 +1,44 @@
-//! LFO waveform and activation evaluation after exact boundary preparation.
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use std::f64::consts::TAU;
+//! Native offline sampling from a portable LFO definition and exact anchor.
+use numpy::{IntoPyArray, PyArray2, ndarray::Array2};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use ufor::codec::{self, Format};
+use ufor::envelfo::{Body, Clock, PreparationLimits, lfo_block};
+use ufor::number::Rational;
+
+type Ratio = (i64, i64);
 
 #[pyfunction]
-pub fn render_lfo<'py>(
+pub(crate) fn render_lfo<'py>(
     py: Python<'py>,
-    waveform: u8,
-    phases: PyReadonlyArray2<'py, f64>,
-    envelope: PyReadonlyArray2<'py, f64>,
+    document: &str,
+    anchor: (Ratio, Ratio, Ratio, Ratio),
+    start: i64,
     frames: usize,
+    sample_rate: i64,
+    interval: i64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    if waveform > 2 || phases.shape()[1] != 5 || !phases.is_c_contiguous() {
-        return Err(PyValueError::new_err("Invalid native LFO layout or shape"));
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+    let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
+        .map_err(invalid)?;
+    let Body::Lfo(lfo) = definition.body() else {
+        return Err(PyValueError::new_err("Expected an LFO definition"));
+    };
+    if definition.settings().clock() != Clock::Seconds {
+        return Err(PyValueError::new_err(
+            "Block LFO rendering requires a seconds clock",
+        ));
     }
-    let phases = phases.as_slice()?.to_vec();
-    let mut next = 0.0;
-    for span in phases.chunks_exact(5) {
-        if span.iter().any(|v| !v.is_finite())
-            || span[0] != next
-            || span[1] <= span[0]
-            || span[1] > frames as f64
-            || span[1] != span[1].floor()
-            || !(0.0..=1.0).contains(&span[2])
-            || !(0.0..=1.0).contains(&span[3])
-            || ![0.0, 1.0].contains(&span[4])
-        {
-            return Err(PyValueError::new_err("Invalid native LFO phase span"));
-        }
-        next = span[1];
-    }
-    if next != frames as f64 {
-        return Err(PyValueError::new_err("Incomplete native LFO spans"));
-    }
-    let envelope = super::envelope_spans(envelope, frames)?;
-    let output = py.detach(move || {
-        let weights = super::envelope_amplitudes(&envelope, frames);
-        let mut output = Array2::zeros((frames, 2));
-        for span in phases.chunks_exact(5) {
-            for i in span[0] as usize..span[1] as usize {
-                let phase = span[2] + (i as f64 - span[0]) * span[3];
-                output[[i, 0]] = match waveform {
-                    0 => (TAU * phase).sin(),
-                    1 => {
-                        if span[4] == 1.0 {
-                            1.0
-                        } else {
-                            -1.0
-                        }
-                    }
-                    _ if span[4] == 1.0 => 2.0 * phase - 1.0,
-                    _ => 1.0 - 2.0 * phase,
-                };
-                // Preserve the declared source domains at floating-point edges.
-                output[[i, 0]] = output[[i, 0]].clamp(-1.0, 1.0);
-                output[[i, 1]] = weights[i].clamp(0.0, 1.0);
-            }
-        }
-        output
-    });
+    let rational = |(n, d)| Rational::new(n, d).map_err(invalid);
+    let anchor = lfo_block::Anchor {
+        at: rational(anchor.0)?,
+        coordinate: rational(anchor.1)?,
+        age: rational(anchor.2)?,
+        rate: rational(anchor.3)?,
+    };
+    let output = py
+        .detach(|| lfo_block::sample(lfo, anchor, start, frames, sample_rate, interval))
+        .map_err(invalid)?;
+    let output = Array2::from_shape_vec((frames, 2), output.into_flattened())
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(output.into_pyarray(py))
 }

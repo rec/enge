@@ -147,9 +147,9 @@ def test_lfo_rate_changes_freeze_and_resets_preserve_exact_event_state(
 @pytest.mark.parametrize(
     "waveform,phase,duty,value",
     [
-        ("square", Fraction(1, 3) - Fraction(1, 10**30), Fraction(1, 3), 1),
+        ("square", Fraction(1, 3) - Fraction(1, 10**18), Fraction(1, 3), 1),
         ("square", Fraction(1, 3), Fraction(1, 3), -1),
-        ("triangle", 1 - Fraction(1, 2 * 10**40), 1 - Fraction(1, 10**40), 0),
+        ("triangle", 1 - Fraction(1, 2 * 10**18), 1 - Fraction(1, 10**18), 0),
     ],
 )
 def test_lfo_edges_are_resolved_before_float_conversion(
@@ -185,6 +185,8 @@ def test_native_lfo_does_not_call_reference_dsp(
         pytest.fail("Native LFO called the scalar reference")
 
     monkeypatch.setattr(runtime, "envelfo_at", forbidden)
+    monkeypatch.setattr("enge.lfo._phase_spans", forbidden)
+    monkeypatch.setattr("enge.lfo._activation_spans", forbidden)
     actual = lfo_samples(definition, state, 2**53 + 37, 48000, 48000, "native")
     check_audio(tmp_path / "native-lfo.wav", actual, expected)
     assert actual.flags.c_contiguous
@@ -217,19 +219,30 @@ def test_fractional_rate_event_keeps_phase_and_activation_age(
     assert state.runtime.position.at - state.runtime.position.age == 0
 
 
-@pytest.mark.parametrize("invalid", ["gap", "columns", "nan", "weight"])
-def test_native_lfo_rejects_invalid_spans(invalid: str) -> None:
+@pytest.mark.parametrize("invalid", ["rewind", "rate", "interval", "denominator"])
+def test_native_lfo_rejects_invalid_anchors_and_clocks(invalid: str) -> None:
     from enge import _native
 
-    phases = np.array([[0, 1, 0, 0, 1]], dtype=np.float64)
-    if invalid == "gap":
-        phases[0, 0] = 1
-    elif invalid == "columns":
-        phases = phases[:, :4]
-    elif invalid == "nan":
-        phases[0, 2] = np.nan
-    weights = np.array(
-        [[0, 2 if invalid == "weight" else 1, 1, 0, 0, 1, 0, 0]], dtype=np.float64
-    )
+    anchor = ((0, 1), (0, int(invalid != "denominator")), (0, 1), (1, 1))
     with pytest.raises(ValueError):
-        _native.render_lfo(0, phases, weights, 1)
+        _native.render_lfo(
+            envelfo.LFO(rate=1).model_dump_json(),
+            anchor,
+            -1 if invalid == "rewind" else 0,
+            1,
+            0 if invalid == "rate" else 48000,
+            0 if invalid == "interval" else 1,
+        )
+
+
+def test_numpy_lfo_supports_phase_precision_beyond_native_range() -> None:
+    definition = envelfo.LFO(
+        rate=0,
+        phase=Fraction(1, 3) - Fraction(1, 10**40),
+        duty_cycle=Fraction(1, 3),
+        shape="square",
+    )
+    state = runtime.initial_envelfo(definition, Fraction(0))
+    np.testing.assert_array_equal(lfo_samples(definition, state, 0, 1, 48000), [[1, 1]])
+    with pytest.raises((ValueError, OverflowError)):
+        lfo_samples(definition, state, 0, 1, 48000, "native")

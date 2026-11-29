@@ -425,7 +425,12 @@ def render_filters(
     filters: tuple[list[int], np.ndarray, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]: ...
 def render_lfo(
-    waveform: int, phases: np.ndarray, envelope: np.ndarray, frames: int
+    document: str,
+    anchor: tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]],
+    start: int,
+    frames: int,
+    sample_rate: int,
+    interval: int,
 ) -> np.ndarray: ...
 def render(
     waveform: int,

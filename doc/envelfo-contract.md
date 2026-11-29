@@ -240,6 +240,10 @@ bank's integer sample rate and the shared 10,000-record default.
 Native offline EnveLFO queries use the same Rust tempo map to convert host
 seconds to elapsed or transport beats and to resolve elapsed-beat event
 boundaries. The offline snapshot stores the authored tempo declaration.
+Forward seconds-clock LFO blocks also use Rust uFor for phase, activation
+and event-anchored sine interpolation. The native block evaluator uses the
+portable signed 64-bit rational range. The NumPy reference supports wider
+Python fractions.
 TempoMap preparation passed 510 focused macOS tests with zero heap operations
 inside 2,227 successful and one failed callback. The generated report is
 `build/rust-ufor-tempo-map-audit.xml`.
