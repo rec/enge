@@ -404,7 +404,7 @@ def test_beat_envelope_follows_tempo_without_following_transport_seek(
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
 def test_beat_stages_follow_tempo_and_stop_across_restore(
-    tmp_path: Path, backend: Literal["numpy", "native"]
+    tmp_path: Path, backend: Literal["numpy", "native"], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
@@ -457,6 +457,13 @@ def test_beat_stages_follow_tempo_and_stop_across_restore(
     definition = synth.prepare(document)
     with pytest.raises(synth.EngineError, match="requires a host tempo map"):
         synth.OfflineSynth(definition, backend)
+    if backend == "native":
+
+        def unexpected_python_clock(*args: object) -> None:
+            pytest.fail("Native offline rendering queried the Python tempo map")
+
+        monkeypatch.setattr(TempoMap, "elapsed_beats", unexpected_python_clock)
+        monkeypatch.setattr(TempoMap, "time_for_elapsed_beat", unexpected_python_clock)
     offline = synth.OfflineSynth(definition, backend, tempo_map=clock)
     first = offline.advance(actions, 0, 24000)
     snapshot = offline.snapshot()
@@ -488,7 +495,7 @@ def test_beat_stages_follow_tempo_and_stop_across_restore(
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
 def test_transport_position_cycle_follows_seek_without_crossing_history(
-    tmp_path: Path, backend: Literal["numpy", "native"]
+    tmp_path: Path, backend: Literal["numpy", "native"], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     raw["body"]["voices"][0]["envelfos"]["envelfo"] = {
@@ -530,6 +537,12 @@ def test_transport_position_cycle_follows_seek_without_crossing_history(
     expected = np.zeros((48000, 2))
     expected[:, 0] = 0.625 + 0.375 * shape
     definition = synth.prepare(document)
+    if backend == "native":
+
+        def unexpected_python_clock(*args: object) -> None:
+            pytest.fail("Native offline rendering queried the Python transport beat")
+
+        monkeypatch.setattr(TempoMap, "beat_at", unexpected_python_clock)
     renderer = synth.OfflineSynth(definition, backend, tempo_map=clock)
     first = renderer.advance(actions, 0, 24000)
     saved = renderer.snapshot()

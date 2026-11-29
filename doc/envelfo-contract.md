@@ -237,6 +237,9 @@ uFor and derives exact frame points for transport and elapsed beats. The
 Python reference renderer uses the Python TempoMap. Native snapshots retain
 their existing clock point representation. Preparation uses the generator
 bank's integer sample rate and the shared 10,000-record default.
+Native offline EnveLFO queries use the same Rust tempo map to convert host
+seconds to elapsed or transport beats and to resolve elapsed-beat event
+boundaries. The offline snapshot stores the authored tempo declaration.
 TempoMap preparation passed 510 focused macOS tests with zero heap operations
 inside 2,227 successful and one failed callback. The generated report is
 `build/rust-ufor-tempo-map-audit.xml`.

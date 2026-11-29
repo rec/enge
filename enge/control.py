@@ -3,14 +3,38 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from functools import cached_property
 from math import ceil
 from typing import Literal
 
 import numpy as np
 from ufor import modulation
+from ufor.control import TempoMap
 from ufor.samples import controls
 
 from . import _native
+
+
+class NativeTempoMap(TempoMap):
+    """Tempo queries for the offline EnveLFO runtime."""
+
+    @cached_property
+    def _prepared(self) -> _native.PreparedTempoMap:
+        return _native.PreparedTempoMap(self.model_dump_json())
+
+    def beat_at(self, seconds: Fraction) -> Fraction:
+        return Fraction(*self._prepared.beat_at(seconds.as_integer_ratio()))
+
+    def elapsed_beats(self, start: Fraction, end: Fraction) -> Fraction:
+        return Fraction(
+            *self._prepared.elapsed_beats(
+                start.as_integer_ratio(), end.as_integer_ratio()
+            )
+        )
+
+    def time_for_elapsed_beat(self, beat: Fraction) -> Fraction | None:
+        result = self._prepared.time_for_elapsed_beat(beat.as_integer_ratio())
+        return None if result is None else Fraction(*result)
 
 
 def initial_control(

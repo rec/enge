@@ -1,8 +1,45 @@
 //! Offline control ramp adapters for uFor's exact seconds clock.
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::{exceptions::PyValueError, prelude::*};
+use ufor::codec::{self, Format};
+use ufor::control::tempo::TempoMap;
+use ufor::envelfo::PreparationLimits;
 use ufor::number::Rational;
 use ufor::samples::controls::{ControlDeclaration, ControlState};
+
+#[pyclass(frozen, skip_from_py_object)]
+pub(crate) struct PreparedTempoMap(TempoMap);
+
+#[pymethods]
+impl PreparedTempoMap {
+    #[new]
+    fn new(document: &str) -> PyResult<Self> {
+        codec::parse_tempo_map(document, Format::Json, PreparationLimits::default())
+            .map(Self)
+            .map_err(value_error)
+    }
+
+    fn beat_at(&self, seconds: (i64, i64)) -> PyResult<(i64, i64)> {
+        self.0
+            .beat_at(ratio(seconds)?)
+            .map(pair)
+            .map_err(value_error)
+    }
+
+    fn elapsed_beats(&self, start: (i64, i64), end: (i64, i64)) -> PyResult<(i64, i64)> {
+        self.0
+            .elapsed_beats(ratio(start)?, ratio(end)?)
+            .map(pair)
+            .map_err(value_error)
+    }
+
+    fn time_for_elapsed_beat(&self, beat: (i64, i64)) -> PyResult<Option<(i64, i64)>> {
+        self.0
+            .time_for_elapsed_beat(ratio(beat)?)
+            .map(|seconds| seconds.map(pair))
+            .map_err(value_error)
+    }
+}
 
 #[pyfunction]
 pub(crate) fn sample_control_ramp<'py>(
@@ -52,6 +89,10 @@ pub(crate) fn apply_control_ramp(
 
 fn ratio((numerator, denominator): (i64, i64)) -> PyResult<Rational> {
     Rational::new(numerator, denominator).map_err(value_error)
+}
+
+fn pair(ratio: Rational) -> (i64, i64) {
+    (ratio.numerator(), ratio.denominator())
 }
 
 fn value_error(error: impl std::fmt::Display) -> PyErr {

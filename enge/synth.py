@@ -815,6 +815,11 @@ class ControlRenderer:
         self.cached_controls: dict[tuple[int, str, Fraction], np.ndarray] = {}
         self.sample_rate = sample_rate
         self.tempo_map = tempo_map.model_copy(deep=True) if tempo_map else None
+        self._clock = (
+            control.NativeTempoMap.model_validate(tempo_map.model_dump())
+            if tempo_map is not None and backend == "native"
+            else self.tempo_map
+        )
         self.declarations = declarations
         self.settings = settings
         self.native_modulation = (
@@ -847,11 +852,11 @@ class ControlRenderer:
     def envelfo_time(self, envelfo: EnveLFO, seconds: Fraction) -> Fraction:
         if envelfo.clock == "seconds":
             return seconds
-        if self.tempo_map is None:
+        if self._clock is None:
             raise EngineError("Beat-clock Envelfo requires a host tempo map")
         if envelfo.position_driver == "transport":
-            return self.tempo_map.beat_at(seconds)
-        return self.tempo_map.elapsed_beats(Fraction(0), seconds)
+            return self._clock.beat_at(seconds)
+        return self._clock.elapsed_beats(Fraction(0), seconds)
 
     def new_context(
         self,
@@ -1080,7 +1085,7 @@ class ControlRenderer:
             state,
             node,
             event,
-            tempo_map=self.tempo_map,
+            tempo_map=self._clock,
             inclusive=False,
         )
 
@@ -1231,7 +1236,7 @@ class ControlRenderer:
                 at,
                 name="voice",
                 seed=action.envelfo_key,
-                tempo_map=self.tempo_map,
+                tempo_map=self._clock,
             )
             key = f"{setting}:{action.voice_id}"
             self.graphs[key] = state
@@ -1440,7 +1445,7 @@ class ControlRenderer:
                     self.graphs[key],
                     at,
                     next_delivery=at + Fraction(1, self.sample_rate),
-                    tempo_map=self.tempo_map,
+                    tempo_map=self._clock,
                     inputs={n: float(v[i, 0] * v[i, 1]) for n, v in external.items()},
                 )
                 self.graphs[key] = advanced.state
@@ -1460,13 +1465,13 @@ class ControlRenderer:
                 i += 1
                 continue
             state, _ = patch.settle_patch(
-                program, self.graphs[key], at, tempo_map=self.tempo_map
+                program, self.graphs[key], at, tempo_map=self._clock
             )
             count = frames - i
             if count > 1:
                 limit = Fraction(start + frames - 1, self.sample_rate)
                 boundary = patch.next_patch_event(
-                    program, state, limit, tempo_map=self.tempo_map
+                    program, state, limit, tempo_map=self._clock
                 )
                 releases = [
                     e.pending_release
@@ -1515,7 +1520,7 @@ class ControlRenderer:
                     program,
                     state,
                     Fraction(start + i + count - 1, self.sample_rate),
-                    tempo_map=self.tempo_map,
+                    tempo_map=self._clock,
                 )
             self.graphs[key] = state
             i += count
