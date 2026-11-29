@@ -34,6 +34,12 @@ from . import (
 
 class PreparedSampler(Model, frozen=True):
     document: instrument.SampleInstrumentScore
+    authored_settings: processing.SoundSettings | None = Field(
+        default=None, exclude=True
+    )
+    authored_slot_settings: dict[str, processing.SoundSettings] = Field(
+        default_factory=dict, exclude=True
+    )
     sample_rate: int
     channels: list[str]
     samples: dict[str, sampler.PreparedSample]
@@ -170,11 +176,12 @@ def prepare(
         decoded[name] = sampler.PreparedSample.immutable_audio(audio[name])
         digests[name] = sha256(decoded[name].tobytes()).hexdigest()
 
+    authored_settings = score.body.settings
     score = score.model_copy(
         update={
             "body": score.body.model_copy(
                 update={
-                    "settings": synth.expand_patch_outputs(score.body.settings),
+                    "settings": synth.expand_patch_outputs(authored_settings),
                 }
             )
         }
@@ -183,13 +190,15 @@ def prepare(
     samples: dict[str, sampler.PreparedSample] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
     settings: dict[str, processing.SoundSettings] = {}
+    authored_slot_settings: dict[str, processing.SoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
     resolved_slots = _resolve_slots(prepared_slots)
     for slot in score.body.slots:
-        settings[slot.name] = synth.expand_patch_outputs(
-            resolved_slots[slot.name].settings
-        )
+        authored = resolved_slots[slot.name].settings
+        settings[slot.name] = synth.expand_patch_outputs(authored)
+        if settings[slot.name] is not authored:
+            authored_slot_settings[slot.name] = authored
         _validate_settings(settings[slot.name])
         selection = slices[slot.slice]
         routes[slot.name], bands = prepared_slots.mix(slot.name)
@@ -211,6 +220,10 @@ def prepare(
         )
     return PreparedSampler(
         document=score,
+        authored_settings=authored_settings
+        if score.body.settings is not authored_settings
+        else None,
+        authored_slot_settings=authored_slot_settings,
         sample_rate=sample_rate,
         channels=output.channels,
         samples=samples,
@@ -881,10 +894,18 @@ class PersistentSampler(OfflineSampler):
                             band.model_dump_json(),
                         )
                     )
+                authored = (
+                    self.definition.authored_settings
+                    if group == 0
+                    else self.definition.authored_slot_settings.get(slot.name)
+                )
                 prepared = synth._persistent_modulation(
                     self.definition.sample_rate,
                     common.controls,
-                    template,
+                    authored if authored is not None else template,
+                    patch_binding_order=[b.name for b in template.bindings]
+                    if authored is not None
+                    else None,
                     additional_targets=eq_targets,
                 )
                 controls = prepared[0]

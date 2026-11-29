@@ -294,10 +294,12 @@ children with no modulation route. It resolves selected signal outputs through
 both Patch bindings and direct child bindings created during expansion.
 The Python graph and native compiler resolve Patch event endpoints through
 uFor, preserving full local port names such as `stage.done`.
-Persistent oscillator synth preparation expands the authored Patch declarations
-in Rust. This materializes literal children, substitutes direct output
-bindings, and rewires exported events and internal cues before compiling the
-bank. It uses the existing prepared binding order for the native slot layout.
+Persistent oscillator and sampler preparation and live effect preparation
+expand the authored Patch declarations in Rust. This materializes literal
+children, substitutes direct output bindings, and rewires exported events and
+internal cues before compiling the bank. Sampler preparation expands both
+instrument-wide settings and each slot's resolved settings. These paths use
+the existing prepared binding order for the native slot layout.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

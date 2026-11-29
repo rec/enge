@@ -199,6 +199,9 @@ class EffectSnapshot(BaseModel, frozen=True):
 
 class PreparedEffects(BaseModel, frozen=True):
     definition: audio_effects.EffectGraph
+    authored_definition: audio_effects.EffectGraph | None = Field(
+        default=None, exclude=True
+    )
     native_graph: _native.PreparedEffectGraph = Field(exclude=True)
     sample_rate: int = Field(gt=0)
     order: list[str]
@@ -1615,8 +1618,9 @@ def prepare(
 ) -> PreparedEffects:
     if sample_rate <= 0:
         raise EngineError("Effect sample rate must be positive")
-    native_graph = _native.PreparedEffectGraph(definition.model_dump_json())
-    definition = synth.expand_patch_outputs(definition)
+    authored = definition
+    native_graph = _native.PreparedEffectGraph(authored.model_dump_json())
+    definition = synth.expand_patch_outputs(authored)
     order, layouts, channels, latencies = native_graph.topology(sample_rate)
     if tempo_map is None and any(
         g.clock == "beats" for g in definition.envelfos.values()
@@ -1705,6 +1709,7 @@ def prepare(
     buffers, digests = convolution.prepare_audio(definition, sample_rate, audio)
     prepared = PreparedEffects(
         definition=definition,
+        authored_definition=authored if authored is not definition else None,
         native_graph=native_graph,
         sample_rate=sample_rate,
         order=order,
@@ -2195,11 +2200,15 @@ def configure_native_generators(
     graph = definition.definition
     if not any(isinstance(b, processing.GeneratorBinding) for b in graph.bindings):
         return
+    authored = definition.authored_definition
     prepared = synth._persistent_modulation(
         definition.sample_rate,
         {},
-        graph,
+        authored if authored is not None else graph,
         effect_graph=definition.native_graph,
+        patch_binding_order=[b.name for b in graph.bindings]
+        if authored is not None
+        else None,
     )
     bank, _, transforms = synth._prepare_native_generators(
         definition.sample_rate,
