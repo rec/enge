@@ -268,8 +268,9 @@ bank only after all checks pass. Callback execution and snapshots are unchanged.
 
 Synth, effects and sampler use this operation. Persistent FM/noise use the same
 declaration decoder and generator-aware validator before their existing bank
-construction. SampleHold ranges come only from canonical definitions;
-`set_sample_hold_keys` supplies host stream keys without duplicating range input.
+construction. SampleHold ranges come from canonical definitions. Native route
+preparation derives stream keys from the generator reference and includes them
+in the named-envelope slot metadata.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

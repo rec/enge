@@ -74,7 +74,7 @@ def prepare_modulation(
     dict[str, list[int]],
     dict[str, list[int]],
     list[str],
-    list[tuple[int, int, bool]],
+    list[tuple[int, int, bool, int | None]],
     dict[str, list[int]],
     set[str],
     np.ndarray,
@@ -247,7 +247,7 @@ class GeneratorBank:
         lfo_routes: np.ndarray,
         lfo_documents: list[str],
         envelope_documents: list[str],
-        envelope_routes: list[tuple[int, int, bool]],
+        envelope_routes: list[tuple[int, int, bool, int | None]],
         *,
         max_records: int = 10000,
     ) -> None: ...
@@ -261,7 +261,6 @@ class GeneratorBank:
         *,
         max_records: int = 10000,
     ) -> None: ...
-    def set_sample_hold_keys(self, definitions: list[tuple[int, int]]) -> None: ...
     def set_envelfo_state_owners(
         self, lfos: list[int], envelopes: list[int], stages: list[int]
     ) -> None: ...

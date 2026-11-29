@@ -555,9 +555,6 @@ class PersistentFM(synth.PersistentSynth):
             envelope_documents,
             envelope_parameters,
         )
-        synth._configure_sample_hold_keys(
-            generators, template, self.named_envelfo_sources
-        )
         generators.set_staged_envelfos(staged_envelfos, event_connections)
         synth._configure_generator_owners(generators, prepared)
         self.runtime = _native.SynthRuntime.fm_graph(

@@ -509,7 +509,7 @@ impl GeneratorBank {
         lfo_routes: PyReadonlyArray2<'_, f64>,
         lfo_documents: Vec<String>,
         envelope_documents: Vec<String>,
-        envelope_routes: Vec<(usize, usize, bool)>,
+        envelope_routes: Vec<super::preparation::EnvelopeRoute>,
         max_records: usize,
     ) -> PyResult<Self> {
         if !rate.is_finite()
@@ -630,23 +630,6 @@ impl GeneratorBank {
         self.staged_envelfos = definitions;
         self.staged_owners = (0..self.staged_envelfos.len()).collect();
         self.staged_connections = connections;
-        Ok(())
-    }
-
-    fn set_sample_hold_keys(&mut self, definitions: Vec<(usize, u64)>) -> PyResult<()> {
-        if definitions.iter().any(|(source, _)| {
-            *source >= self.named_envelopes.len()
-                || self.named_envelopes[*source].sample_hold.is_none()
-        }) {
-            return Err(PyValueError::new_err("Invalid sample-and-hold definition"));
-        }
-        for (source, key) in definitions {
-            self.named_envelopes[source]
-                .sample_hold
-                .as_mut()
-                .expect("validated SampleHold slot")
-                .0 = key;
-        }
         Ok(())
     }
 

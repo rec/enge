@@ -493,7 +493,7 @@ struct Prepared {
     lfo_sources: SourceMap,
     voice_lfo_sources: SourceMap,
     envelopes: Vec<String>,
-    envelope_parameters: Vec<(usize, usize, bool)>,
+    envelope_parameters: Vec<super::EnvelopeRoute>,
     named_sources: SourceMap,
     scopes: BTreeSet<String>,
     stages: Vec<(String, Option<usize>, usize)>,
@@ -604,6 +604,7 @@ impl Prepared {
                     index,
                     operation,
                     binding.release_timing() == ReleaseTiming::Voice,
+                    None,
                 ));
                 Ok(Some(2))
             }
@@ -611,7 +612,13 @@ impl Prepared {
                 self.named_sources
                     .insert(binding.reference(), self.envelopes.len());
                 self.envelopes.push(document.to_owned());
-                self.envelope_parameters.push((index, operation, false));
+                let identity = format!("{}:sample-hold", binding.reference().as_str());
+                self.envelope_parameters.push((
+                    index,
+                    operation,
+                    false,
+                    Some(envelfo_stream_key(0, &identity)),
+                ));
                 Ok(Some(2))
             }
             Body::Stages(_) => {

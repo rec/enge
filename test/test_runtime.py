@@ -41,7 +41,7 @@ def test_native_generator_configuration_is_owned_by_each_runtime(
                     initial=gain, segments=[Segment(duration=0, to=gain)]
                 ).model_dump_json(),
             ],
-            [(1, 0, False), (0, 1, False)],
+            [(1, 0, False, None), (0, 1, False, None)],
         )
         runtimes.append(
             _native.SynthRuntime(

@@ -17,7 +17,7 @@ from envelfo.runtime import (
     resolved_envelope,
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from ufor import envelfo_random, instrument_trace, modulation, synth_trace
+from ufor import instrument_trace, modulation, synth_trace
 from ufor.approach import ExponentialApproach
 from ufor.base import Model
 from ufor.control import TempoMap
@@ -2785,23 +2785,6 @@ def _duration(
     return sum((s.duration for s in segments if isinstance(s, Segment)), Fraction(0))
 
 
-def _configure_sample_hold_keys(
-    runtime: _native.GeneratorBank,
-    settings: processing.ModulationSettings,
-    sources: dict[str, list[int]],
-) -> None:
-    definitions = [
-        (
-            i,
-            envelfo_random.stream_key(0, name + ":sample-hold"),
-        )
-        for name, indices in sources.items()
-        if isinstance(settings.envelfos[name], SampleHold)
-        for i in indices
-    ]
-    runtime.set_sample_hold_keys(definitions)
-
-
 PersistentModulation = tuple[
     np.ndarray,
     list[tuple[int, int]],
@@ -2814,7 +2797,7 @@ PersistentModulation = tuple[
     dict[str, list[int]],
     dict[str, list[int]],
     list[str],
-    list[tuple[int, int, bool]],
+    list[tuple[int, int, bool, int | None]],
     dict[str, list[int]],
     set[str],
     np.ndarray,
@@ -2873,7 +2856,6 @@ def _prepare_native_generators(
         envelope_documents,
         envelope_parameters,
     )
-    _configure_sample_hold_keys(generators, template, named_envelfo_sources)
     if tempo_map is not None:
         generators.set_beat_clock(tempo_map.model_dump_json())
     generators.set_staged_envelfos(staged_envelfos, event_connections)

@@ -161,9 +161,11 @@ pub(super) fn lfos(
         .collect()
 }
 
+pub(super) type EnvelopeRoute = (usize, usize, bool, Option<u64>);
+
 pub(super) fn envelopes(
     definitions: &[Generator],
-    routes: Vec<(usize, usize, bool)>,
+    routes: Vec<EnvelopeRoute>,
     sample_rate: f64,
     parameter_count: usize,
 ) -> PyResult<Vec<NamedEnvelopeDefinition>> {
@@ -173,7 +175,8 @@ pub(super) fn envelopes(
     definitions
         .iter()
         .zip(routes)
-        .map(|(generator, (parameter, operation, release_with_voice))| {
+        .map(|(generator, route)| {
+            let (parameter, operation, release_with_voice, sample_hold_key) = route;
             if parameter >= parameter_count
                 || operation > 1
                 || generator.settings().scope() != Scope::Voice
@@ -183,12 +186,15 @@ pub(super) fn envelopes(
             let beat_clock = generator.settings().clock() == Clock::Beats;
             let (body, sample_hold) = match generator.body() {
                 Body::Envelope(value) => {
+                    if sample_hold_key.is_some() {
+                        return Err(invalid("SampleHold key requires a SampleHold definition"));
+                    }
                     if !matches!(value.initial(), envelfo::Initial::Number(_)) {
                         return Err(invalid("Named Envelope requires an explicit initial value"));
                     }
                     (envelope(value, beat_clock, sample_rate)?, None)
                 }
-                // SampleHold retains its established Envelope-bank slot and host seed setup.
+                // SampleHold retains its established Envelope-bank slot.
                 Body::SampleHold(value) => (
                     envelope::Envelope {
                         initial: envelope::Initial::Value(0.0),
@@ -208,7 +214,11 @@ pub(super) fn envelopes(
                         loop_bounds: None,
                         repeat_count: None,
                     },
-                    Some((0, value.minimum(), value.maximum())),
+                    Some((
+                        sample_hold_key.unwrap_or(0),
+                        value.minimum(),
+                        value.maximum(),
+                    )),
                 ),
                 _ => {
                     return Err(invalid(

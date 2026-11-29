@@ -643,28 +643,31 @@ def test_native_sample_generators_follow_audible_start_and_snapshot(
 ) -> None:
     audio = np.sin(2 * np.pi * np.arange(96000) * 220 / 48000)[:, None]
     buffer = _native.SampleBuffer(audio)
-    generators = _native.GeneratorBank(
-        48000,
-        1,
-        4,
-        np.array([[0, 1, 0.5, 0.5]], dtype=np.float64),
-        [LFO(rate=3).model_dump_json()],
-        [
-            Envelope(
-                segments=[Segment(duration="1/4s", to=1.0)],
-                release=[Segment(duration="1/8s", to=0.0)],
-            ).model_dump_json(),
-            SampleHold(minimum=0.5, maximum=1.0).model_dump_json(),
-        ],
-        [(0, 1, False)] * 2,
-    )
-    generators.set_sample_hold_keys([(1, 123)])
+
+    def make_generators(sample_hold_key: int) -> _native.GeneratorBank:
+        return _native.GeneratorBank(
+            48000,
+            1,
+            4,
+            np.array([[0, 1, 0.5, 0.5]], dtype=np.float64),
+            [LFO(rate=3).model_dump_json()],
+            [
+                Envelope(
+                    segments=[Segment(duration="1/4s", to=1.0)],
+                    release=[Segment(duration="1/8s", to=0.0)],
+                ).model_dump_json(),
+                SampleHold(minimum=0.5, maximum=1.0).model_dump_json(),
+            ],
+            [(0, 1, False, None), (0, 1, False, sample_hold_key)],
+        )
+
+    generators = make_generators(123)
     identity = (0, [(0.0, 0.0), (1.0, 1.0)])
     maps = [[identity], [identity, identity], [], []]
     controls = np.array([[0.25, 0, 0, 0, 0, 1]], dtype=np.float64)
     parameters = [1, 0, 1e300, 0, -120000, 120000] * 2
 
-    def make_runtime() -> tuple[_native.LiveRuntime, int]:
+    def make_runtime(bank: _native.GeneratorBank) -> tuple[_native.LiveRuntime, int]:
         runtime = _native.LiveRuntime.empty(48000, 1, 997, 64)
         source = runtime.add_sample(
             _native.SampleTraversal(
@@ -688,7 +691,7 @@ def test_native_sample_generators_follow_audible_start_and_snapshot(
         runtime.set_sample_controls(
             source, controls, [(0, 1)], parameters, [identity], 1, [], []
         )
-        runtime.set_sample_generators(source, generators, maps)
+        runtime.set_sample_generators(source, bank, maps)
         return runtime, source
 
     reference = _native.SynthRuntime(
@@ -753,7 +756,7 @@ def test_native_sample_generators_follow_audible_start_and_snapshot(
             runtime.process_into(output[frame - start : stop - start])
         return output
 
-    runtime, source = make_runtime()
+    runtime, source = make_runtime(generators)
     first = render(runtime, source, 0, 64, 997)
     pending = runtime.snapshot()
     middle = render(runtime, source, 64, 12000, 997)
@@ -762,12 +765,11 @@ def test_native_sample_generators_follow_audible_start_and_snapshot(
     actual = np.concatenate([first, middle, last])
     check_audio(tmp_path / "native-sample-generators.wav", actual, expected)
     for frame, snapshot in ((64, pending), (12000, sounding)):
-        restored, source = make_runtime()
+        restored, source = make_runtime(generators)
         restored.restore(snapshot)
         replay = render(restored, source, frame, 48000, 257)
         np.testing.assert_array_equal(replay, actual[frame:])
-    generators.set_sample_hold_keys([(1, 124)])
-    incompatible, _ = make_runtime()
+    incompatible, _ = make_runtime(make_generators(124))
     with pytest.raises(ValueError, match="different live sample source"):
         incompatible.restore(sounding)
 

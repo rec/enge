@@ -50,7 +50,7 @@ def test_preparation_budget_covers_both_kinds_and_host_routes() -> None:
         np.array([[0, 1, 0, 1.0]]),
         [lfo],
         [envelope],
-        [(0, 1, False)],
+        [(0, 1, False, None)],
         max_records=6,
     )
     with pytest.raises(ValueError):
@@ -61,7 +61,7 @@ def test_preparation_budget_covers_both_kinds_and_host_routes() -> None:
             np.array([[0, 1, 0, 1.0]]),
             [lfo],
             [envelope],
-            [(0, 1, False)],
+            [(0, 1, False, None)],
             max_records=5,
         )
     large = envelfo.Envelope(
@@ -69,10 +69,17 @@ def test_preparation_budget_covers_both_kinds_and_host_routes() -> None:
     ).model_dump_json()
     with pytest.raises(ValueError):
         _native.GeneratorBank(
-            48000, 1, 1, np.empty((0, 4)), [], [large], [(0, 1, False)]
+            48000, 1, 1, np.empty((0, 4)), [], [large], [(0, 1, False, None)]
         )
     _native.GeneratorBank(
-        48000, 1, 1, np.empty((0, 4)), [], [large], [(0, 1, False)], max_records=10003
+        48000,
+        1,
+        1,
+        np.empty((0, 4)),
+        [],
+        [large],
+        [(0, 1, False, None)],
+        max_records=10003,
     )
 
 
@@ -85,7 +92,7 @@ def test_frame_conversion_rejects_overflow_and_mismatched_routes() -> None:
     )
     with pytest.raises(ValueError):
         _native.GeneratorBank(
-            48000, 1, 1, np.empty((0, 4)), [], [envelope], [(0, 1, False)]
+            48000, 1, 1, np.empty((0, 4)), [], [envelope], [(0, 1, False, None)]
         )
     with pytest.raises(ValueError):
         _native.GeneratorBank(
@@ -107,12 +114,24 @@ def test_repeat_count_uses_the_portable_signed_integer_boundary() -> None:
         "repeat_count": 2**63 - 1,
     }
     _native.GeneratorBank(
-        48000, 1, 1, np.empty((0, 4)), [], [json.dumps(definition)], [(0, 1, False)]
+        48000,
+        1,
+        1,
+        np.empty((0, 4)),
+        [],
+        [json.dumps(definition)],
+        [(0, 1, False, None)],
     )
     definition["repeat_count"] = 2**63
     with pytest.raises(ValueError):
         _native.GeneratorBank(
-            48000, 1, 1, np.empty((0, 4)), [], [json.dumps(definition)], [(0, 1, False)]
+            48000,
+            1,
+            1,
+            np.empty((0, 4)),
+            [],
+            [json.dumps(definition)],
+            [(0, 1, False, None)],
         )
 
 
