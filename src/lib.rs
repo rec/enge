@@ -2,6 +2,7 @@
 
 mod amplitude;
 mod compressor;
+mod control;
 mod effects;
 mod error;
 mod fft;
@@ -187,6 +188,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_class::<filters::PreparedFilterParameters>()?;
     module.add_class::<modulation::PreparedModulation>()?;
+    module.add_function(wrap_pyfunction!(control::sample_control_ramp, module)?)?;
+    module.add_function(wrap_pyfunction!(control::initial_control_ramp, module)?)?;
+    module.add_function(wrap_pyfunction!(control::apply_control_ramp, module)?)?;
     module.add_function(wrap_pyfunction!(filters::render_filters, module)?)?;
     module.add_function(wrap_pyfunction!(render, module)?)?;
     module.add_function(wrap_pyfunction!(fm::render_fm, module)?)?;

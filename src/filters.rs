@@ -58,7 +58,11 @@ impl PreparedFilterParameters {
                     "Filter parameters must have shape (frames, filters, 2)",
                 ));
             }
-            values.as_array().to_owned()
+            if frames == 0 || self.filters.is_empty() {
+                Array3::zeros((frames, self.filters.len(), 2))
+            } else {
+                values.as_array().to_owned()
+            }
         } else {
             Array3::from_shape_fn((frames, self.filters.len(), 2), |(_, filter, field)| {
                 let definition = &self.filters[filter].0;

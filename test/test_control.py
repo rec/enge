@@ -14,13 +14,21 @@ from enge import _native, control
 from enge.lfo import lfo_samples
 
 
-def test_control_ramps_match_scalar_queries_and_interrupted_events() -> None:
+def test_control_ramps_match_scalar_queries_and_interrupted_events(
+    backend: Literal["numpy", "native"],
+) -> None:
     declaration = controls.ControlDeclaration()
-    state = controls.initial_control(
-        declaration, Fraction(2**53 + 37, 48000), Fraction(4801, 96000)
+    state = control.initial_control(
+        declaration,
+        Fraction(2**53 + 37, 48000),
+        Fraction(4801, 96000),
+        backend=backend,
     )
-    state = controls.control_event(
-        declaration, state, controls.ControlValueEvent(at=state.at, ordinal=0, value=1)
+    state = control.control_event(
+        declaration,
+        state,
+        controls.ControlValueEvent(at=state.at, ordinal=0, value=1),
+        backend=backend,
     )
     origin = 2**53 + 37
     for start, frames in [(origin, 1301), (origin + 1301, 3000)]:
@@ -29,26 +37,28 @@ def test_control_ramps_match_scalar_queries_and_interrupted_events() -> None:
             for i in range(frames)
         ]
         np.testing.assert_allclose(
-            control.control_samples(state, start, frames, 48000),
+            control.control_samples(state, start, frames, 48000, backend=backend),
             expected,
             atol=1e-15,
             rtol=1e-14,
         )
-        state = controls.control_event(
+        state = control.control_event(
             declaration,
             state,
             controls.ControlValueEvent(
                 at=Fraction(start + frames, 48000), ordinal=0, value=0.3
             ),
+            backend=backend,
         )
     # Same-frame interruption captures the current ramp value, not its target.
-    state = controls.control_event(
+    state = control.control_event(
         declaration,
         state,
         controls.ControlValueEvent(at=state.at, ordinal=1, value=0.8),
+        backend=backend,
     )
     np.testing.assert_allclose(
-        control.control_samples(state, origin + 4301, 4800, 48000),
+        control.control_samples(state, origin + 4301, 4800, 48000, backend=backend),
         [
             controls.control_at(state, Fraction(origin + 4301 + i, 48000))
             for i in range(4800)

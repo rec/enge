@@ -664,7 +664,7 @@ class OfflineSampler:
                 if r.control == name and r.state.smoothing == smoothing
             )
             values = control.control_samples(
-                state, start, frames, self.definition.sample_rate
+                state, start, frames, self.definition.sample_rate, backend=self.backend
             )
             gain *= (
                 self.native_crossfades[voice.template].control_weights(route, values)

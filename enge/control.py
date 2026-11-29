@@ -4,20 +4,66 @@ from __future__ import annotations
 
 from fractions import Fraction
 from math import ceil
-from typing import TYPE_CHECKING
+from typing import Literal
 
 import numpy as np
 from ufor import modulation
-from ufor.samples.controls import ControlState
+from ufor.samples import controls
 
-if TYPE_CHECKING:
-    from . import _native
+from . import _native
+
+
+def initial_control(
+    declaration: controls.ControlDeclaration,
+    at: Fraction,
+    smoothing: Fraction,
+    value: float | None = None,
+    *,
+    backend: Literal["numpy", "native"],
+) -> controls.ControlState:
+    if backend == "native":
+        return controls.ControlState.model_validate_json(
+            _native.initial_control_ramp(
+                declaration.model_dump_json(),
+                at.as_integer_ratio(),
+                smoothing.as_integer_ratio(),
+                value,
+            )
+        )
+    return controls.initial_control(declaration, at, smoothing, value)
+
+
+def control_event(
+    declaration: controls.ControlDeclaration,
+    state: controls.ControlState,
+    event: controls.ControlValueEvent,
+    *,
+    backend: Literal["numpy", "native"],
+) -> controls.ControlState:
+    if backend == "native":
+        return controls.ControlState.model_validate_json(
+            _native.apply_control_ramp(
+                declaration.model_dump_json(),
+                state.model_dump_json(),
+                event.at.as_integer_ratio(),
+                event.ordinal,
+                event.value,
+            )
+        )
+    return controls.control_event(declaration, state, event)
 
 
 def control_samples(
-    state: ControlState, start: int, frames: int, rate: int
+    state: controls.ControlState,
+    start: int,
+    frames: int,
+    rate: int,
+    *,
+    backend: Literal["numpy", "native"] = "numpy",
 ) -> np.ndarray:
     """Resolve exact anchors once, then generate the linear ramp in arrays."""
+    if backend == "native":
+        return _native.sample_control_ramp(state.model_dump_json(), start, frames, rate)
     output = np.full(frames, state.target, dtype=np.float64)
     if not frames:
         return output

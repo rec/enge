@@ -376,6 +376,23 @@ class SynthRuntime:
     def snapshot(self) -> SynthRuntimeSnapshot: ...
     def restore(self, snapshot: SynthRuntimeSnapshot) -> None: ...
 
+def sample_control_ramp(
+    state: str, start: int, frames: int, rate: int
+) -> np.ndarray: ...
+def initial_control_ramp(
+    declaration: str,
+    at: tuple[int, int],
+    smoothing: tuple[int, int],
+    value: float | None = None,
+) -> str: ...
+def apply_control_ramp(
+    declaration: str,
+    state: str,
+    at: tuple[int, int],
+    ordinal: int,
+    value: float,
+) -> str: ...
+
 class PreparedModulation:
     def __init__(self, document: str) -> None: ...
     def evaluate(

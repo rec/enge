@@ -548,6 +548,10 @@ Offline native rendering prepares an indexed uFor evaluator per modulation
 definition and reuses it across blocks. Enge supplies the source and weight
 arrays. The evaluator combines routes within each target in source and route
 name order, using the same weighting and accurate sum as uFor's scalar API.
+Native offline control and sampler crossfade ramps use uFor's exact seconds
+state for initialization, event interruption and block sampling. Offline
+snapshots continue to store the anchor, ordinal, endpoints and smoothing as
+portable ramp state.
 
 Enge retains its controls/events, LFO, named-generator, Stages and Patch-transform
 contribution order and direct full-weight shortcuts. These differ from the

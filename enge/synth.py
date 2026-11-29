@@ -870,11 +870,12 @@ class ControlRenderer:
             ramps.append(
                 ControlRamp(
                     control=name,
-                    state=controls.initial_control(
+                    state=control.initial_control(
                         self.declarations[name],
                         Fraction(frame, self.sample_rate),
                         smoothing,
                         values.get(name),
+                        backend=self.backend,
                     ),
                 )
             )
@@ -1037,8 +1038,8 @@ class ControlRenderer:
                     "ramps": [
                         r.model_copy(
                             update={
-                                "state": controls.control_event(
-                                    declaration, r.state, event
+                                "state": control.control_event(
+                                    declaration, r.state, event, backend=self.backend
                                 )
                             }
                         )
@@ -1122,10 +1123,11 @@ class ControlRenderer:
                         ramps=[
                             ControlRamp(
                                 control=binding.kind,
-                                state=controls.initial_control(
+                                state=control.initial_control(
                                     controls.ControlDeclaration(default=value),
                                     Fraction(action.tick, self.sample_rate),
                                     Fraction(0),
+                                    backend=self.backend,
                                 ),
                             )
                         ],
@@ -1338,7 +1340,9 @@ class ControlRenderer:
                 )
                 self.cached_controls[source_key] = np.column_stack(
                     (
-                        control.control_samples(state, start, frames, self.sample_rate),
+                        control.control_samples(
+                            state, start, frames, self.sample_rate, backend=self.backend
+                        ),
                         np.ones(frames),
                     )
                 )
