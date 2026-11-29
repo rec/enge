@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ufor import tx81z, wt11
 from ufor.dx7 import DX7Operator, DX7Voice
 
-from ._native import yamaha_patch_diagnostic
+from ._native import prepare_wt11_patch, yamaha_patch_diagnostic
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
 
@@ -746,32 +746,24 @@ class WT11Renderer(TX81ZRenderer):
         *,
         start_frame: int = 0,
     ) -> None:
-        if (
-            diagnostic := yamaha_patch_diagnostic(
-                "wt11", voice.data, additional.data, additional2.data
+        try:
+            ordered_voice, ordered_additional, rates, levels, aftertouch = (
+                prepare_wt11_patch(voice.data, additional.data, additional2.data)
             )
-        ) is not None:
-            raise EngineError(diagnostic)
-        assignment = additional2.aftertouch
-        if assignment.pitch_bias != 50:
+        except ValueError as error:
+            raise EngineError(str(error)) from error
+        pitch_depth, amplitude_depth, pitch_bias, eg_bias = aftertouch
+        if pitch_bias != 50:
             raise EngineError(
                 "WT11 aftertouch assignments for pitch bias are not implemented"
             )
-        data = bytearray(voice.data)
-        extra = bytearray(additional.data)
-        for index, source in enumerate((0, 2, 1, 3)):
-            data[index * 13 : index * 13 + 13] = voice.data[
-                source * 13 : source * 13 + 13
-            ]
-            extra[index * 5 : index * 5 + 5] = additional.data[
-                source * 5 : source * 5 + 5
-            ]
+        data = bytearray(ordered_voice)
         # WT11 permits bias 100; the TX81Z core cannot interpret that domain.
         # Bias is guarded below, so the core receives only the neutral value.
         data[75] = 50
         super().__init__(
             tx81z.TX81ZVoice(data=bytes(data)),
-            tx81z.TX81ZAdditional(data=bytes(extra)),
+            tx81z.TX81ZAdditional(data=ordered_additional),
             note,
             velocity,
             sample_rate,
@@ -782,23 +774,24 @@ class WT11Renderer(TX81ZRenderer):
         self.wt11_voice = voice.model_copy(deep=True)
         self.wt11_additional = additional.model_copy(deep=True)
         self.wt11_additional2 = additional2.model_copy(deep=True)
+        self._aftertouch_depths = (pitch_depth, amplitude_depth)
+        self._aftertouch_eg_bias = eg_bias
         self.eg_bias_zero = np.stack(
             [
                 _tx81z_bias_rows(self.voice, a, None, 1)[0]
-                for a in (self.voice.data[76], assignment.eg_bias)
+                for a in (self.voice.data[76], eg_bias)
             ]
         )
-        pitch = voice.pitch_envelope
         self.pitch_envelope = DX7PitchEnvelope(
             rates=[
-                _WT11_PITCH_RATES[pitch.rates[0]],
-                min(98, _WT11_PITCH_RATES[pitch.rates[1]]),
+                _WT11_PITCH_RATES[rates[0]],
+                min(98, _WT11_PITCH_RATES[rates[1]]),
                 99,
-                _WT11_PITCH_RATES[pitch.rates[2]],
+                _WT11_PITCH_RATES[rates[2]],
             ],
-            levels=[pitch.levels[0], pitch.levels[1], pitch.levels[1], pitch.levels[2]],
+            levels=[levels[0], levels[1], levels[1], levels[2]],
             sample_rate=sample_rate,
-            level=_PITCH_LEVELS[pitch.levels[2]] * 2**19,
+            level=_PITCH_LEVELS[levels[2]] * 2**19,
         )
 
     def render(
@@ -827,12 +820,8 @@ class WT11Renderer(TX81ZRenderer):
                 )
             _validate_tx81z_depths(controller_depths, frames)
             cc = (127 * aftertouch).astype(np.int64)
-            assignment = self.wt11_additional2.aftertouch
             contributions = np.column_stack(
-                [
-                    ((a * 165 >> 6) * cc * 2) >> 8
-                    for a in (assignment.pitch, assignment.amplitude)
-                ]
+                [((a * 165 >> 6) * cc * 2) >> 8 for a in self._aftertouch_depths]
             )
             controller_depths = np.minimum(
                 contributions + (0 if controller_depths is None else controller_depths),
@@ -887,7 +876,7 @@ class WT11Renderer(TX81ZRenderer):
     def _eg_bias_rows(
         self, frames: int, breath: np.ndarray | None, aftertouch: np.ndarray | None
     ) -> np.ndarray | None:
-        amount = self.wt11_additional2.aftertouch.eg_bias
+        amount = self._aftertouch_eg_bias
         if not amount:
             return super()._eg_bias_rows(frames, breath, None)
         bc = _tx81z_bias_rows(self.voice, self.voice.data[76], breath, frames)

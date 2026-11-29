@@ -3,7 +3,7 @@
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyInt;
+use pyo3::types::{PyBytes, PyInt};
 use ufor::codec::{self, Format};
 use ufor::envelfo::{PreparationLimits, Waveform};
 use ufor::identifier::Identifier;
@@ -15,25 +15,21 @@ use ufor::score::Score;
 use ufor::synth::trace;
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
-use ufor::yamaha::Patch;
+use ufor::yamaha::{Patch, Wt11Voice};
 
 use crate::score_library::{self, LibrarySource};
 
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
-#[pyfunction(signature = (model, patch, additional=None, additional2=None))]
+#[pyfunction(signature = (model, patch, additional=None))]
 pub(crate) fn yamaha_patch_diagnostic(
     model: &str,
     patch: &[u8],
     additional: Option<&[u8]>,
-    additional2: Option<&[u8]>,
 ) -> PyResult<Option<String>> {
-    let patch = match (model, additional, additional2) {
-        ("dx7", None, None) => Patch::dx7(patch),
-        ("tx81z", Some(additional), None) => Patch::tx81z(patch, additional),
-        ("wt11", Some(additional), Some(additional2)) => {
-            Patch::wt11(patch, additional, additional2)
-        }
+    let patch = match (model, additional) {
+        ("dx7", None) => Patch::dx7(patch),
+        ("tx81z", Some(additional)) => Patch::tx81z(patch, additional),
         _ => {
             return Err(PyValueError::new_err(
                 "Yamaha edit buffers do not match the model",
@@ -44,6 +40,45 @@ pub(crate) fn yamaha_patch_diagnostic(
         Ok(patch) => patch.parameter_diagnostic(),
         Err(error) => Some(error.to_string()),
     })
+}
+
+type PreparedWt11<'py> = (
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    (u8, u8, u8),
+    (u8, u8, u8),
+    (u8, u8, u8, u8),
+);
+
+#[pyfunction]
+pub(crate) fn prepare_wt11_patch<'py>(
+    py: Python<'py>,
+    patch: &[u8],
+    additional: &[u8],
+    additional2: &[u8],
+) -> PyResult<PreparedWt11<'py>> {
+    let voice = Wt11Voice::new(patch, additional, additional2)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if let Some(error) = voice.parameter_diagnostic() {
+        return Err(PyValueError::new_err(error));
+    }
+    let (ordered_voice, ordered_additional) = voice.tx81z_operator_order();
+    let pitch = voice.pitch_envelope().map_err(PyValueError::new_err)?;
+    let [rate1, rate2, rate3] = pitch.rates;
+    let [level1, level2, level3] = pitch.levels;
+    let aftertouch = voice.aftertouch().map_err(PyValueError::new_err)?;
+    Ok((
+        PyBytes::new(py, &ordered_voice),
+        PyBytes::new(py, &ordered_additional),
+        (rate1, rate2, rate3),
+        (level1, level2, level3),
+        (
+            aftertouch.pitch,
+            aftertouch.amplitude,
+            aftertouch.pitch_bias,
+            aftertouch.eg_bias,
+        ),
+    ))
 }
 
 #[pyfunction]

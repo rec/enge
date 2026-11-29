@@ -20,6 +20,8 @@ DX7 requires its explicit voice payload; TX81Z requires VCED and ACED; WT11
 requires VCED, ACED and ACED2. Pairing is explicit. The schemas retain original
 bytes, while rendering validates the implemented parameter domains. General FM
 and Yamaha templates retain separate definitions and state.
+The WT11 renderer uses Rust uFor to decode the pitch envelope and aftertouch
+assignments and put the operator blocks in the TX81Z core's order.
 
 The implemented profile includes operator algorithms/waveforms and envelopes,
 shared LFO clocks, fixed/ratio frequency modes, tuning, declared controller

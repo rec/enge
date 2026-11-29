@@ -561,8 +561,12 @@ def yamaha_patch_diagnostic(
     model: str,
     patch: bytes,
     additional: bytes | None = None,
-    additional2: bytes | None = None,
 ) -> str | None: ...
+def prepare_wt11_patch(
+    patch: bytes, additional: bytes, additional2: bytes
+) -> tuple[
+    bytes, bytes, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]
+]: ...
 
 class MidiFileClock:
     def __init__(self, ticks_per_quarter: int, sample_rate: int) -> None: ...

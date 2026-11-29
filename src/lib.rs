@@ -220,6 +220,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         performance::yamaha_patch_diagnostic,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(performance::prepare_wt11_patch, module)?)?;
     module.add_function(wrap_pyfunction!(performance::oscillator_phase, module)?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_hold_frames, module)?)?;
     module.add_function(wrap_pyfunction!(performance::tuned_frequencies, module)?)?;
