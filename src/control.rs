@@ -8,7 +8,7 @@ use ufor::number::Rational;
 use ufor::samples::controls::{ControlDeclaration, ControlState};
 
 #[pyclass(frozen, skip_from_py_object)]
-pub(crate) struct PreparedTempoMap(TempoMap);
+pub(crate) struct PreparedTempoMap(pub(crate) TempoMap);
 
 #[pymethods]
 impl PreparedTempoMap {

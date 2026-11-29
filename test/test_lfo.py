@@ -223,7 +223,7 @@ def test_fractional_rate_event_keeps_phase_and_activation_age(
 def test_native_lfo_rejects_invalid_anchors_and_clocks(invalid: str) -> None:
     from enge import _native
 
-    anchor = ((0, 1), (0, int(invalid != "denominator")), (0, 1), (1, 1))
+    anchor = ((0, 1), (0, int(invalid != "denominator")), (0, 1), (1, 1), 1, False)
     with pytest.raises(ValueError):
         _native.render_lfo(
             envelfo.LFO(rate=1).model_dump_json(),

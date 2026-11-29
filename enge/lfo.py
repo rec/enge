@@ -20,13 +20,15 @@ def lfo_samples(
     sample_rate: int,
     backend: Literal["numpy", "native"] = "numpy",
     control_interval: int = 1,
+    *,
+    tempo: _native.PreparedTempoMap | None = None,
 ) -> np.ndarray:
     """Return value/activation columns without re-anchoring persistent state.
 
     Sine knots use an event-anchored grid independent of render partitions.
     Linear waveforms, discontinuities, and activation weights remain exact.
     """
-    if definition.clock != "seconds" or sample_rate <= 0 or frames < 0:
+    if sample_rate <= 0 or frames < 0:
         raise ValueError(
             "LFO rendering requires a seconds clock and valid frame layout"
         )
@@ -37,13 +39,6 @@ def lfo_samples(
     current = state.runtime
     assert isinstance(current, LFOState)
     position = current.position
-    if position.paused or position.direction != 1:
-        raise ValueError("Block LFO rendering requires forward, unpaused playback")
-    at = Fraction(start, sample_rate)
-    if at < position.at:
-        raise ValueError("LFO query precedes its current state")
-    if not frames:
-        return np.empty((0, 2))
     if backend == "native":
         return _native.render_lfo(
             definition.model_dump_json(),
@@ -52,12 +47,24 @@ def lfo_samples(
                 position.coordinate.as_integer_ratio(),
                 position.age.as_integer_ratio(),
                 position.rate.as_integer_ratio(),
+                position.direction,
+                position.paused,
             ),
             start,
             frames,
             sample_rate,
             control_interval,
+            tempo,
         )
+    if definition.clock != "seconds" or position.paused or position.direction != 1:
+        raise ValueError(
+            "Block LFO rendering requires forward, unpaused seconds playback"
+        )
+    at = Fraction(start, sample_rate)
+    if at < position.at:
+        raise ValueError("LFO query precedes its current state")
+    if not frames:
+        return np.empty((0, 2))
     interval = control_interval
     if definition.shape != Waveform.sine or position.rate * interval * 2 >= sample_rate:
         interval = 1

@@ -426,11 +426,14 @@ def render_filters(
 ) -> tuple[np.ndarray, np.ndarray]: ...
 def render_lfo(
     document: str,
-    anchor: tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]],
+    position: tuple[
+        tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int], int, bool
+    ],
     start: int,
     frames: int,
     sample_rate: int,
     interval: int,
+    tempo: PreparedTempoMap | None = None,
 ) -> np.ndarray: ...
 def render(
     waveform: int,

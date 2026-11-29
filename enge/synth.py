@@ -1533,7 +1533,7 @@ class ControlRenderer:
             current = state.runtime
             assert isinstance(current, LFOState)
             position = current.position
-            if (
+            if self.backend == "native" or (
                 body.clock == "seconds"
                 and not position.paused
                 and position.direction == 1
@@ -1546,6 +1546,10 @@ class ControlRenderer:
                     self.sample_rate,
                     self.backend,
                     self.control_interval,
+                    tempo=self._clock.prepared
+                    if body.clock == "beats"
+                    and isinstance(self._clock, control.NativeTempoMap)
+                    else None,
                 )
                 return values
             values = [

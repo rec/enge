@@ -133,6 +133,8 @@ def test_transport_lfo_uses_exact_large_and_negative_song_beats(tmp_path: Path) 
         tmp_path / "transport-exact.wav", np.concatenate([prefix, tail]), expected
     )
     np.testing.assert_array_equal(restored.advance([], 24000, 48000), tail)
+    offline = synth.OfflineSynth(definition, "native", tempo_map=tempo)
+    np.testing.assert_array_equal(offline.advance(actions, 0, 48000), expected)
 
 
 def test_voice_lfo_pause_retimes_routed_marker_and_restores_cursor(
