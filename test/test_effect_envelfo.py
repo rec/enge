@@ -171,6 +171,13 @@ def test_native_effect_controls_check_authored_processor_identity_and_defaults()
         _native.prepare_effect_controls(json.dumps(data), processors, [(0, 0)], [])
 
 
+def test_effect_preparation_checks_authored_generator_references() -> None:
+    graph, _, _, _ = modulated_graph("gain")
+    broken = graph.model_copy(update={"envelfos": {}})
+    with pytest.raises(ValueError, match="unknown local generator"):
+        effects.prepare(broken, 48000)
+
+
 def test_native_delay_control_bounds_combine_base_and_depth() -> None:
     graph, _, _, _ = modulated_graph("chorus")
     raw = graph.model_dump(mode="json")
