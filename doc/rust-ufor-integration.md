@@ -275,6 +275,9 @@ owners. Host dispatch and the Patch compiler use the same maps from generator
 reference to owner slot. The Patch compiler reuses the declarations and target
 indices retained by native modulation preparation, so both use the same
 validated graph and target layout.
+LFO, named Envelope, SampleHold and Stages slots also reuse the validated
+uFor definitions. Each slot is charged to the preparation budget even when
+multiple routes share one definition.
 The old Python Patch operator/event encoders and their public native setters are
 removed. The single Python host parameter-index map is reused for Patch routes.
 

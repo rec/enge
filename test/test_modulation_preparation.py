@@ -112,6 +112,10 @@ def test_expanded_generator_slots_share_the_preparation_budget() -> None:
     assert prepared[12] == {"shape": 0}
     assert prepared[21] == ([], [0, 0, 0, 0, 0], [])
     assert len(prepared[10]) == 5
+    args = (48000, 1, 1, prepared[6], prepared[7], prepared[10], prepared[11])
+    with pytest.raises(ValueError, match="record limit"):
+        _native.GeneratorBank(*args, max_records=10010)
+    _native.GeneratorBank(*args, max_records=10011)
 
 
 def test_sample_hold_routes_reuse_the_key_of_the_generator_reference() -> None:

@@ -4,7 +4,7 @@ use super::patch_host::{PatchHost, clock_at};
 use super::preparation::patch::{
     Detectors, GeneratorSlots, PatchDeclarations, PreparedPatch, TransformMaps,
 };
-use super::preparation::{exact, invalid};
+use super::preparation::{GeneratorInput, exact, invalid};
 use super::{
     BeatPoint, EnvelfoTransformInput, EnvelfoTransformRoute, LfoDefinition, LfoPlayback,
     NamedEnvelopeDefinition, PatchEventConnection, PatchStageStartConnection, StagedConnection,
@@ -509,8 +509,8 @@ impl GeneratorBank {
         slots: usize,
         parameter_count: usize,
         lfo_routes: PyReadonlyArray2<'_, f64>,
-        lfo_documents: Vec<String>,
-        envelope_documents: Vec<String>,
+        lfo_documents: Vec<GeneratorInput<'_>>,
+        envelope_documents: Vec<GeneratorInput<'_>>,
         envelope_routes: Vec<super::preparation::EnvelopeRoute>,
         max_records: usize,
     ) -> PyResult<Self> {
@@ -586,7 +586,7 @@ impl GeneratorBank {
     #[pyo3(signature = (inputs, connections, *, max_records=10000))]
     fn set_staged_envelfos(
         &mut self,
-        inputs: Vec<(String, Option<usize>, usize)>,
+        inputs: Vec<(GeneratorInput<'_>, Option<usize>, usize)>,
         connections: Vec<StageConnectionInput>,
         max_records: usize,
     ) -> PyResult<()> {

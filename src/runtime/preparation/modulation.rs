@@ -2,7 +2,7 @@
 use super::bindings::Context;
 use super::fm::PreparedFm;
 use super::patch::PatchDeclarations;
-use super::{exact, invalid};
+use super::{ValidatedGenerator, exact, invalid};
 use crate::amplitude::frame_time;
 use crate::runtime::core_error;
 use numpy::IntoPyArray;
@@ -506,19 +506,20 @@ struct Prepared {
     control_scopes: Vec<String>,
     source_controls: Vec<String>,
     lfos: Vec<[f64; 4]>,
-    lfo_documents: Vec<String>,
+    lfo_documents: Vec<Identifier>,
     lfo_sources: SourceMap,
     voice_lfo_sources: SourceMap,
-    envelopes: Vec<String>,
+    envelopes: Vec<Identifier>,
     envelope_parameters: Vec<super::EnvelopeRoute>,
     named_sources: SourceMap,
     scopes: BTreeSet<String>,
-    stages: Vec<(String, Option<usize>, usize)>,
+    stages: Vec<(Identifier, Option<usize>, usize)>,
     stage_sources: SourceMap,
     stage_bindings: BTreeMap<Identifier, usize>,
     connections: Vec<StageConnection>,
     maps: RouteMaps,
     event_bindings: BTreeMap<usize, String>,
+    generator_sizes: BTreeMap<Identifier, (usize, usize)>,
     records: usize,
     characters: usize,
     limits: PreparationLimits,
@@ -545,6 +546,7 @@ impl Prepared {
             connections: Vec::new(),
             maps: vec![Vec::new(); 4],
             event_bindings: BTreeMap::new(),
+            generator_sizes: BTreeMap::new(),
             records,
             characters: 0,
             limits,
@@ -564,21 +566,25 @@ impl Prepared {
         if matches!(generator.body(), Body::Patch(_)) {
             return Ok(None);
         }
-        let document = documents[binding.reference().as_str()];
-        self.records = self
-            .records
-            .checked_add(
-                1 + envelfo::preparation_records(
+        let (records, characters) = match self.generator_sizes.entry(binding.reference().clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => *entry.insert((
+                envelfo::preparation_records(
                     &serde_json::to_value(generator).map_err(invalid)?,
                     self.limits,
                 )
                 .map_err(invalid)?,
-            )
+                documents[binding.reference().as_str()].chars().count(),
+            )),
+        };
+        self.records = self
+            .records
+            .checked_add(1 + records)
             .ok_or_else(|| invalid("Preparation size overflow"))?;
         self.limits.check_records(self.records).map_err(invalid)?;
         self.characters = self
             .characters
-            .checked_add(document.chars().count())
+            .checked_add(characters)
             .ok_or_else(|| invalid("Preparation text overflow"))?;
         if self.characters > codec::MAX_SCORE_CHARACTERS {
             return Err(invalid(
@@ -605,7 +611,7 @@ impl Prepared {
                     if routed { body.center() } else { 1.0 },
                     if routed { body.depth() } else { 0.0 },
                 ]);
-                self.lfo_documents.push(document.to_owned());
+                self.lfo_documents.push(binding.reference().clone());
                 Ok(Some(1))
             }
             Body::Envelope(body) => {
@@ -616,7 +622,7 @@ impl Prepared {
                 }
                 self.named_sources
                     .insert(binding.reference(), self.envelopes.len());
-                self.envelopes.push(document.to_owned());
+                self.envelopes.push(binding.reference().clone());
                 self.envelope_parameters.push((
                     index,
                     operation,
@@ -628,7 +634,7 @@ impl Prepared {
             Body::SampleHold(_) => {
                 self.named_sources
                     .insert(binding.reference(), self.envelopes.len());
-                self.envelopes.push(document.to_owned());
+                self.envelopes.push(binding.reference().clone());
                 let identity = format!("{}:sample-hold", binding.reference().as_str());
                 self.envelope_parameters.push((
                     index,
@@ -648,7 +654,7 @@ impl Prepared {
                 self.stage_sources
                     .insert(binding.reference(), self.stages.len());
                 self.stages.push((
-                    document.to_owned(),
+                    binding.reference().clone(),
                     parameter,
                     if routed { operation } else { 0 },
                 ));
@@ -668,6 +674,22 @@ impl Prepared {
         let mut lfo_owners: Vec<_> = (0..self.lfos.len()).collect();
         let mut envelope_owners: Vec<_> = (0..self.envelopes.len()).collect();
         let mut stage_owners: Vec<_> = (0..self.stages.len()).collect();
+        let generators = self
+            .generator_sizes
+            .into_iter()
+            .map(|(name, (records, characters))| {
+                let definition = Py::new(
+                    py,
+                    ValidatedGenerator {
+                        generator: patches.context.generators[&name].clone(),
+                        records,
+                        characters,
+                    },
+                )?;
+                Ok((name, definition))
+            })
+            .collect::<PyResult<BTreeMap<_, _>>>()?;
+        let definition = |name: Identifier| generators[&name].clone_ref(py);
 
         let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(22);
         macro_rules! field {
@@ -696,13 +718,23 @@ impl Prepared {
             .map_err(invalid)?
             .into_pyarray(py)
         );
-        field!(self.lfo_documents);
+        field!(
+            self.lfo_documents
+                .into_iter()
+                .map(definition)
+                .collect::<Vec<_>>()
+        );
         field!(self.lfo_sources.into_owner_slots(py, &mut lfo_owners)?);
         field!(
             self.voice_lfo_sources
                 .into_owner_slots(py, &mut lfo_owners)?
         );
-        field!(self.envelopes);
+        field!(
+            self.envelopes
+                .into_iter()
+                .map(definition)
+                .collect::<Vec<_>>()
+        );
         field!(self.envelope_parameters);
         field!(
             self.named_sources
@@ -710,7 +742,12 @@ impl Prepared {
         );
         field!(PySet::new(py, self.scopes)?);
         field!(filters.into_pyarray(py));
-        field!(self.stages);
+        field!(
+            self.stages
+                .into_iter()
+                .map(|(name, parameter, operation)| (definition(name), parameter, operation))
+                .collect::<Vec<_>>()
+        );
         field!(self.stage_sources.into_owner_slots(py, &mut stage_owners)?);
         field!(self.connections);
         field!(self.maps);

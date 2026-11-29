@@ -464,7 +464,7 @@ impl SynthRuntime {
         filter_after_amplitude: bool,
         max_records: usize,
     ) -> PyResult<Self> {
-        let amplitude = preparation::amplitudes(&[envelope], rate, max_records)?.remove(0);
+        let amplitude = preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0);
         Self::prepared(
             rate,
             waveform,
@@ -505,7 +505,7 @@ impl SynthRuntime {
             return Err(PyValueError::new_err("Invalid FM runtime definition"));
         }
         let mut amplitudes =
-            preparation::amplitudes(&[carrier_envelope, mod_envelope], rate, max_records)?;
+            preparation::amplitudes(vec![carrier_envelope, mod_envelope], rate, max_records)?;
         let mod_envelope = amplitudes.remove(1);
         let mut runtime = Self::prepared(
             rate,

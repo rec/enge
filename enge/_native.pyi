@@ -54,6 +54,7 @@ class PreparedFm:
     def carrier_index(self) -> int: ...
 
 class PatchDeclarations: ...
+class ValidatedGenerator: ...
 
 def prepare_modulation(
     sample_rate: float,
@@ -72,15 +73,15 @@ def prepare_modulation(
     list[str],
     list[str],
     np.ndarray,
-    list[str],
+    list[ValidatedGenerator],
     dict[str, int],
     dict[str, int],
-    list[str],
+    list[ValidatedGenerator],
     list[tuple[int, int, bool, int | None]],
     dict[str, int],
     set[str],
     np.ndarray,
-    list[tuple[str, int | None, int]],
+    list[tuple[ValidatedGenerator, int | None, int]],
     dict[str, int],
     list[tuple[int, str, int, str, int, int, int, int, tuple[int, int]]],
     list[list[tuple[int, list[tuple[float, float]]]]],
@@ -246,8 +247,8 @@ class GeneratorBank:
         slots: int,
         parameter_count: int,
         lfo_routes: np.ndarray,
-        lfo_documents: list[str],
-        envelope_documents: list[str],
+        lfo_documents: Sequence[str | ValidatedGenerator],
+        envelope_documents: Sequence[str | ValidatedGenerator],
         envelope_routes: list[tuple[int, int, bool, int | None]],
         *,
         max_records: int = 10000,
@@ -255,7 +256,7 @@ class GeneratorBank:
     def set_beat_clock(self, document: str, *, max_records: int = 10000) -> None: ...
     def set_staged_envelfos(
         self,
-        inputs: list[tuple[str, int | None, int]],
+        inputs: Sequence[tuple[str | ValidatedGenerator, int | None, int]],
         connections: list[
             tuple[int, str, int, str, int, int, int, int, tuple[int, int]]
         ],

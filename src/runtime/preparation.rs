@@ -13,27 +13,44 @@ use engelfo::time::Time;
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::borrow::Cow;
 use ufor::codec::{self, Format};
 use ufor::control::{Polarity, Scope};
 use ufor::envelfo::{self, Body, Clock, Generator, PreparationLimits};
 
-pub(super) fn definitions(
-    lfos: &[String],
-    envelopes: &[String],
+#[pyclass(frozen)]
+pub(crate) struct ValidatedGenerator {
+    generator: Generator,
+    records: usize,
+    characters: usize,
+}
+
+#[derive(FromPyObject)]
+pub(super) enum GeneratorInput<'py> {
+    Validated(PyRef<'py, ValidatedGenerator>),
+    Document(String),
+}
+
+pub(super) fn definitions<'a>(
+    lfos: &'a [GeneratorInput<'_>],
+    envelopes: &'a [GeneratorInput<'_>],
     maximum: usize,
-) -> PyResult<(Vec<Generator>, Vec<Generator>)> {
+) -> PyResult<(Vec<Cow<'a, Generator>>, Vec<Cow<'a, Generator>>)> {
     let limits = PreparationLimits::new(maximum).map_err(invalid)?;
     let mut count = 1_usize
         .checked_add(lfos.len())
         .and_then(|n| n.checked_add(envelopes.len()))
         .ok_or_else(|| invalid("Generator preparation size overflow"))?;
     let mut characters = 0_usize;
-    let mut decode = |texts: &[String]| -> PyResult<Vec<Generator>> {
-        texts
+    let mut decode = |inputs: &'a [GeneratorInput<'_>]| -> PyResult<Vec<Cow<'a, Generator>>> {
+        inputs
             .iter()
-            .map(|text| {
+            .map(|input| {
                 characters = characters
-                    .checked_add(text.chars().count())
+                    .checked_add(match input {
+                        GeneratorInput::Document(text) => text.chars().count(),
+                        GeneratorInput::Validated(value) => value.characters,
+                    })
                     .ok_or_else(|| invalid("Generator preparation text overflow"))?;
                 if characters > codec::MAX_SCORE_CHARACTERS {
                     return Err(invalid(
@@ -43,17 +60,29 @@ pub(super) fn definitions(
                 let remaining = maximum
                     .checked_sub(count)
                     .ok_or_else(|| invalid("Generator preparation exceeds record limit"))?;
-                let value = codec::parse_generator(
-                    text,
-                    Format::Json,
-                    PreparationLimits::new(remaining).map_err(invalid)?,
-                )
-                .map_err(invalid)?;
-                count += envelfo::preparation_records(
-                    &serde_json::to_value(&value).map_err(invalid)?,
-                    limits,
-                )
-                .map_err(invalid)?;
+                let (value, records) = match input {
+                    GeneratorInput::Document(text) => {
+                        let value = codec::parse_generator(
+                            text,
+                            Format::Json,
+                            PreparationLimits::new(remaining).map_err(invalid)?,
+                        )
+                        .map_err(invalid)?;
+                        let records = envelfo::preparation_records(
+                            &serde_json::to_value(&value).map_err(invalid)?,
+                            limits,
+                        )
+                        .map_err(invalid)?;
+                        (Cow::Owned(value), records)
+                    }
+                    GeneratorInput::Validated(value) => {
+                        (Cow::Borrowed(&value.generator), value.records)
+                    }
+                };
+                if records > remaining {
+                    return Err(invalid("Generator preparation exceeds record limit"));
+                }
+                count += records;
                 Ok(value)
             })
             .collect()
@@ -67,11 +96,15 @@ pub(super) fn definitions(
 }
 
 pub(crate) fn amplitudes(
-    documents: &[String],
+    documents: Vec<String>,
     sample_rate: f64,
     maximum: usize,
 ) -> PyResult<Vec<Amplitude>> {
-    let (_, values) = definitions(&[], documents, maximum)?;
+    let inputs: Vec<_> = documents
+        .into_iter()
+        .map(GeneratorInput::Document)
+        .collect();
+    let (_, values) = definitions(&[], &inputs, maximum)?;
     values
         .iter()
         .map(|generator| amplitude_definition(generator, sample_rate))
@@ -101,7 +134,7 @@ fn amplitude_definition(generator: &Generator, sample_rate: f64) -> PyResult<Amp
 }
 
 pub(super) fn lfos(
-    definitions: &[Generator],
+    definitions: &[Cow<'_, Generator>],
     routes: PyReadonlyArray2<'_, f64>,
     sample_rate: f64,
     parameter_count: usize,
@@ -164,7 +197,7 @@ pub(super) fn lfos(
 pub(super) type EnvelopeRoute = (usize, usize, bool, Option<u64>);
 
 pub(super) fn envelopes(
-    definitions: &[Generator],
+    definitions: &[Cow<'_, Generator>],
     routes: Vec<EnvelopeRoute>,
     sample_rate: f64,
     parameter_count: usize,
@@ -242,7 +275,7 @@ pub(super) fn envelopes(
 }
 
 pub(super) fn staged(
-    inputs: Vec<(String, Option<usize>, usize)>,
+    inputs: Vec<(GeneratorInput<'_>, Option<usize>, usize)>,
     sample_rate: f64,
     parameter_count: usize,
     has_beat_clock: bool,

@@ -365,7 +365,7 @@ impl LiveRuntime {
         }
         let source_channels = buffer.audio.ncols();
         let filters = FilterBank::new(Some(filters), rate, 1, source_channels)?;
-        let amplitude = preparation::amplitudes(&[envelope], rate, max_records)?.remove(0);
+        let amplitude = preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0);
         let amplitude_states = (0..voices)
             .map(|_| amplitude.start())
             .collect::<NativeResult<_>>()?;
