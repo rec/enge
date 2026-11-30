@@ -222,3 +222,69 @@ def test_release_cancels_finite_repeats_but_finishes_committed_overlap(
         check_audio(tmp_path / f"release-{backend}.wav", actual, expected)
         assert state.released
         assert state.repeats_remaining == (1 if overlap else 2)
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+@pytest.mark.parametrize("release", [None, 13])
+def test_pre_entry_crossfade_keeps_fractional_taps_and_cancellable_wraps(
+    tmp_path: Path, direction: str, release: int | None
+) -> None:
+    audio = np.arange(12, dtype=np.float64)[:, None] / 16
+    definition = sampler.PreparedSample(
+        samples=audio[::-1] if direction == "backward" else audio,
+        native_rate=48000,
+        sample_rate=48000,
+        slice=Slice(
+            name="sample",
+            asset="asset",
+            start_frame=1,
+            end_frame=11,
+            loop=Loop.model_validate(
+                {
+                    "start_frame": 3,
+                    "end_frame": 9,
+                    "repeat_count": 1,
+                    "crossfade_frames": 3,
+                    "crossfade_mode": "pre_entry",
+                    "direction": direction,
+                }
+            ),
+        ),
+        playback=Playback.model_validate({"direction": direction}),
+    )
+    release_frame = Fraction(release) if release is not None else None
+    wrap = 16
+    exhausted = 32 if release is None else 20
+    positions = 1 + np.arange(exhausted) * 0.5
+    if release is None:
+        positions[wrap:] -= 6
+    fade_end = wrap if release is None else release
+    fade = np.clip((positions[:fade_end] - 6) / 3, 0, 1)
+    expected = np.zeros((48000, 1))
+    expected[:exhausted, 0] = np.minimum(positions, 10) / 16
+    expected[:fade_end, 0] -= 6 / 16 * (1 - np.cos(np.pi * fade)) / 2
+    ratios = np.full(48000, 0.5)
+    for backend in ("numpy", "native"):
+        first, saved = sampler.sample_frames(
+            definition,
+            sampler.SampleState.start(definition),
+            ratios[:12],
+            backend=backend,
+        )
+        tail, state = sampler.sample_frames(
+            definition, saved, ratios[12:], release_frame, backend=backend
+        )
+        check_audio(
+            tmp_path / f"pre-entry-{backend}.wav",
+            np.concatenate([first, tail]),
+            expected,
+        )
+        assert state.exhaustion_frame == exhausted
+        assert state.repeats_remaining == (0 if release is None else 1)
+        middle, restored = sampler.sample_frames(
+            definition, saved, ratios[12:16], release_frame, backend=backend
+        )
+        rest, _ = sampler.sample_frames(
+            definition, restored, ratios[16:], backend=backend
+        )
+        np.testing.assert_array_equal(np.concatenate([middle, rest]), tail)

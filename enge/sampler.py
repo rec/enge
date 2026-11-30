@@ -3,13 +3,13 @@
 from copy import copy
 from fractions import Fraction
 from functools import cached_property
-from math import ceil, isfinite
+from math import ceil, cos, isfinite, pi
 from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from ufor.base import Model
-from ufor.samples.enums import Direction, LoopMode, PlaybackMode
+from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackMode
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
 
@@ -76,18 +76,25 @@ class PreparedSample(Model, frozen=True):
             raise EngineError("Repeated sample playback requires one_shot mode")
         if self.slice.end_frame > len(self.samples):
             raise EngineError("Sample slice exceeds decoded audio")
-        if self.slice.loop is not None:
-            if (count := self.slice.loop.repeat_count) is not None and count >= 2**64:
+        if (loop := self.slice.loop) is not None:
+            if (count := loop.repeat_count) is not None and count >= 2**64:
                 raise EngineError(
                     "Sample loop repeat_count must fit an unsigned 64-bit integer"
                 )
             if self.playback.mode != PlaybackMode.while_held:
                 raise EngineError("Sample loops require while_held playback")
-            if (
-                self.playback.direction == Direction.mirror
-                and self.slice.loop.crossfade_frames
-            ):
+            if self.playback.direction == Direction.mirror and loop.crossfade_frames:
                 raise EngineError("Mirror loops cannot crossfade")
+            if loop.crossfade_mode == LoopCrossfadeMode.pre_entry:
+                available = (
+                    len(self.samples) - loop.end_frame
+                    if self.playback.direction == Direction.backward
+                    else loop.start_frame
+                )
+                if loop.crossfade_frames > available:
+                    raise EngineError(
+                        "Loop crossfade exceeds available pre-entry audio"
+                    )
         return self
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -507,20 +514,7 @@ def sample_frames(
             break
         if end_fades is not None:
             end_fades[i] = end_gain
-        first = cursor.read()
-        if cursor.position:
-            # Lookahead uses a separate cursor and cannot commit a wrap, turn,
-            # or overlap that a release at the next frame might cancel.
-            following = copy(cursor)
-            following.index += following.direction
-            following.position = 0
-            following.settle(frame)
-            last = first if following.exhaustion_frame is not None else following.read()
-            output[i] = first + (cursor.position / definition.sample_rate) * (
-                last - first
-            )
-        else:
-            output[i] = first
+        output[i] = cursor.interpolate(frame)
         if end_fades is None:
             output[i] *= end_gain
         if release_frame is not None and frame < release_frame < frame + 1:
@@ -585,6 +579,14 @@ def pitch_steps(
 class _Cursor:
     def __init__(self, definition: PreparedSample, state: SampleState) -> None:
         self.definition = definition
+        loop = definition.slice.loop
+        self.overlap_width = 0
+        self.pre_entry_width = 0
+        if loop is not None:
+            if loop.crossfade_mode == LoopCrossfadeMode.pre_entry:
+                self.pre_entry_width = loop.crossfade_frames
+            else:
+                self.overlap_width = loop.crossfade_frames
         self.index = state.index
         self.position = state.position
         self.error = state.error
@@ -629,7 +631,7 @@ class _Cursor:
                 )
             elif not mirror:
                 distance += (repeats + int(self.overlap)) * (
-                    length - loop.crossfade_frames
+                    length - self.overlap_width
                 )
         elif mirror and loop is None and self.direction == 1:
             distance += selection.end_frame - selection.start_frame - 1
@@ -697,10 +699,10 @@ class _Cursor:
         if loop is not None:
             if self.overlap:
                 if self.direction == 1 and self.index == loop.end_frame:
-                    self.index = loop.start_frame + loop.crossfade_frames
+                    self.index = loop.start_frame + self.overlap_width
                     self.overlap = False
                 elif self.direction == -1 and self.index == loop.start_frame - 1:
-                    self.index = loop.end_frame - 1 - loop.crossfade_frames
+                    self.index = loop.end_frame - 1 - self.overlap_width
                     self.overlap = False
             elif self.looping:
                 if mirror:
@@ -716,13 +718,13 @@ class _Cursor:
                         and self.take_repeat()
                     ):
                         self.direction = 1
-                elif loop.crossfade_frames:
+                elif self.overlap_width:
                     self.overlap = (
                         self.index
                         == (
-                            loop.end_frame - loop.crossfade_frames
+                            loop.end_frame - self.overlap_width
                             if self.direction == 1
-                            else loop.start_frame + loop.crossfade_frames - 1
+                            else loop.start_frame + self.overlap_width - 1
                         )
                         and self.take_repeat()
                     )
@@ -764,13 +766,62 @@ class _Cursor:
             return audio[self.index]
         assert loop is not None
         if self.direction == 1:
-            offset = self.index - (loop.end_frame - loop.crossfade_frames)
+            offset = self.index - (loop.end_frame - self.overlap_width)
             incoming = loop.start_frame + offset
         else:
-            offset = loop.start_frame + loop.crossfade_frames - 1 - self.index
+            offset = loop.start_frame + self.overlap_width - 1 - self.index
             incoming = loop.end_frame - 1 - offset
-        weight = offset / (loop.crossfade_frames - 1)
+        weight = offset / (self.overlap_width - 1)
         return (1 - weight) * audio[self.index] + weight * audio[incoming]
+
+    def interpolate(self, frame: int) -> np.ndarray:
+        fraction = self.position / self.definition.sample_rate
+        if (blended := self.pre_entry_read(fraction)) is not None:
+            return blended
+        first = self.read()
+        if not fraction:
+            return first
+        # Lookahead cannot commit a transition a later release might cancel.
+        following = copy(self)
+        following.index += following.direction
+        following.position = 0
+        following.settle(frame)
+        if following.exhaustion_frame is not None:
+            return first
+        return first + fraction * (following.read() - first)
+
+    def pre_entry_read(self, fraction: float) -> np.ndarray | None:
+        width = self.pre_entry_width
+        if not width or not self.looping or self.repeats_remaining == 0:
+            return None
+        selection = self.definition.slice
+        loop = selection.loop
+        assert loop is not None
+        if not loop.start_frame <= self.index < loop.end_frame:
+            return None
+        if self.direction == 1:
+            distance = loop.end_frame - self.index
+            incoming = loop.start_frame - distance
+        else:
+            distance = self.index - loop.start_frame + 1
+            incoming = loop.end_frame - 1 + distance
+        if distance > width:
+            return None
+        audio = self.definition.samples
+        outgoing_sample, incoming_sample = audio[self.index], audio[incoming]
+        if fraction:
+            outgoing_next = min(
+                max(self.index + self.direction, selection.start_frame),
+                selection.end_frame - 1,
+            )
+            outgoing_sample = outgoing_sample + fraction * (
+                audio[outgoing_next] - outgoing_sample
+            )
+            incoming_sample = incoming_sample + fraction * (
+                audio[incoming + self.direction] - incoming_sample
+            )
+        weight = (1 - cos(pi * (width - distance + fraction) / width)) * 0.5
+        return (1 - weight) * outgoing_sample + weight * incoming_sample
 
     def advance(self, step: float, frame: int) -> None:
         if self.exhaustion_frame is not None:
@@ -830,7 +881,7 @@ class _Cursor:
                     loop.end_frame - 1 if self.direction == 1 else loop.start_frame,
                     period,
                 )
-            overlap = loop.crossfade_frames
+            overlap = self.overlap_width
             if self.direction == 1:
                 if (
                     self.looping
