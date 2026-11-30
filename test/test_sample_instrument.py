@@ -171,6 +171,62 @@ def test_source_windows_capture_before_delay_and_bound_fractional_reads(
     check_audio(tmp_path / f"source-window-{direction}-{backend}.wav", output, expected)
 
 
+def test_continuous_source_window_keeps_the_authored_loop(tmp_path: Path) -> None:
+    rate = 48000
+    raw = sample_score(frames=512).model_dump(mode="json")
+    raw["body"]["slices"][0]["loop"] = {
+        "start_frame": 128,
+        "end_frame": 256,
+        "mode": "through_release",
+    }
+    raw["body"]["settings"]["controls"] = {"end": {}}
+    raw["body"]["settings"]["envelope"] = {
+        "segments": [{"duration": "0 s", "to": 1}],
+        "release": [{"duration": "1/4 s", "to": 0}],
+    }
+    audio = np.column_stack((np.arange(512) / 512, np.zeros(512)))
+    events: list[PerformanceEvent] = [
+        onset(pitch=440).model_copy(update={"controls": {}}),
+        ControlChange(
+            tick=96, ordinal=0, scope="part", part="main", control="end", value=1
+        ),
+        Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+    ]
+    baseline = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {"asset": audio}
+    )
+    expected = sample_instrument.OfflineSampler(baseline, "numpy").advance(
+        sample_instrument.prepare_trace(baseline, events, seed=0).actions, 0, rate
+    )
+    raw["body"]["slots"][0]["source_window"] = {
+        "loop_policy": "preserve_continuous",
+        "end_depths": {"end": -64},
+    }
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {"asset": audio}
+    )
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    starts = [a for a in actions if isinstance(a, trace.VoiceStart)]
+    assert len(starts) == 1 and starts[0].window is None
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        first = renderer.advance([a for a in actions if a.tick < 24000], 0, 24000)
+        resumed = sample_instrument.OfflineSampler(prepared, backend)
+        resumed.restore(renderer.snapshot())
+        second = resumed.advance([a for a in actions if a.tick >= 24000], 24000, rate)
+        check_audio(
+            tmp_path / f"continuous-window-{backend}.wav",
+            np.vstack((first, second)),
+            expected,
+        )
+    active = sample_instrument.PersistentSampler(prepared)
+    check_audio(
+        tmp_path / "continuous-window-live.wav",
+        active.advance(actions, 0, rate),
+        expected,
+    )
+
+
 def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
     backend: Literal["numpy", "native"], tmp_path: Path
 ) -> None:

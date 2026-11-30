@@ -157,6 +157,9 @@ File voice actions can carry a captured source window. Both offline backends
 and native live start and stop within its physical source bounds, in either
 direction. The captured interval survives delayed onset and snapshot restore,
 and voices share the decoded sample buffer.
+Forward continuous loops with `loop_policy = "preserve_continuous"` retain
+their authored slice and loop through release. Their declared end depths leave
+the playback bounds unchanged.
 Decoded NumPy audio is shared across slots and instances. Each `PreparedSample`
 lazily retains one Rust-owned audio copy, reused by its voices and restored
 cursors across calls and engine instances.

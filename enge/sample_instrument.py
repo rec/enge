@@ -529,7 +529,10 @@ class OfflineSampler:
                 sample = self.definition.samples[slot.name]
                 selection = renderer.definition.slice
                 if selection != sample.slice:
-                    if slot.source_window is None:
+                    if (
+                        slot.source_window is None
+                        or not slot.source_window.captures_onset
+                    ):
                         raise synth.EngineError(
                             "Snapshot voice does not support a source window"
                         )
@@ -707,12 +710,15 @@ class OfflineSampler:
             raise synth.EngineError("Voice start must match its prepared sample slot")
         if isinstance(slot, instrument.SampleSlot):
             assert sample is not None
+            captures_window = (
+                slot.source_window is not None and slot.source_window.captures_onset
+            )
             if (
                 action.slice != slot.slice
                 or action.start_frame
                 != sample.slice.start_frame + slot.alignment_frames
                 or action.alignment_frames != slot.alignment_frames
-                or (action.window is None) != (slot.source_window is None)
+                or (action.window is not None) != captures_window
             ):
                 raise synth.EngineError(
                     "Voice start must match its prepared sample slot"
