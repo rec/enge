@@ -1817,7 +1817,7 @@ class ControlRenderer:
             return body.center + (samples[:, 0] - body.center) * samples[:, 1]
         assert isinstance(body, Envelope)
         if scalar_repeat or (
-            tempo is None
+            self.backend != "native"
             and position.coordinate < 0
             and position.direction == 1
             and not position.paused

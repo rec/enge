@@ -607,6 +607,8 @@ def test_offline_native_samples_paused_and_reversed_one_shot_envelopes(
     if target == "envelope":
         voice["envelope"] = envelope
     else:
+        envelope["initial"] = 0.125
+        envelope["segments"].insert(0, {"duration": "0 s", "to": 0.25})
         voice["envelfos"]["envelfo"] = envelope
         voice["modulation"]["sources"][0]["minimum"] = 0
         voice["modulation"]["routes"][0]["points"][0]["input"] = 0
@@ -615,6 +617,21 @@ def test_offline_native_samples_paused_and_reversed_one_shot_envelopes(
         document.body,
         [
             onset(0, pitch=110).model_copy(update={"controls": {}}),
+            *(
+                [
+                    EnvelfoChange(
+                        tick=3000,
+                        ordinal=0,
+                        name="envelfo",
+                        part="main",
+                        trigger_id="note",
+                        action="shift",
+                        offset=-0.25,
+                    )
+                ]
+                if target == "envelfo"
+                else []
+            ),
             EnvelfoChange(
                 tick=12000,
                 ordinal=0,
