@@ -496,7 +496,9 @@ Sampler render preparation decodes the complete authored score through Rust
 uFor's versioned codec. Native rendering uses the same resolved slots for trace
 preparation, sample playback, and mixing. Enge supplies the
 decoded shapes. Rust checks them against the referenced assets and resolves
-the output and native sample rates.
+the output and native sample rates. The Rust library loader also accepts
+authored asset byte lengths such as `"2KiB"` in sampler TOML files and
+preserves the exact integer byte count when materializing the score.
 
 The sample-region player prepares both rendering backends through Rust.
 uFor validates the captured phrase and source-note ledger. Enge checks the

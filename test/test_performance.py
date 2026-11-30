@@ -87,6 +87,7 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
     target: SynthInstrumentScore | SampleInstrumentScore = instrument
     if engine == "sampler":
         sampler = sample_score().model_dump()
+        sampler["assets"][0]["content"]["byte_length"] = 2048
         sampler["body"]["settings"]["controls"] = instrument.model_dump()["body"][
             "controls"
         ]
@@ -109,7 +110,12 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
             assert entry.score is not None
             path = root / entry.address.lstrip("/")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(score_toml(entry.score), encoding="utf-8")
+            text = score_toml(entry.score)
+            if isinstance(entry.score, SampleInstrumentScore):
+                authored = text.replace("byte_length = 2048", 'byte_length = "2KiB"')
+                assert authored != text
+                text = authored
+            path.write_text(text, encoding="utf-8")
         source = tmp_path / "library.toml"
         source.write_text(
             '[[libraries]]\nname = "session"\nroot = "local scores"\n',
@@ -119,6 +125,9 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
     materialized = materialize_instrument(prepared, "session:/instruments/main")
     assert type(materialized) is type(target)
     assert materialized.body == target.body
+    if isinstance(materialized, SampleInstrumentScore):
+        assert materialized.assets[0].content is not None
+        assert materialized.assets[0].content.byte_length == 2048
     converter = MidiConverter.from_library(
         source="keyboard", library=prepared, selector="session:/midi/input"
     )
