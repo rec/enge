@@ -240,6 +240,7 @@ def prepare(
             sample_rate=sample_rate,
             slice=selection,
             play_count=additional_plays + 1,
+            repeat_span_frames=traversal.repeat_span_frames,
             end_fade_seconds=end_fade_seconds,
             end_hold_release_time_constant_seconds=end_hold,
             playback=playback.Playback.model_validate_json(resolved),

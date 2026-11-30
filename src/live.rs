@@ -62,6 +62,7 @@ struct SampleRuntime {
     amplitude_states: Vec<AmplitudeState>,
     minimum_hold_frames: f64,
     end_hold_release_time_constant_seconds: Option<f64>,
+    repeat_span_frames: Option<i64>,
     cursors: Vec<Cursor>,
     steps: Vec<f64>,
     gains: Vec<f64>,
@@ -400,6 +401,7 @@ impl LiveRuntime {
             minimum_hold_frames,
             end_hold_release_time_constant_seconds: traversal
                 .end_hold_release_time_constant_seconds,
+            repeat_span_frames: traversal.repeat_span_frames,
             cursors: vec![cursor; voices],
             steps: vec![1.0; voices],
             gains: vec![0.0; voices],
@@ -1205,6 +1207,16 @@ impl SampleRuntime {
                 )
                 .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
                 let cursor = &mut self.cursors[voice];
+                // Reject unsupported steps without constructing a cursor error on the heap.
+                if cursor.state().plays_remaining > 0
+                    && self
+                        .repeat_span_frames
+                        .is_some_and(|span| step / cursor.rate() > span as f64)
+                {
+                    return Err(NativeError::Message(
+                        "One output tick cannot advance farther than the explicit repeat span",
+                    ));
+                }
                 let end_gain = cursor.end_gain(source_frame, step);
                 let Some(read) = cursor.read_plan(source_frame) else {
                     self.active[voice] = false;
@@ -1361,6 +1373,11 @@ impl SampleRuntime {
                 if !offset.is_finite() || offset.fract() != 0.0 || offset.abs() > 9007199254740992.0
                 {
                     return Err(NativeError::Message("Invalid live sample offset"));
+                }
+                if self.repeat_span_frames.is_some() && offset != 0.0 {
+                    return Err(NativeError::Message(
+                        "An explicit repeat span requires no onset offsets",
+                    ));
                 }
                 let cursor = &mut self.cursors[voice];
                 self.active[voice] = cursor

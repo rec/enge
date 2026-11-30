@@ -364,6 +364,11 @@ impl PreparedSlotPlayback {
         ))
     }
 
+    #[getter]
+    fn repeat_span_frames(&self) -> Option<i64> {
+        self.0.repeat_span_frames
+    }
+
     fn delay_frames(&self, variation: &str, sample_rate: i64) -> PyResult<i64> {
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let variation = ufor::quantity::exact(variation, "seconds").map_err(invalid)?;
@@ -401,12 +406,14 @@ pub(crate) struct SampleTraversal {
     pub(crate) buffer: SampleBuffer,
     cursor: Cursor,
     pub(crate) end_hold_release_time_constant_seconds: Option<f64>,
+    pub(crate) repeat_span_frames: Option<i64>,
 }
 
 #[pymethods]
 impl SampleTraversal {
     #[new]
-    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0, end_hold_release_time_constant_seconds=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0, end_hold_release_time_constant_seconds=None, repeat_span_frames=None))]
     fn new(
         buffer: &SampleBuffer,
         slice: &str,
@@ -415,20 +422,37 @@ impl SampleTraversal {
         additional_plays: u64,
         end_fade_seconds: f64,
         end_hold_release_time_constant_seconds: Option<f64>,
+        repeat_span_frames: Option<i64>,
     ) -> PyResult<Self> {
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let slice = codec::parse_sample_slice(slice, Format::Json).map_err(invalid)?;
         let playback = codec::parse_sample_playback(playback, Format::Json).map_err(invalid)?;
         let frames = i64::try_from(buffer.audio.nrows())
             .map_err(|_| PyValueError::new_err("Decoded sample frame count exceeds i64"))?;
-        let cursor = if let Some(time_constant) = end_hold_release_time_constant_seconds {
-            if !time_constant.is_finite()
+        if end_hold_release_time_constant_seconds.is_some_and(|time_constant| {
+            !time_constant.is_finite()
                 || time_constant <= 0.0
-                || additional_plays != 0
+                || (additional_plays != 0 && repeat_span_frames.is_none())
                 || end_fade_seconds != 0.0
-            {
-                return Err(PyValueError::new_err("Invalid held sample end settings"));
+        }) {
+            return Err(PyValueError::new_err("Invalid held sample end settings"));
+        }
+        let cursor = if let Some(span) = repeat_span_frames {
+            if end_fade_seconds != 0.0 {
+                return Err(PyValueError::new_err(
+                    "An explicit repeat span excludes end fade",
+                ));
             }
+            Cursor::new_with_repeat_span(
+                &slice,
+                playback,
+                frames,
+                rate,
+                additional_plays,
+                span,
+                end_hold_release_time_constant_seconds.is_some(),
+            )
+        } else if end_hold_release_time_constant_seconds.is_some() {
             Cursor::new_with_end_hold(&slice, playback, frames, rate)
         } else {
             Cursor::new(
@@ -445,6 +469,7 @@ impl SampleTraversal {
             buffer: buffer.clone(),
             cursor,
             end_hold_release_time_constant_seconds,
+            repeat_span_frames,
         })
     }
 

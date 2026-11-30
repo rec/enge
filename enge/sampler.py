@@ -32,6 +32,9 @@ class PreparedSample(Model, frozen=True):
     slice: Slice
     playback: Playback = Playback()
     play_count: int = Field(default=1, ge=1, le=2**64)
+    repeat_span_frames: int | None = Field(
+        default=None, gt=0, strict=True, exclude_if=lambda value: value is None
+    )
     end_fade_seconds: float = Field(default=0, ge=0)
     end_hold_release_time_constant_seconds: float | None = Field(
         default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
@@ -56,6 +59,7 @@ class PreparedSample(Model, frozen=True):
             self.play_count - 1,
             self.end_fade_seconds,
             self.end_hold_release_time_constant_seconds,
+            self.repeat_span_frames,
         )
 
     @field_validator("samples")
@@ -78,17 +82,31 @@ class PreparedSample(Model, frozen=True):
     def supported_traversal(self) -> Self:
         if not isfinite(self.end_fade_seconds * self.sample_rate):
             raise EngineError("Sample end fade must have a finite duration")
-        if self.play_count > 1 and self.playback.mode != PlaybackMode.one_shot:
+        span = self.repeat_span_frames
+        if (
+            self.play_count > 1
+            and self.playback.mode != PlaybackMode.one_shot
+            and span is None
+        ):
             raise EngineError("Repeated sample playback requires one_shot mode")
         if self.slice.end_frame > len(self.samples):
             raise EngineError("Sample slice exceeds decoded audio")
-        if self.end_hold_release_time_constant_seconds is not None and (
-            self.playback.mode != PlaybackMode.one_shot
+        length = self.slice.end_frame - self.slice.start_frame
+        if span is not None and (
+            span >= length
+            or self.play_count < 2
             or self.playback.direction == Direction.mirror
-            or self.play_count != 1
+            or self.slice.loop is not None
+            or self.end_fade_seconds
+        ):
+            raise EngineError("Invalid explicit sample repeat span settings")
+        if self.end_hold_release_time_constant_seconds is not None and (
+            (span is None and self.playback.mode != PlaybackMode.one_shot)
+            or self.playback.direction == Direction.mirror
+            or (span is None and self.play_count != 1)
             or self.end_fade_seconds
             or self.slice.loop is not None
-            or self.slice.end_frame - self.slice.start_frame < 2
+            or length < 2
         ):
             raise EngineError("Invalid held sample end settings")
         if (loop := self.slice.loop) is not None:
@@ -208,7 +226,10 @@ class SampleState(Model, frozen=True):
         base = (
             definition.slice.end_frame - 1 if backward else definition.slice.start_frame
         )
-        index = base + alignment_frames + direction * variation_frames
+        offset = alignment_frames + direction * variation_frames
+        if definition.repeat_span_frames is not None and offset:
+            raise EngineError("An explicit repeat span requires no onset offsets")
+        index = base + offset
         state = cls(
             index=index,
             direction=direction,
@@ -620,6 +641,7 @@ def sample_frames(
         if end_fades is None:
             output[i] *= end_gain
         if release_frame is not None and frame < release_frame < frame + 1:
+            cursor.validate_repeat_step(float(step))
             # Multiply the rational time before converting to float. Rounding
             # time first can put an exactly coincident release past a turn.
             before = Fraction(float(step)) * (release_frame - frame)
@@ -688,6 +710,11 @@ class _Cursor:
         self.plays_remaining = state.plays_remaining
         self.end_fade_at = state.end_fade_at
         self.terminal_at = state.terminal_at
+        self.directional_start = (
+            definition.slice.start_frame
+            if self.direction == 1
+            else definition.slice.end_frame - 1
+        )
         self.end_hold_entry = None
         if definition.end_hold_release_time_constant_seconds is not None:
             self.end_hold_entry = (
@@ -716,12 +743,22 @@ class _Cursor:
     def remaining(self) -> float | None:
         if self.terminal_at is not None:
             return None
+        selection = self.definition.slice
+        length = selection.end_frame - selection.start_frame
+        if (span := self.definition.repeat_span_frames) is not None:
+            final_distance = length if self.end_hold_entry is None else length - 2
+            phase = self.direction * (self.index - self.directional_start)
+            return (
+                span * self.plays_remaining
+                + final_distance
+                - phase
+                - self.position / self.definition.sample_rate
+            )
         if self.end_hold_entry is not None:
             return (
                 self.direction * (self.end_hold_entry - self.index)
                 - self.position / self.definition.sample_rate
             )
-        selection = self.definition.slice
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror
         distance = (
@@ -756,7 +793,6 @@ class _Cursor:
                 )
         elif mirror and loop is None and self.direction == 1:
             distance += selection.end_frame - selection.start_frame - 1
-        length = selection.end_frame - selection.start_frame
         distance += self.plays_remaining * (2 * length - 1 if mirror else length)
         return distance - self.position / self.definition.sample_rate
 
@@ -814,6 +850,13 @@ class _Cursor:
     def settle(self, frame: int) -> None:
         if self.exhaustion_frame is not None or self.terminal_at is not None:
             return
+        if (span := self.pending_repeat_span) is not None:
+            if self.direction * (self.index - self.directional_start) < span:
+                return
+            self.index -= self.direction * span
+            self.plays_remaining -= 1
+            if self.plays_remaining:
+                return
         if (
             self.end_hold_entry is not None
             and self.direction * (self.index - self.end_hold_entry) >= 0
@@ -914,7 +957,7 @@ class _Cursor:
         following = copy(self)
         following.index += following.direction
         following.position = 0
-        if self.end_hold_entry is None:
+        if self.end_hold_entry is None and self.pending_repeat_span is None:
             following.settle(frame)
         if following.exhaustion_frame is not None:
             return first
@@ -956,13 +999,14 @@ class _Cursor:
     def advance(self, step: float, frame: int) -> None:
         if self.exhaustion_frame is not None or self.terminal_at is not None:
             return
+        self.validate_repeat_step(step)
         increment = step - self.error
         total = self.position + increment
         self.error = (total - self.position) - increment
         whole, self.position = divmod(total, self.definition.sample_rate)
         count = int(whole)
         while count:
-            if self.plays_remaining:
+            if self.plays_remaining and self.definition.repeat_span_frames is None:
                 length = (
                     self.definition.slice.end_frame - self.definition.slice.start_frame
                 )
@@ -992,12 +1036,19 @@ class _Cursor:
             move = min(count, self.direction * (boundary - self.index))
             self.index += self.direction * move
             count -= move
-            if count or self.position or self.end_hold_entry is not None:
+            if (
+                count
+                or self.position
+                or self.end_hold_entry is not None
+                or self.pending_repeat_span is not None
+            ):
                 self.settle(frame)
                 if self.exhaustion_frame is not None or self.terminal_at is not None:
                     return
 
     def boundary(self) -> tuple[int, int]:
+        if (span := self.pending_repeat_span) is not None:
+            return self.directional_start + self.direction * span, 0
         if self.end_hold_entry is not None:
             return self.end_hold_entry, 0
         selection = self.definition.slice
@@ -1038,3 +1089,15 @@ class _Cursor:
             selection.end_frame if self.direction == 1 else selection.start_frame - 1,
             0,
         )
+
+    @property
+    def pending_repeat_span(self) -> int | None:
+        return self.definition.repeat_span_frames if self.plays_remaining else None
+
+    def validate_repeat_step(self, step: float) -> None:
+        if (span := self.pending_repeat_span) is not None and (
+            step / self.definition.sample_rate > span
+        ):
+            raise EngineError(
+                "One output tick cannot advance farther than the explicit repeat span"
+            )

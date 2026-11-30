@@ -637,6 +637,47 @@ def test_native_live_runtime_owns_sample_asset_and_traversal(tmp_path: Path) -> 
     np.testing.assert_allclose(replay, actual[23928:], atol=0)
 
 
+@pytest.mark.parametrize(
+    ("step", "offset", "message"),
+    [
+        (3, 0, "advance farther than the explicit repeat span"),
+        (1, 1, "no onset offsets"),
+    ],
+)
+def test_live_repeat_rejects_unsupported_cursor_inputs(
+    step: int, offset: int, message: str
+) -> None:
+    rate = 48000
+    runtime = _native.LiveRuntime([native_oscillator_runtime()], 64, 64, 4)
+    source = runtime.add_sample(
+        _native.SampleTraversal(
+            _native.SampleBuffer(np.ones((8, 1))),
+            '{"name":"slice","asset":"audio","end_frame":8}',
+            "{}",
+            rate,
+            additional_plays=1,
+            repeat_span_frames=2,
+        ),
+        np.array([[1.0, 0.5]]),
+        Envelope(
+            initial=1,
+            segments=[Segment(duration=0, to=1)],
+            release=[Segment(duration=0, to=0)],
+        ).model_dump_json(),
+        0,
+        2,
+        4,
+        ([], np.empty((0, 1, 2)), np.empty((1, 0, 2))),
+        False,
+    )
+    runtime.submit(source, np.array([[0, 0, 0, step * rate, 1, offset]], dtype=float))
+    output = np.ones((64, 2))
+    with pytest.raises(ValueError, match=message):
+        runtime.process_into(output)
+    assert runtime.failed()
+    np.testing.assert_array_equal(output, 0)
+
+
 @pytest.mark.parametrize("cancel", [1, 5])
 def test_native_sample_generators_follow_audible_start_and_snapshot(
     tmp_path: Path, cancel: int

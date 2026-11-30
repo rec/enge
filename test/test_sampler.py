@@ -427,6 +427,37 @@ def test_outside_onset_restores_as_silence(
     assert final.exhaustion_frame == 0
 
 
+@pytest.mark.parametrize("direction", [Direction.forward, Direction.backward])
+def test_sample_repeat_interpolates_before_the_seam_and_keeps_overshoot_after_release(
+    backend: Literal["numpy", "native"], tmp_path: Path, direction: Direction
+) -> None:
+    values = np.arange(1, 6, dtype=np.float64) / 10
+    asset = values if direction == Direction.forward else values[::-1]
+    definition = PreparedSample(
+        samples=asset[:, None],
+        native_rate=48000,
+        sample_rate=48000,
+        slice=Slice(name="slice", asset="asset", end_frame=5),
+        playback=Playback(direction=direction),
+        play_count=2,
+        repeat_span_frames=2,
+    )
+    ratios = np.full(48000, 0.75)
+    initial = SampleState.start(definition, backend=backend)
+    head, pending = sample_frames(definition, initial, ratios[:2], backend=backend)
+    assert pending.plays_remaining == 1
+    restored = SampleState.model_validate_json(pending.model_dump_json())
+    tail, final = sample_frames(
+        definition, restored, ratios[2:], Fraction(8, 3), backend=backend
+    )
+    expected = np.zeros((len(ratios), 1))
+    expected[:10, 0] = np.array([1, 1.75, 2.5, 1.25, 2, 2.75, 3.5, 4.25, 5, 5]) / 10
+    check_audio(tmp_path / "repeat-seam.wav", np.concatenate([head, tail]), expected)
+    assert final.exhaustion_frame == 10
+    assert final.plays_remaining == 0
+    assert final.released
+
+
 @pytest.mark.parametrize(
     "ratios", [[0], [-1], [float("nan")], [float("inf")], [[1]], 1]
 )
