@@ -178,6 +178,7 @@ fn restore_cursor(cursor: Cursor, state: State, frame: i64) -> PyResult<Cursor> 
                 repeats_remaining,
                 plays_remaining,
                 end_fade_at,
+                terminal_at: None,
             },
             frame,
         )

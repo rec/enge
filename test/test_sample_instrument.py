@@ -83,6 +83,32 @@ def sample_score(
     return instrument.SampleInstrumentScore.model_validate(raw)
 
 
+def test_prepare_rejects_held_sample_end() -> None:
+    raw = sample_score(frames=2).model_dump(mode="json")
+    raw["body"]["slots"][0].update(
+        playback={
+            "mode": "one_shot",
+            "end_hold_release_time_constant_seconds": "4 ms",
+        },
+        envelope={
+            "segments": [{"duration": 0, "to": 1}],
+            "release": [
+                {
+                    "kind": "exponential_approach",
+                    "asymptote": 0,
+                    "time_constant": 0.08,
+                    "threshold": 0.1,
+                    "transition_to": 0,
+                    "transition_seconds": 0.001,
+                }
+            ]
+        },
+    )
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    with pytest.raises(EngineError, match="Held sample ends are not supported by enge"):
+        sample_instrument.prepare(document, {"asset": np.zeros((2, 2))})
+
+
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(
     tmp_path: Path,
 ) -> None:

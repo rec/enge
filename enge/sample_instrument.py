@@ -232,6 +232,8 @@ def prepare(
             for b0, b1, b2, a1, a2 in bands
         ]
         traversal = prepared_slots.playback(slot.name)
+        if slot.playback.end_hold_release_time_constant_seconds is not None:
+            raise synth.EngineError("Held sample ends are not supported by enge")
         slot_playback[slot.name] = traversal
         resolved, additional_plays, end_fade_seconds = traversal.resolved()
         samples[slot.name] = sampler.PreparedSample(

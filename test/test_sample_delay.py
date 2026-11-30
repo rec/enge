@@ -1,3 +1,4 @@
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,37 @@ from ufor.samples import instrument, trace
 from ufor.samples.variation import ResolvedVariation
 
 from enge import live, sample_instrument
+
+
+def test_fractional_slot_delay_starts_at_frame_3200(tmp_path: Path) -> None:
+    raw = sample_score(frames=48000).model_dump(mode="json")
+    raw["body"]["slots"][0]["playback"]["start_delay_seconds"] = "1/15 s"
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    assert document.body.slots[0].playback.start_delay_seconds == Fraction(1, 15)
+    document = instrument.SampleInstrumentScore.model_validate_json(
+        document.model_dump_json()
+    )
+    prepared = sample_instrument.prepare(
+        document, {"asset": np.tile([0.2, 0.1], (48000, 1))}
+    )
+    trigger = onset(pitch=440).model_copy(update={"controls": {}})
+    actions = sample_instrument.prepare_trace(prepared, [trigger], seed=0).actions
+    expected = np.zeros((48000, 2))
+    expected[3200:] = [0.2, 0.15]
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        check_audio(
+            tmp_path / f"exact-delay-{backend}.wav",
+            renderer.advance(actions, 0, 48000),
+            expected,
+        )
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, 48000
+    )
+    actual = np.empty_like(expected)
+    engine.advance_into({"sample": actions}, [], 0, 3200, actual[:3200])
+    engine.advance_into({"sample": []}, [], 3200, 48000, actual[3200:])
+    check_audio(tmp_path / "exact-delay-live.wav", actual, expected)
 
 
 def test_slot_and_variation_delays_round_once_with_maximum_play_count(
