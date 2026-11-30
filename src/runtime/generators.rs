@@ -26,6 +26,27 @@ use ufor::envelfo::PreparationLimits;
 use ufor::modulation::math::{Mapping, add_partial};
 use ufor::number::Rational;
 
+#[derive(Clone)]
+pub(crate) struct PreparedAudioLfo {
+    pub(crate) rate: (Option<usize>, f64),
+    pub(crate) depth: (Option<usize>, f64),
+    voices: Vec<(lfo::AudioLFO, (f64, f64))>,
+}
+
+impl PreparedAudioLfo {
+    pub(crate) fn reset(&mut self, voice: usize) {
+        self.voices[voice].0.reset();
+        self.voices[voice].1 = (0.0, 0.0);
+    }
+
+    pub(crate) fn step(&mut self, voice: usize, rate: f64, depth: f64) -> NativeResult<()> {
+        let (state, signal) = &mut self.voices[voice];
+        let value = state.step(rate, depth).map_err(core_error)?;
+        *signal = (value.value, value.weight);
+        Ok(())
+    }
+}
+
 #[pyclass]
 #[derive(Clone)]
 pub(crate) struct GeneratorBank {
@@ -41,6 +62,7 @@ pub(crate) struct GeneratorBank {
     pub(super) lfo_definitions: Vec<LfoDefinition>,
     pub(super) lfo_owners: Vec<usize>,
     pub(super) lfo_event_states: Vec<LfoPlayback>,
+    pub(crate) audio_lfos: Vec<Option<PreparedAudioLfo>>,
     pub(super) named_envelopes: Vec<NamedEnvelopeDefinition>,
     pub(super) named_owners: Vec<usize>,
     pub(super) patch_events: Vec<PatchEventConnection>,
@@ -53,6 +75,55 @@ pub(crate) struct GeneratorBank {
 }
 
 impl GeneratorBank {
+    pub(crate) fn prepare_audio_lfos(
+        &mut self,
+        bindings: Vec<(usize, Option<usize>, Option<usize>)>,
+    ) -> PyResult<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let sample_rate = self.rate as u32;
+        if sample_rate == 0 || self.rate != f64::from(sample_rate) {
+            return Err(invalid(
+                "Audio LFO requires a positive 32-bit integer sample rate",
+            ));
+        }
+        let frame_scale = Time::from_integer(i64::from(sample_rate));
+        let mut prepared = vec![None; self.lfo_definitions.len()];
+        for (source, rate, depth) in bindings {
+            let owner = *self
+                .lfo_owners
+                .get(source)
+                .ok_or_else(|| invalid("Unknown audio LFO"))?;
+            let definition = &self.lfo_definitions[owner];
+            if definition.scope != 3
+                || definition.has_markers
+                || prepared[owner].is_some()
+                || (rate.is_none() && depth.is_none())
+                || rate
+                    .into_iter()
+                    .chain(depth)
+                    .any(|p| p >= self.parameter_count)
+            {
+                return Err(invalid("Invalid audio LFO parameter layout"));
+            }
+            let mut body = definition.body.clone();
+            body.rate = body.rate.checked_mul(frame_scale).map_err(core_error)?;
+            body.delay = body.delay.checked_div(frame_scale).map_err(core_error)?;
+            body.fade = body.fade.checked_div(frame_scale).map_err(core_error)?;
+            body.center = definition.authored_center;
+            body.depth = definition.authored_depth;
+            let initial = lfo::AudioLFO::new(&body, sample_rate, None).map_err(core_error)?;
+            prepared[owner] = Some(PreparedAudioLfo {
+                rate: (rate, body.rate.as_f64()),
+                depth: (depth, body.depth),
+                voices: vec![(initial.clone(), (0.0, 0.0)); self.patch_states.len()],
+            });
+        }
+        self.audio_lfos = prepared;
+        Ok(())
+    }
+
     pub(crate) fn prepare_route_maps(
         &self,
         kind: usize,
@@ -79,6 +150,14 @@ impl GeneratorBank {
             && self.patch_states.len() == other.patch_states.len()
             && self.lfo_definitions == other.lfo_definitions
             && self.lfo_owners == other.lfo_owners
+            && self
+                .audio_lfos
+                .iter()
+                .map(|v| v.as_ref().map(|v| (v.rate, v.depth)))
+                .eq(other
+                    .audio_lfos
+                    .iter()
+                    .map(|v| v.as_ref().map(|v| (v.rate, v.depth))))
             && self.named_envelopes == other.named_envelopes
             && self.named_owners == other.named_owners
             && self.envelfo_transforms == other.envelfo_transforms
@@ -268,6 +347,11 @@ impl GeneratorBank {
                 {
                     return Err(NativeError::Message("Invalid voice LFO action"));
                 }
+                if matches!(self.audio_lfos.get(self.lfo_owners[source]), Some(Some(_))) {
+                    return Err(NativeError::Message(
+                        "Live-modulated LFOs do not accept authored commands",
+                    ));
+                }
                 let command = match command {
                     0 => Command::Pause,
                     1 => Command::Resume,
@@ -342,13 +426,14 @@ impl GeneratorBank {
             if definition.parameter != parameter {
                 continue;
             }
-            let (value, weight) = self.lfo_signal(voice, source, frame, controls)?;
-            let amount = mapped(
-                maps,
-                1,
-                source,
-                definition.intercept + definition.slope * value,
-            )?;
+            let (signal, weight) =
+                if let Some(Some(lfo)) = self.audio_lfos.get(self.lfo_owners[source]) {
+                    lfo.voices[voice].1
+                } else {
+                    let (value, weight) = self.lfo_signal(voice, source, frame, controls)?;
+                    (definition.intercept + definition.slope * value, weight)
+                };
+            let amount = mapped(maps, 1, source, signal)?;
             if definition.operation == 0 {
                 add_partial(partials, count, weight * amount)?;
             } else {
@@ -546,6 +631,7 @@ impl GeneratorBank {
             lfo_definitions,
             lfo_owners: (0..lfo_count).collect(),
             lfo_event_states: lfo_states,
+            audio_lfos: Vec::new(),
             named_envelopes,
             named_owners: (0..named_count).collect(),
             patch_events: Vec::new(),

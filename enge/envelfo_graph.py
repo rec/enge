@@ -15,6 +15,11 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         for b in settings.bindings
         if isinstance(b, processing.GeneratorBinding)
     }
+    audio_lfos = {
+        p.target.name.removeprefix("envelfo-")
+        for p in settings.modulation.parameters
+        if p.target.is_lfo_parameter()
+    }
     patch_children = {
         f"patch-{n}-{c}"
         for n, p in settings.envelfos.items()
@@ -35,7 +40,9 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         )
         children[node] = body
         outputs[binding.name] = node
-        if isinstance(body, envelfo.LFO) and body.scope != "voice":
+        if isinstance(body, envelfo.LFO) and (
+            body.scope != "voice" or binding.reference in audio_lfos
+        ):
             if node not in inputs:
                 inputs.append(node)
         if isinstance(body, envelfo.SampleHold):

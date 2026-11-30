@@ -204,12 +204,14 @@ class LiveRuntime:
         equalizer: list[tuple[int, int, int, int, str]] | None = None,
         *,
         spatial: tuple[str, int, int] | None = None,
+        lfo_parameter_count: int = 0,
     ) -> None: ...
     def set_sample_generators(
         self,
         source: int,
         generators: GeneratorBank,
         maps: list[list[tuple[int, list[tuple[float, float]]]]],
+        lfo_parameters: list[tuple[int, int | None, int | None]] | None = None,
     ) -> None: ...
     def add_sample(
         self,

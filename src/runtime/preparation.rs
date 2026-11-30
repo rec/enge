@@ -192,6 +192,9 @@ pub(super) fn lfos(
                 operation,
                 intercept: row[2],
                 slope: row[3],
+                authored_center: value.center(),
+                authored_depth: value.depth(),
+                has_markers: !value.markers().is_empty(),
             })
         })
         .collect()

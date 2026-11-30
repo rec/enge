@@ -55,6 +55,9 @@ struct LfoDefinition {
     operation: usize,
     intercept: f64,
     slope: f64,
+    authored_center: f64,
+    authored_depth: f64,
+    has_markers: bool,
 }
 
 #[derive(Clone)]

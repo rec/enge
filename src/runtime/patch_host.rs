@@ -102,7 +102,7 @@ impl PatchHost {
             }
         }
         for (i, definition) in runtime.lfo_definitions.iter().enumerate() {
-            if runtime.lfo_owners[i] != i {
+            if runtime.lfo_owners[i] != i || matches!(runtime.audio_lfos.get(i), Some(Some(_))) {
                 continue;
             }
             let mut lfo = definition.body.clone();

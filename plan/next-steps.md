@@ -1,61 +1,6 @@
 # Enge next steps
 
-Implement live sampler LFO rate and depth modulation first. Specify choke-specific
-release in parallel as an independent change. Both need portable uFor contracts
-and enge playback tests. The uFor/SFZ workstream can handle opcode mapping and
-pinned-sfizz comparisons once the portable semantics are agreed.
-
-## Current baseline
-
-Reviewed enge `bf6ba34` with its shared Python and Rust uFor pin at `33a436a`.
-Enge already maps MIDI channel pressure to part controls and polyphonic key
-pressure to keyed observations. uFor resolves the latter into initial trigger
-controls and updates for matching sounding triggers. The sampler already uses
-Rust uFor for offline-native trace preparation and prepares generator Patches
-for live playback. Build on those paths and the existing snapshots. Existing
-LFO rate commands provide phase-preserving point changes for named generators.
-The missing capability is routing a live control to a running sampler LFO's
-rate or depth.
-
-## 1. Live sampler LFO rate and depth
-
-1. Agree with uFor on portable parameter targets, units, bounds, and evaluation
-   order in the Python and Rust preparation paths. Start with seconds-clock,
-   elapsed-position voice LFOs. Use the existing part and trigger control
-   scopes, smoothing and same-frame ordering. Channel pressure can affect
-   every routed voice on the part. Key pressure applies to the matching key on
-   that part, including overlapping triggers, and initializes new triggers from
-   the latest observation. Agree on which supported generator forms the first
-   SFZ fixtures require before limiting the prepared targets.
-2. Use enveLFO's phase and activation-age state. A rate change integrates the
-   old rate up to its effective boundary, then uses the new rate from that
-   phase. Depth changes scale the waveform term around its center, with the
-   existing delay and fade applied through the separate activation weight. At
-   rate zero, phase holds while onset age continues. Specify the evaluation
-   cadence for smoothed input so accumulated phase depends on elapsed time and
-   the control history. Reuse static block sampling on constant spans and
-   preserve each prepared generator's state ownership across output routes.
-3. Carry the resolved inputs and continuation state through NumPy and native
-   offline rendering and native live playback. Prepare routes and storage ahead
-   of the live callback. Preserve phase anchor, effective rate, onset age and
-   control smoothing across snapshot restore. Cover continuation during delay,
-   fade and an input ramp using the existing snapshot mechanisms.
-
-Use a deterministic fixture with an independently calculated phase and depth
-trace, plus an audible sampler pitch or gain assertion. Render the same events
-with single-frame, regular and irregular partitions. Put control changes on
-and between block boundaries, including same-frame onset and pressure in both
-orders. Check the first affected output frame, rate-only and depth-only changes,
-simultaneous changes, zero rate and zero depth, overlapping notes on one key,
-and isolation between keys and parts. Require partition and snapshot replay
-agreement within each backend and numerical agreement across all three. Use the
-existing live callback allocation checks for the new path.
-
-Start at [sampler action delivery and generator setup](../enge/sample_instrument.py),
-[offline LFO sampling](../enge/lfo.py), [native generators](../src/runtime/generators.rs)
-and [the enveLFO contract](../doc/envelfo-contract.md).
-
-## 2. Choke-specific release envelopes
+## Choke-specific release envelopes
 
 The reviewed safaz checkout maps `off_mode=fast` to immediate and
 `off_mode=normal` to ordinary envelope release. uFor also has a linear output
@@ -101,12 +46,9 @@ Start at [retirement regressions](../test/test_sample_retirement.py),
 
 ### enveLFO
 
-Python already calls its runtime, and native playback uses `engelfo` for LFOs,
-envelopes, stages and Patches. Reuse its phase-preserving rate command and
-continuation state. Put any general-purpose modulation integration or release
-retiming needed by both languages in enveLFO with standalone conformance tests.
-Keep sample-frame scheduling, voice lifetime and audio block acceleration in
-enge.
+Put general-purpose release retiming needed by both languages in enveLFO with
+standalone conformance tests. Keep sample-frame scheduling and voice lifetime
+in enge.
 
 ### arpeg
 

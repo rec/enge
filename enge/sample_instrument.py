@@ -8,10 +8,11 @@ from typing import Literal
 
 import numpy as np
 from envelfo import patch
+from envelfo.audio_lfo import AudioLFO, AudioLFOState
 from pydantic import ConfigDict, Field
 from ufor import instrument_trace
 from ufor.base import Model
-from ufor.envelfo import Patch
+from ufor.envelfo import LFO, Patch
 from ufor.events import PerformanceEvent
 from ufor.samples import (
     crossfade,
@@ -77,6 +78,9 @@ class SamplerSnapshot(Model, frozen=True):
     envelopes: list[synth.EnvelopeSource]
     patches: list[synth.PatchState]
     graphs: dict[str, patch.PatchState]
+    audio_lfos: dict[str, dict[str, AudioLFOState]] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     backend: Literal["numpy", "native"]
 
 
@@ -407,6 +411,10 @@ class OfflineSampler:
             envelopes=self.controls.envelopes,
             patches=self.controls.patches,
             graphs=self.controls.graphs,
+            audio_lfos={
+                k: {n: v.snapshot() for n, v in lfos.items()}
+                for k, lfos in self.controls.audio_lfos.items()
+            },
             backend=self.backend,
         ).model_copy(deep=True)
 
@@ -425,6 +433,18 @@ class OfflineSampler:
                 "Snapshot belongs to a different prepared sampler or decoded audio"
             )
         snapshot = snapshot.model_copy(deep=True)
+        audio_lfos: dict[str, dict[str, AudioLFO]] = {}
+        for key, lfos in snapshot.audio_lfos.items():
+            setting, _ = key.split(":", 1)
+            program = self.controls.programs[int(setting)]
+            restored: dict[str, AudioLFO] = {}
+            for name, state in lfos.items():
+                body = program.envelfos[name]
+                assert isinstance(body, LFO)
+                restored[name] = AudioLFO(
+                    body, self.definition.sample_rate, state=state
+                )
+            audio_lfos[key] = restored
         self.frame = snapshot.frame
         self.voices = {v.voice_id: v for v in snapshot.voices}
         self.pending = {a.voice_id: a for a in snapshot.pending}
@@ -434,6 +454,7 @@ class OfflineSampler:
         self.controls.envelopes = snapshot.envelopes
         self.controls.patches = snapshot.patches
         self.controls.graphs = snapshot.graphs
+        self.controls.audio_lfos = audio_lfos
 
     def _apply(self, action: instrument_trace.TraceAction) -> None:
         self._activate_pending(action.tick)
@@ -903,8 +924,15 @@ class PersistentSampler(OfflineSampler):
             names = []
             scopes = []
             events: dict[int, str] = {}
+            lfo_parameter_count = 0
+            lfo_parameters: dict[int, dict[str, int]] = {}
             generator_groups: list[
-                tuple[processing.SoundSettings, synth.PersistentModulation, list[int]]
+                tuple[
+                    processing.SoundSettings,
+                    synth.PersistentModulation,
+                    list[int],
+                    list[tuple[str, str, int]],
+                ]
             ] = []
             for group, template in enumerate((common, settings)):
                 eq_owners = {p.target.name for p in template.modulation.parameters}
@@ -943,6 +971,12 @@ class PersistentSampler(OfflineSampler):
                     if group == 0
                     else self.definition.authored_slot_settings.get(slot.name)
                 )
+                lfo_targets = [
+                    (p.target.name, p.target.parameter, p.default)
+                    for p in template.modulation.parameters
+                    if p.target.is_lfo_parameter()
+                ]
+                lfo_parameter_count += len(lfo_targets)
                 prepared = synth._persistent_modulation(
                     self.definition.sample_rate,
                     common.controls,
@@ -950,10 +984,15 @@ class PersistentSampler(OfflineSampler):
                     patch_binding_order=[b.name for b in template.bindings]
                     if authored is not None
                     else None,
-                    additional_targets=additional_targets,
+                    additional_targets=[
+                        *((name, field, None) for name, field in additional_targets),
+                        *lfo_targets,
+                    ],
                 )
                 controls = prepared[0]
                 filter_offset = len(parameters) // 3
+                first_lfo = filter_offset + len(additional_targets)
+                first_filter = first_lfo + len(lfo_targets)
                 if template.envelfos:
                     generator_groups.append(
                         (
@@ -966,6 +1005,10 @@ class PersistentSampler(OfflineSampler):
                                     filter_offset,
                                     filter_offset + len(prepared[2]) // 3 - 2,
                                 ),
+                            ],
+                            [
+                                (n.removeprefix("envelfo-"), p, first_lfo + i)
+                                for i, (n, p, _) in enumerate(lfo_targets)
                             ],
                         )
                     )
@@ -982,8 +1025,8 @@ class PersistentSampler(OfflineSampler):
                 filter_groups.append(
                     [
                         (
-                            filter_offset + len(additional_targets) + 2 * i,
-                            filter_offset + len(additional_targets) + 2 * i + 1,
+                            first_filter + 2 * i,
+                            first_filter + 2 * i + 1,
                             int(stages),
                             bool(boundary),
                             float(minimum),
@@ -1055,6 +1098,7 @@ class PersistentSampler(OfflineSampler):
                     if spatial is not None
                     else None
                 ),
+                lfo_parameter_count=lfo_parameter_count,
             )
             self.native_controls[source] = NativeSampleControls(
                 names=names, scopes=scopes, events=events
@@ -1083,7 +1127,7 @@ class PersistentSampler(OfflineSampler):
                     scopes=[],
                     patch_targets=[],
                 )
-                for template, prepared, parameter_map in generator_groups:
+                for template, prepared, parameter_map, lfo_slots in generator_groups:
                     generators, _, transforms = synth._prepare_native_generators(
                         self.definition.sample_rate,
                         self.voice_capacity,
@@ -1091,6 +1135,11 @@ class PersistentSampler(OfflineSampler):
                         prepared,
                     )
                     lfo, envelope, stage, _ = bank.append(generators, parameter_map)
+                    for name, parameter, index in lfo_slots:
+                        if name in prepared[9]:
+                            lfo_parameters.setdefault(lfo + prepared[9][name], {})[
+                                parameter
+                            ] = index
                     for target, sources, base in (
                         (
                             metadata.lfos,
@@ -1118,7 +1167,15 @@ class PersistentSampler(OfflineSampler):
                         generator_maps, [*prepared[18][1:], transforms], strict=True
                     ):
                         target.extend(mappings)
-                runtime.set_sample_generators(source, bank, generator_maps)
+                runtime.set_sample_generators(
+                    source,
+                    bank,
+                    generator_maps,
+                    [
+                        (n, p.get("rate"), p.get("depth"))
+                        for n, p in lfo_parameters.items()
+                    ],
+                )
                 self.native_generators[source] = metadata
 
     def native_live_actions(
@@ -1593,6 +1650,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             if p.target.name.startswith("eq-")
             or p.target.name == "processing"
             and p.target.parameter in ("pan", "stereo_balance")
+            or p.target.is_lfo_parameter()
         ),
     )
 

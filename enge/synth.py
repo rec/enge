@@ -9,6 +9,7 @@ from typing import Literal, Self, cast
 
 import numpy as np
 from envelfo import patch
+from envelfo.audio_lfo import AudioLFO
 from envelfo.runtime import (
     envelfo_at,
     envelfo_event,
@@ -840,10 +841,38 @@ class ControlRenderer:
         )
         self.declarations = declarations
         self.settings = settings
+        self.audio_modulation: dict[int, modulation.Modulation] = {}
+        self.lfo_modulation: dict[int, modulation.Modulation] = {}
+        for setting in settings:
+            definition = setting.modulation
+            if not any(p.target.is_lfo_parameter() for p in definition.parameters):
+                self.audio_modulation[id(setting)] = definition
+                continue
+            for is_lfo, programs in (
+                (True, self.lfo_modulation),
+                (False, self.audio_modulation),
+            ):
+                programs[id(setting)] = definition.model_copy(
+                    update={
+                        "parameters": [
+                            p
+                            for p in definition.parameters
+                            if p.target.is_lfo_parameter() == is_lfo
+                        ],
+                        "routes": [
+                            r
+                            for r in definition.routes
+                            if r.target.is_lfo_parameter() == is_lfo
+                        ],
+                    }
+                )
         self.native_modulation = (
             {
-                id(s): _native.PreparedModulation(s.modulation.model_dump_json())
-                for s in settings
+                id(p): _native.PreparedModulation(p.model_dump_json())
+                for p in (
+                    *self.audio_modulation.values(),
+                    *self.lfo_modulation.values(),
+                )
             }
             if backend == "native"
             else {}
@@ -855,6 +884,7 @@ class ControlRenderer:
         self.envelopes: list[EnvelopeSource] = []
         self.patches: list[PatchState] = []
         self.graphs: dict[str, patch.PatchState] = {}
+        self.audio_lfos: dict[str, dict[str, AudioLFO]] = {}
         self.programs = [envelfo_graph.prepare_graph(s) for s in settings]
         self.control_sources = list(control_sources or [])
         for setting in settings:
@@ -1007,6 +1037,14 @@ class ControlRenderer:
                     == (action.part, action.trigger_id)
                 ):
                     assert source.voice_id is not None
+                    lfo = self.lfo_modulation.get(id(self.settings[source.setting]))
+                    if lfo is not None and any(
+                        p.target.name == f"envelfo-{source.name}"
+                        for p in lfo.parameters
+                    ):
+                        raise EngineError(
+                            "Live-modulated LFOs do not accept authored commands"
+                        )
                     self._graph_event(
                         source.setting,
                         source.voice_id,
@@ -1332,6 +1370,7 @@ class ControlRenderer:
         self.clear_cache()
         for setting in range(len(self.settings)):
             self.graphs.pop(f"{setting}:{voice_id}", None)
+            self.audio_lfos.pop(f"{setting}:{voice_id}", None)
         self.envelopes = [
             s.model_copy(update={"pending_release": None})
             if s.voice_id == voice_id
@@ -1360,7 +1399,7 @@ class ControlRenderer:
         key = (id(settings), tuple(sorted(sources.items())))
         if defaults is None and key in self.cached_values:
             return {n: v.copy() for n, v in self.cached_values[key].items()}
-        signals = self._graph_values(settings, sources, start, frames)
+        signals: dict[str, np.ndarray] = {}
         for binding in settings.bindings:
             if isinstance(binding, processing.GeneratorBinding):
                 continue
@@ -1391,18 +1430,24 @@ class ControlRenderer:
                     )
                 )
             signals[binding.name] = self.cached_controls[source_key]
-        if self.backend == "native":
-            output = control.modulation_samples(
-                settings.modulation,
-                signals,
-                frames,
-                defaults,
-                prepared=self.native_modulation[id(settings)],
+        lfo = self.lfo_modulation.get(id(settings))
+        lfo_values = (
+            control.modulation_samples(
+                lfo, signals, frames, prepared=self.native_modulation.get(id(lfo))
             )
-        else:
-            output = control.modulation_samples(
-                settings.modulation, signals, frames, defaults
-            )
+            if lfo is not None
+            else {}
+        )
+        signals.update(self._graph_values(settings, sources, start, frames, lfo_values))
+        audio = self.audio_modulation[id(settings)]
+        output = control.modulation_samples(
+            audio,
+            signals,
+            frames,
+            defaults,
+            prepared=self.native_modulation.get(id(audio)),
+        )
+        output.update(lfo_values)
         if defaults is None:
             self.cached_values[key] = output
         return {n: v.copy() for n, v in output.items()}
@@ -1413,6 +1458,7 @@ class ControlRenderer:
         sources: dict[str, int],
         start: int,
         frames: int,
+        lfo_values: dict[tuple[str, str], np.ndarray],
     ) -> dict[str, np.ndarray]:
         bindings = [
             b for b in settings.bindings if isinstance(b, processing.GeneratorBinding)
@@ -1448,6 +1494,31 @@ class ControlRenderer:
         if voice_id is None:
             return {b.name: external[program.outputs[b.name]] for b in bindings}
         key = f"{setting}:{voice_id}"
+        if lfo_values:
+            for binding in bindings:
+                node = program.outputs[binding.name]
+                if node in external:
+                    continue
+                name = f"envelfo-{binding.reference}"
+                rates = lfo_values.get((name, "rate"))
+                depths = lfo_values.get((name, "depth"))
+                if rates is None and depths is None:
+                    continue
+                body = settings.envelfos[binding.reference]
+                assert isinstance(body, LFO) and isinstance(body.rate, Fraction)
+                lfos = self.audio_lfos.setdefault(key, {})
+                if node not in lfos:
+                    lfos[node] = AudioLFO(body, self.sample_rate)
+                lfo = lfos[node]
+                external[node] = np.array(
+                    [
+                        lfo.step(
+                            float(body.rate if rates is None else rates[i]),
+                            body.depth if depths is None else float(depths[i]),
+                        )
+                        for i in range(frames)
+                    ]
+                )
         result = {b.name: np.empty((frames, 2)) for b in bindings}
         retained = any(
             isinstance(b, (Latch, Threshold, Slew)) for b in program.envelfos.values()
@@ -2906,7 +2977,7 @@ def _persistent_modulation(
     fm: _native.PreparedFm | None = None,
     effect_graph: _native.PreparedEffectGraph | None = None,
     patch_binding_order: list[str] | None = None,
-    additional_targets: list[tuple[str, str]] | None = None,
+    additional_targets: list[tuple[str, str, float | None]] | None = None,
 ) -> PersistentModulation:
     if source_parameters is None and effect_graph is not None:
         source_parameters = []
@@ -2934,8 +3005,8 @@ def _persistent_modulation(
             ),
         ]
     targets = [(n, p, i, d, m, x) for (n, p), i, _, d, m, x in source_parameters]
-    for name, field in additional_targets or []:
-        targets.append((name, field, len(targets), None, -1e300, 1e300))
+    for name, field, default in additional_targets or []:
+        targets.append((name, field, len(targets), default, -1e300, 1e300))
     return _native.prepare_modulation(
         sample_rate,
         json.dumps(

@@ -61,6 +61,24 @@ block sampling consumes canonical LFO definitions and EnvelfoState directly.
 Lighting also uses that definition; stateless shape and activation mathematics
 remain in uFor without a runtime dependency cycle.
 
+## Live sampler LFO parameters
+
+Named voice LFOs on an elapsed seconds clock support `envelfo-<name>.rate`
+and `envelfo-<name>.depth` modulation targets. The sampler resolves admitted
+controls, including smoothing, at the output frame. EnveLFO samples the phase
+already reached with the current depth and supplies a separate activation
+weight for the modulation route. The effective rate advances phase for the
+next frame. Zero rate holds phase while the delay and fade continue. These
+voices use the audio-rate path with a positive 32-bit integer sample rate and
+LFOs without markers or authored commands. LFOs without live targets use the
+existing exact playback path.
+
+Sampler snapshots preserve phase and onset age alongside the control ramps.
+Native live playback prepares one state per voice slot and generator owner,
+and resets it when a new voice starts. The
+[sampler regression](../test/test_sample_lfo_modulation.py) checks NumPy,
+native offline and native live playback against the same phase and gain trace.
+
 ## Native uFor preparation boundary
 
 The native dependency is now the single Git-distributed `engelfo` crate. Rust

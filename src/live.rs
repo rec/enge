@@ -48,7 +48,8 @@ struct SampleRuntime {
     crossfades: Vec<(bool, bool)>,
     filter_routes: Vec<SampleFilter>,
     equalizer_routes: Vec<SampleEqualizer>,
-    // Common and slot amplitude/tuning, EQ, spatial and filter parameters, then crossfades.
+    // Common and slot amplitude/tuning, EQ, spatial, LFO and filter parameters,
+    // followed by crossfades.
     parameters: Vec<f64>,
     parameter_partials: Vec<f64>,
     filters: Vec<FilterBank>,
@@ -433,7 +434,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, lfo_parameter_count=0))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -446,6 +447,7 @@ impl LiveRuntime {
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
         equalizer: Option<Vec<SampleEqualizerInput>>,
         spatial: Option<(&str, usize, usize)>,
+        lfo_parameter_count: usize,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -456,12 +458,13 @@ impl LiveRuntime {
         };
         let eq = equalizer.unwrap_or_default();
         if self.frame != 0
-            || parameters.len()
-                != 3 * (4
-                    + 2 * filters.len()
+            || parameters.len() % 3 != 0
+            || (parameters.len() / 3).checked_sub(
+                4 + 2 * filters.len()
                     + 3 * eq.len()
                     + 2 * usize::from(spatial.is_some())
-                    + crossfades.len())
+                    + crossfades.len(),
+            ) != Some(lfo_parameter_count)
             || parameters.iter().any(|v| !v.is_finite())
             || parameters
                 .chunks_exact(3)
@@ -569,11 +572,13 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (source, generators, maps, lfo_parameters=None))]
     fn set_sample_generators(
         &mut self,
         source: usize,
         generators: &GeneratorBank,
         maps: Vec<Vec<(usize, Vec<(f64, f64)>)>>,
+        lfo_parameters: Option<Vec<(usize, Option<usize>, Option<usize>)>>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -598,6 +603,7 @@ impl LiveRuntime {
             .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
             .collect::<PyResult<Vec<_>>>()?;
         let mut generators = generators.clone();
+        generators.prepare_audio_lfos(lfo_parameters.unwrap_or_default())?;
         generators.prepare_patch(0)?;
         for (target, maps) in runtime.route_maps[1..].iter_mut().zip(maps) {
             *target = maps;
@@ -1000,6 +1006,9 @@ impl SampleRuntime {
         if !self.generator_active[voice] {
             if let Some(generators) = &mut self.generators {
                 generators.start_patch(voice, frame)?;
+                for lfo in generators.audio_lfos.iter_mut().flatten() {
+                    lfo.reset(voice);
+                }
             }
             self.generator_active[voice] = true;
         }
@@ -1037,6 +1046,31 @@ impl SampleRuntime {
             ));
         }
         Ok(value)
+    }
+
+    fn observe_audio_lfos(&mut self, voice: usize, frame: usize) -> NativeResult<()> {
+        let Some(generators) = &self.generators else {
+            return Ok(());
+        };
+        for source in 0..generators.audio_lfos.len() {
+            let Some(lfo) = &self.generators.as_ref().unwrap().audio_lfos[source] else {
+                continue;
+            };
+            let (rate, depth) = (lfo.rate, lfo.depth);
+            let rate = match rate.0 {
+                Some(parameter) => self.parameter(voice, parameter, frame)?,
+                None => rate.1,
+            };
+            let depth = match depth.0 {
+                Some(parameter) => self.parameter(voice, parameter, frame)?,
+                None => depth.1,
+            };
+            self.generators.as_mut().unwrap().audio_lfos[source]
+                .as_mut()
+                .unwrap()
+                .step(voice, rate, depth)?;
+        }
+        Ok(())
     }
 
     fn render_into(
@@ -1124,16 +1158,14 @@ impl SampleRuntime {
                     self.active[voice] = false;
                     continue;
                 }
+                self.observe_audio_lfos(voice, frame)?;
                 let mut level = value.value
                     * self.parameter(voice, 0, frame)?
                     * self.parameter(voice, 2, frame)?;
                 for index in 0..self.crossfades.len() {
                     let position = self.parameter(
                         voice,
-                        4 + 2 * self.filter_routes.len()
-                            + 3 * self.equalizer_routes.len()
-                            + 2 * usize::from(self.spatial.is_some())
-                            + index,
+                        self.parameters.len() / 3 - self.crossfades.len() + index,
                         frame,
                     )?;
                     let (inward, equal_power) = self.crossfades[index];
