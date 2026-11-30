@@ -22,6 +22,8 @@ use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 
+type SampleEqualizerInput = (usize, usize, usize, usize, String);
+
 struct Source {
     runtime: SourceRuntime,
     producer: Producer<ActionBatch>,
@@ -439,7 +441,7 @@ impl LiveRuntime {
         context_capacity: usize,
         crossfades: Vec<(bool, bool)>,
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
-        equalizer: Option<Vec<(usize, usize, usize, usize, String)>>,
+        equalizer: Option<Vec<SampleEqualizerInput>>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),

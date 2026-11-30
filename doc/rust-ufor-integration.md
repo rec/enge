@@ -55,7 +55,9 @@ from the same prepared graph used for live effect actions.
 Native effect preparation assigns one intermediate target per generator route,
 keeping add and multiply contributions separate until the control plan applies
 them. The live runtime derives their destinations from the ordered control plan.
-Python supplies the expanded generator declarations and host tempo map.
+Python supplies the authored generator declarations and the host tempo map. Live
+preparation expands the Patch bindings in Rust. The offline graph adapter uses
+the Python projection.
 
 ## Implementation stages
 
@@ -526,3 +528,11 @@ callbacks for the migrated runtime paths on macOS. The
 passed both the core and Rubber Band profiles on Ubuntu 24.04, macOS 15, and
 Windows Server 2025 with middy 0.3.0. Hardware deadlines require separate
 qualification.
+
+The 2026-11-30 local closeout ran 699 focused consumer tests against the
+installed build at `af829b4`, covering tuning and score libraries, offline MIDI
+rendering, synth, FM, noise, sampler, modulation, Patches, and offline and
+persistent effects. The follow-up restores compilation and strict Clippy with
+the workflow's Rust 1.87 compiler. After rebuilding with the updated uFor pin,
+426 tuning, modulation, Patch, sampler generator, and persistent effect tests
+passed on macOS. Hosted verification of these revisions remains open.

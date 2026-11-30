@@ -49,18 +49,24 @@ pub(super) fn expand(
             .find(|(n, _)| n == child)
             .expect("validated Patch child")
             .1;
-        if let PatchNode::Generator(generator) = node
-            && !parent.envelfos().iter().any(|(_, n)| matches!(n, PatchNode::Signal(s)
-                if matches!(s.operation(), SignalOperation::Latch | SignalOperation::Threshold { .. } | SignalOperation::Slew { .. })))
+        let PatchNode::Generator(generator) = node else {
+            continue;
+        };
+        if parent.envelfos().iter().any(|(_, n)| matches!(n, PatchNode::Signal(s)
+            if matches!(s.operation(), SignalOperation::Latch | SignalOperation::Threshold { .. } | SignalOperation::Slew { .. })))
         {
-            if !additions.contains_key(&name) {
-                order.push(name.clone());
-                additions.insert(name.clone(), (**generator).clone());
-            }
-            context.bindings[i] = Binding::Generator(GeneratorBinding::new(
-                binding.name().clone(), name, None, binding.release_timing()
-            ));
+            continue;
         }
+        if !additions.contains_key(&name) {
+            order.push(name.clone());
+            additions.insert(name.clone(), (**generator).clone());
+        }
+        context.bindings[i] = Binding::Generator(GeneratorBinding::new(
+            binding.name().clone(),
+            name,
+            None,
+            binding.release_timing(),
+        ));
     }
     let mut referenced: BTreeSet<_> = context
         .bindings

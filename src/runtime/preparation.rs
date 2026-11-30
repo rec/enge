@@ -32,18 +32,20 @@ pub(super) enum GeneratorInput<'py> {
     Document(String),
 }
 
+type GeneratorDefinitions<'a> = Vec<Cow<'a, Generator>>;
+
 pub(super) fn definitions<'a>(
     lfos: &'a [GeneratorInput<'_>],
     envelopes: &'a [GeneratorInput<'_>],
     maximum: usize,
-) -> PyResult<(Vec<Cow<'a, Generator>>, Vec<Cow<'a, Generator>>)> {
+) -> PyResult<(GeneratorDefinitions<'a>, GeneratorDefinitions<'a>)> {
     let limits = PreparationLimits::new(maximum).map_err(invalid)?;
     let mut count = 1_usize
         .checked_add(lfos.len())
         .and_then(|n| n.checked_add(envelopes.len()))
         .ok_or_else(|| invalid("Generator preparation size overflow"))?;
     let mut characters = 0_usize;
-    let mut decode = |inputs: &'a [GeneratorInput<'_>]| -> PyResult<Vec<Cow<'a, Generator>>> {
+    let mut decode = |inputs: &'a [GeneratorInput<'_>]| -> PyResult<GeneratorDefinitions<'a>> {
         inputs
             .iter()
             .map(|input| {
