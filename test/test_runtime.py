@@ -703,6 +703,10 @@ def test_envelope_playback_and_immediate_release_match_persistent_native(
     actions = prepare_trace(document.body, events, seed=0).actions
     definition = prepare(document)
     expected = OfflineSynth(definition, "numpy").advance(actions, 0, 48000)
+    offline = OfflineSynth(definition, "native").advance(actions, 0, 48000)
+    check_audio(
+        tmp_path / f"offline-envelope-{playback}-{named}.wav", offline, expected
+    )
     renderer = PersistentSynth(definition, voices=2)
     actual = np.empty_like(expected)
     for start in range(0, 48000, 997):

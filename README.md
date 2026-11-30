@@ -392,8 +392,9 @@ not skipped when compilation is unavailable. `cargo fmt --check` and
 The offline native renderer uses Rust uFor to prepare moving and stationary
 one-shot envelope spans for amplitude and seconds-clock modulation. It also
 samples active one-shot beat-clock envelopes on the host's running beat clock.
-Stages reuse the native envelope and LFO evaluators. Python manages generator
-commands and phase transitions. Both offline backends linearly interpolate
+Release phases use the same one-shot evaluator for looping and ping-pong
+envelopes. Stages reuse the native envelope and LFO evaluators. Python manages
+generator commands and phase transitions. Both offline backends linearly interpolate
 sampled progress tables on finite envelope segments. Native live playback
 prepares the same immutable tables before the callback.
 

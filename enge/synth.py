@@ -1784,10 +1784,13 @@ class ControlRenderer:
             ):
                 return np.full(frames, observed.value)
         position = runtime.position
-        if position.paused and (
-            self.backend != "native"
-            or (isinstance(body, Envelope) and body.playback != PlaybackMode.once)
-        ):
+        release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
+        scalar_repeat = (
+            isinstance(body, Envelope)
+            and body.playback != PlaybackMode.once
+            and (not release or self.backend != "native")
+        )
+        if position.paused and (self.backend != "native" or scalar_repeat):
             return np.full(
                 frames,
                 envelfo_at(
@@ -1813,7 +1816,7 @@ class ControlRenderer:
             )
             return body.center + (samples[:, 0] - body.center) * samples[:, 1]
         assert isinstance(body, Envelope)
-        if body.playback != PlaybackMode.once or (
+        if scalar_repeat or (
             tempo is None
             and position.coordinate < 0
             and position.direction == 1
@@ -1821,7 +1824,6 @@ class ControlRenderer:
             and position.rate
         ):
             return None
-        release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
         if not frames:
             return np.empty(0)
         if self.backend == "native":
