@@ -18,7 +18,7 @@ rubberband = ["dep:enge-rubberband"]
 
 [dependencies]
 engelfo = { git = "ssh://git@github.com/rec/envelfo.git", rev = "4d6a4b54f737fbb41a856ce205afaa8f3061c35f", default-features = false }
-ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "c5254559d77f1f2ced643fdd3dec8ecacf902bdc" }
+ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "dba62500c982b7057778f075b7bf2e3b6df9e5e5" }
 serde_json = "1"
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["extension-module"] }
