@@ -157,6 +157,12 @@ Decoded NumPy audio is shared across slots and instances. Each `PreparedSample`
 lazily retains one Rust-owned audio copy, reused by its voices and restored
 cursors across calls and engine instances.
 
+Both offline backends also render generated mono sine and silence slots.
+Supply decoded arrays for file assets only. Sine voices retain oscillator
+phase in snapshots, and generated slots use the sampler's regular envelope,
+filters, EQ, routing, and note-off and choke actions. Persistent and live
+samplers currently require file slots.
+
 Finite loop `repeat_count` specifies additional loop traversals, then playback
 continues toward the trimmed sample boundary. Forward, backward, mirror and
 crossfaded loops preserve the remaining count through snapshots in both offline
@@ -210,6 +216,14 @@ live playback resolve modulated positions per frame and apply the same pan law
 after sample filtering. Snapshot restore preserves the modulation continuation.
 The sfizz convention uses continuous equations; lookup quantization and client
 timing remain player-specific.
+
+The offline sampler processes instrument effect buses with either backend.
+Each slot sends from its routed post-pan stereo pair before applying its direct
+gain. One graph processes the summed sends for its bus, and named return
+routes mix its output into the instrument channels. The sampler feeds silence
+to each graph between voices so tails continue, including after snapshot
+restore. Graphs that need decoded convolution assets require separate asset
+preparation. Effect buses and slot direct gain require `OfflineSampler`.
 
 Both backends render ordered lowpass, highpass, bandpass, and notch filters with
 one or two stages. Cutoff and Q follow per-sample control/LFO routes. Each source
@@ -370,7 +384,9 @@ not skipped when compilation is unavailable. `cargo fmt --check` and
 
 The offline native renderer uses Rust uFor to prepare forward and reverse
 one-shot envelope spans for amplitude and seconds-clock modulation. Python
-still manages generator commands and phase transitions.
+still manages generator commands and phase transitions. Both offline backends
+linearly interpolate sampled progress tables on finite envelope segments.
+Native live preparation diagnoses these tables.
 
 Run one full suite at a time on a shared development machine, including when
 verifying uFor or safaz. Prepare the native extension once, then use

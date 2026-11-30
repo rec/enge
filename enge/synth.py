@@ -2909,17 +2909,13 @@ def _envelope_values(
             first = max(0, ceil((boundary - elapsed) * sample_rate))
             values[first:] = entry
             return values
-        end = boundary + segment.duration
-        first = max(0, ceil((boundary - elapsed) * sample_rate))
-        last = min(frames, ceil((end - elapsed) * sample_rate))
-        if segment.duration and first < last:
-            progress = float((elapsed - boundary) / segment.duration) + np.arange(
-                first, last
-            ) / float(segment.duration * sample_rate)
-            values[first:last] = entry + (segment.to - entry) * _curve_progress(
-                progress, segment.curve
-            )
-        boundary, entry = end, segment.to
+        for first, last, level, delta, origin, duration, curve in native.segment_spans(
+            segment, entry, elapsed - boundary, frames, sample_rate
+        ):
+            progress = origin + np.arange(first, last) / duration
+            values[first:last] = level + delta * _curve_progress(progress, curve)
+        boundary += segment.duration
+        entry = segment.to
     values[max(0, ceil((boundary - elapsed) * sample_rate)) :] = entry
     return values
 

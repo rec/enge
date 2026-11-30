@@ -498,16 +498,23 @@ fn segments(values: &[envelfo::EnvelopeSegment], scale: Time) -> PyResult<Vec<en
         .iter()
         .map(|value| {
             Ok(match value {
-                envelfo::EnvelopeSegment::Definite(v) => envelope::Segment {
-                    approach: None,
-                    duration: Some(
-                        exact(v.duration())?
-                            .checked_mul(scale)
-                            .map_err(core_error)?,
-                    ),
-                    to: v.to().value(),
-                    curve: v.curve(),
-                },
+                envelfo::EnvelopeSegment::Definite(v) => {
+                    if v.progress_table().is_some() {
+                        return Err(invalid(
+                            "Sampled envelope progress requires offline rendering",
+                        ));
+                    }
+                    envelope::Segment {
+                        approach: None,
+                        duration: Some(
+                            exact(v.duration())?
+                                .checked_mul(scale)
+                                .map_err(core_error)?,
+                        ),
+                        to: v.to().value(),
+                        curve: v.curve(),
+                    }
+                }
                 envelfo::EnvelopeSegment::Indefinite => envelope::Segment {
                     approach: None,
                     duration: None,

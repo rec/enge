@@ -28,6 +28,7 @@ from ufor.streams import AudioType
 from . import (
     _native,
     control,
+    effects,
     filters,
     sampler,
     synth,
@@ -66,7 +67,7 @@ class SampleVoiceSnapshot(Model, frozen=True):
     part: str
     trigger_id: str | None
     template: str
-    renderer: sampler.SampleVoiceRenderer
+    renderer: sampler.SampleVoiceRenderer | sampler.GeneratedVoiceRenderer
     instrument_sources: dict[str, int]
     slot_sources: dict[str, int]
     crossfade_sources: list[int]
@@ -89,6 +90,9 @@ class SamplerSnapshot(Model, frozen=True):
     )
     backend: Literal["numpy", "native"]
     tempo_map: TempoMap | None = Field(default=None, exclude_if=lambda v: v is None)
+    effect_buses: dict[str, effects.EffectSnapshot] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
 
 
 class PersistentSamplerSnapshot(Model, frozen=True):
@@ -130,6 +134,36 @@ class NativeSampleVoice(Model, frozen=True):
     slot: int
     started_frame: int
     trigger: enums.TriggerKind
+
+
+class _EffectBus:
+    def __init__(
+        self,
+        bus: instrument.EffectBus,
+        channels: list[str],
+        sample_rate: int,
+        backend: Literal["numpy", "native"],
+        tempo_map: TempoMap | None,
+    ) -> None:
+        prepared = effects.prepare(bus.graph, sample_rate, tempo_map=tempo_map)
+        self.renderer = effects.OfflineEffects(prepared, backend)
+        self.input_name = bus.graph.inputs[0].name
+        self.input_channels = tuple(channels.index(c) for c in bus.input_channels)
+        self.maximum_block_frames = bus.graph.maximum_block_frames
+        self.returns = [
+            (prepared.channels.index(r.input), channels.index(r.output), r.gain)
+            for r in bus.returns
+        ]
+
+    def mix_returns(self, inputs: np.ndarray, output: np.ndarray, start: int) -> None:
+        # A quiet span may still contain a tail, and later voices can feed the bus.
+        for offset in range(0, len(inputs), self.maximum_block_frames):
+            end = min(len(inputs), offset + self.maximum_block_frames)
+            rendered = self.renderer.advance(
+                {self.input_name: inputs[offset:end]}, [], start + offset, start + end
+            )
+            for source, target, gain in self.returns:
+                output[offset:end, target] += rendered[:, source] * gain
 
 
 def prepare_trace(
@@ -221,9 +255,11 @@ def prepare(
         if settings[slot.name] is not authored:
             authored_slot_settings[slot.name] = authored
         _validate_settings(settings[slot.name])
-        selection = slices[slot.slice]
+        selection = (
+            slices[slot.slice] if isinstance(slot, instrument.SampleSlot) else None
+        )
         routes[slot.name], bands = prepared_slots.mix(slot.name)
-        stereo = decoded[selection.asset].shape[1] == 2
+        stereo = selection is not None and decoded[selection.asset].shape[1] == 2
         spatial_target = "stereo_balance" if stereo else "pan"
         if any(
             r.target.name == "processing" and r.target.parameter == spatial_target
@@ -232,17 +268,14 @@ def prepare(
         ):
             # uFor validates the canonical layout for a spatial target. Use
             # unit routing here and apply the resolved pan law once per frame.
-            if stereo:
-                pair_start = 0
-                routes[slot.name] = [[1.0, 0.0], [0.0, 1.0]]
-            else:
-                pair_start = processing.mono_pan_pair_start(
-                    output.channels, slot.channels
-                )
-                assert pair_start is not None
-                row = [0.0] * len(output.channels)
-                row[pair_start : pair_start + 2] = [1.0, 1.0]
-                routes[slot.name] = [row]
+            pair_start = processing.spatial_pair_start(
+                output.channels, slot.channels, stereo=stereo
+            )
+            assert pair_start is not None
+            unit = [[0.0] * len(output.channels) for _ in range(2 if stereo else 1)]
+            unit[0][pair_start] = 1.0
+            unit[int(stereo)][pair_start + 1] = 1.0
+            routes[slot.name] = unit
             spatial_targets[slot.name] = PreparedSpatial(
                 target=spatial_target, pair_start=pair_start
             )
@@ -252,6 +285,8 @@ def prepare(
         ]
         traversal = prepared_slots.playback(slot.name)
         slot_playback[slot.name] = traversal
+        if selection is None:
+            continue
         resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
         samples[slot.name] = sampler.PreparedSample(
             samples=decoded[selection.asset],
@@ -302,6 +337,12 @@ class OfflineSampler:
         self.voices: dict[str, SampleVoiceSnapshot] = {}
         self.pending: dict[str, trace.VoiceStart] = {}
         self.slots = {s.name: s for s in definition.document.body.slots}
+        self.effect_buses = {
+            b.name: _EffectBus(
+                b, definition.channels, definition.sample_rate, backend, tempo_map
+            )
+            for b in definition.document.body.effect_buses
+        }
         self.native_crossfades = (
             {
                 s.name: _native.SampleCrossfades(
@@ -442,6 +483,9 @@ class OfflineSampler:
             },
             backend=self.backend,
             tempo_map=self.controls.tempo_map,
+            effect_buses={
+                n: b.renderer.snapshot() for n, b in self.effect_buses.items()
+            },
         ).model_copy(deep=True)
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
@@ -460,7 +504,36 @@ class OfflineSampler:
             raise synth.EngineError(
                 "Snapshot belongs to a different prepared sampler or decoded audio"
             )
+        for voice in snapshot.voices:
+            slot = self.slots.get(voice.template)
+            renderer = voice.renderer
+            if isinstance(slot, instrument.GeneratedSampleSlot):
+                if (
+                    not isinstance(renderer, sampler.GeneratedVoiceRenderer)
+                    or renderer.definition.generator != slot.source
+                    or renderer.definition.reference_pitch_hz
+                    != slot.mapping.reference_pitch_hz
+                ):
+                    raise synth.EngineError(
+                        "Snapshot voice does not match its generated source"
+                    )
+            elif isinstance(renderer, sampler.GeneratedVoiceRenderer):
+                raise synth.EngineError(
+                    "Snapshot voice does not match its generated source"
+                )
         snapshot = snapshot.model_copy(deep=True)
+        if snapshot.effect_buses.keys() != self.effect_buses.keys() or any(
+            state.frame != snapshot.frame for state in snapshot.effect_buses.values()
+        ):
+            raise synth.EngineError(
+                "Sampler snapshot has incompatible effect bus state"
+            )
+        restored_buses = {}
+        for name, state in snapshot.effect_buses.items():
+            prepared = self.effect_buses[name].renderer.definition
+            renderer = effects.OfflineEffects(prepared, self.backend)
+            renderer.restore(state)
+            restored_buses[name] = renderer
         audio_lfos: dict[str, dict[str, AudioLFO]] = {}
         for key, lfos in snapshot.audio_lfos.items():
             setting, _ = key.split(":", 1)
@@ -483,6 +556,8 @@ class OfflineSampler:
         self.controls.patches = snapshot.patches
         self.controls.graphs = snapshot.graphs
         self.controls.audio_lfos = audio_lfos
+        for name, renderer in restored_buses.items():
+            self.effect_buses[name].renderer = renderer
 
     def _apply(self, action: instrument_trace.TraceAction) -> None:
         self._activate_pending(action.tick)
@@ -558,6 +633,17 @@ class OfflineSampler:
 
     def _start_voice(self, action: trace.VoiceStart) -> None:
         slot, sample, definition = self._voice_definition(action)
+        if isinstance(definition, sampler.PreparedGeneratedVoice):
+            renderer = sampler.GeneratedVoiceRenderer.start(definition, self.backend)
+        else:
+            assert sample is not None and action.alignment_frames is not None
+            renderer = sampler.SampleVoiceRenderer.start(
+                definition,
+                sample,
+                backend=self.backend,
+                alignment_frames=action.alignment_frames,
+                variation_frames=action.variation.offset_frames,
+            )
         settings = self.slot_settings[slot.name]
         common = self.common_settings
         crossfade_sources: list[int] = []
@@ -573,13 +659,7 @@ class OfflineSampler:
             part=action.part,
             trigger_id=action.trigger_id,
             template=slot.name,
-            renderer=sampler.SampleVoiceRenderer.start(
-                definition,
-                sample,
-                backend=self.backend,
-                alignment_frames=action.alignment_frames,
-                variation_frames=action.variation.offset_frames,
-            ),
+            renderer=renderer,
             instrument_sources=self.controls.sources(common, action, action.velocity),
             slot_sources=self.controls.sources(settings, action, action.velocity),
             crossfade_sources=crossfade_sources,
@@ -588,23 +668,37 @@ class OfflineSampler:
     def _voice_definition(
         self, action: trace.VoiceStart
     ) -> tuple[
-        instrument.SampleSlot, sampler.PreparedSample, sampler.PreparedSampleVoice
+        instrument.Slot,
+        sampler.PreparedSample | None,
+        sampler.PreparedSampleVoice | sampler.PreparedGeneratedVoice,
     ]:
         if action.voice_id in self.voices or action.voice_id in self.pending:
             raise synth.EngineError(f"Duplicate active voice: {action.voice_id}")
         slot = self.slots.get(action.template)
         if slot is None:
             raise synth.EngineError("Voice start has no prepared sample slot")
-        sample = self.definition.samples[slot.name]
+        sample = self.definition.samples.get(slot.name)
         settings = self.definition.settings[slot.name]
         if (
-            action.slice != slot.slice
-            or synth.expand_patch_outputs(action.settings) != settings
+            synth.expand_patch_outputs(action.settings) != settings
             or action.channels != slot.channels
-            or action.start_frame != sample.slice.start_frame + slot.alignment_frames
-            or action.alignment_frames != slot.alignment_frames
         ):
             raise synth.EngineError("Voice start must match its prepared sample slot")
+        if isinstance(slot, instrument.SampleSlot):
+            assert sample is not None
+            if (
+                action.slice != slot.slice
+                or action.start_frame
+                != sample.slice.start_frame + slot.alignment_frames
+                or action.alignment_frames != slot.alignment_frames
+            ):
+                raise synth.EngineError(
+                    "Voice start must match its prepared sample slot"
+                )
+        elif action.source != slot.source or action.variation.offset_frames:
+            raise synth.EngineError(
+                "Voice start must match its prepared generated source"
+            )
         if action.parameters:
             raise synth.EngineError(
                 "Latched sample parameter overrides are not implemented"
@@ -643,22 +737,32 @@ class OfflineSampler:
             )
         envelope = settings.envelope or common.envelope
         assert envelope is not None
+        voice = {
+            "sample_rate": self.definition.sample_rate,
+            "envelope": envelope,
+            "filters": [*settings.processing.filters, *common.processing.filters],
+            "equalizer": self.definition.equalizer[slot.name],
+            "filter_order": settings.processing.filter_order
+            if settings.processing.filters or settings.processing.equalizer
+            else common.processing.filter_order,
+            "pitch_ratio": ratio,
+            "gain": gain,
+            "routes": self.definition.routes[slot.name],
+        }
+        if isinstance(slot, instrument.GeneratedSampleSlot):
+            definition = sampler.PreparedGeneratedVoice.model_validate(
+                voice
+                | {
+                    "generator": slot.source,
+                    "reference_pitch_hz": slot.mapping.reference_pitch_hz,
+                }
+            )
+            return slot, None, definition
+        assert sample is not None
         return (
             slot,
             sample,
-            sampler.PreparedSampleVoice(
-                sample_rate=self.definition.sample_rate,
-                slice=sample.slice,
-                envelope=envelope,
-                filters=[*settings.processing.filters, *common.processing.filters],
-                equalizer=self.definition.equalizer[slot.name],
-                filter_order=settings.processing.filter_order
-                if settings.processing.filters or settings.processing.equalizer
-                else common.processing.filter_order,
-                pitch_ratio=ratio,
-                gain=gain,
-                routes=self.definition.routes[slot.name],
-            ),
+            sampler.PreparedSampleVoice.model_validate(voice | {"slice": sample.slice}),
         )
 
     def _render(self, start: int, frames: int) -> np.ndarray:
@@ -683,19 +787,23 @@ class OfflineSampler:
 
     def _render_voices(self, start: int, frames: int) -> np.ndarray:
         output = np.zeros((frames, len(self.definition.channels)))
+        sends = {name: np.zeros((frames, 2)) for name in self.effect_buses}
         for voice in list(self.voices.values()):
-            count = voice.renderer.active_frames(frames)
+            slot = self.slots[voice.template]
+            renderer = voice.renderer
+            count = renderer.active_frames(frames)
             common = self.common_settings
             settings = self.slot_settings[voice.template]
             spatial = self.definition.spatial_targets.get(voice.template)
-            sample = self.definition.samples[voice.template]
-            pitch_ratio = voice.renderer.definition.pitch_ratio
-            if self.backend == "native":
+            sample = self.definition.samples.get(voice.template)
+            pitch_ratio = renderer.definition.pitch_ratio
+            maximum_step = 0.0
+            if sample is not None and self.backend == "native":
                 common_maximum, slot_maximum = self.native_tuning_bounds[voice.template]
                 maximum_step = _native.maximum_sample_step(
                     pitch_ratio, sample.native_rate, common_maximum, slot_maximum
                 )
-            else:
+            elif sample is not None:
                 common_maximum = _maximum_tuning(common)
                 slot_maximum = _maximum_tuning(settings)
                 with np.errstate(over="ignore", invalid="ignore"):
@@ -707,16 +815,14 @@ class OfflineSampler:
             offset = 0
             exhausted = False
             while offset < count:
-                if voice.renderer.complete:
+                if renderer.complete:
                     break
-                voice.renderer._settle_terminal_release(sample)
-                # Parameters may become invalid after natural exhaustion. Use
-                # their declared maximum tuning to find a prefix guaranteed to
-                # remain within the source, then resolve/render that prefix in
-                # one call. The last uncertain frame remains a one-frame call.
-                size = voice.renderer.active_source_prefix(
-                    sample, maximum_step, count - offset
-                )
+                size = count - offset
+                if isinstance(renderer, sampler.SampleVoiceRenderer):
+                    assert sample is not None
+                    renderer._settle_terminal_release(sample)
+                    # Evaluate parameters only where the file can still sound.
+                    size = renderer.active_source_prefix(sample, maximum_step, size)
                 if size == 0:
                     exhausted = True
                     break
@@ -772,25 +878,40 @@ class OfflineSampler:
                         self.definition.document.body.pan_law,
                         spatial.target == "stereo_balance",
                     )
-                rendered = voice.renderer._render_span(
-                    sample,
-                    size,
-                    ratios,
+                voice_gains = (
                     gains
                     * slot_gains
-                    * self._crossfade_gain(voice, start + offset, size),
-                    np.concatenate((slot_filters, common_filters), axis=1),
-                    equalizer,
+                    * self._crossfade_gain(voice, start + offset, size)
                 )
+                filter_values = np.concatenate((slot_filters, common_filters), axis=1)
+                if isinstance(renderer, sampler.SampleVoiceRenderer):
+                    assert sample is not None
+                    rendered = renderer._render_span(
+                        sample, size, ratios, voice_gains, filter_values, equalizer
+                    )
+                else:
+                    rendered = renderer.render(
+                        size, ratios, voice_gains, filter_values, equalizer
+                    )
                 if spatial is not None:
                     rendered[:, spatial.pair_start : spatial.pair_start + 2] *= (
                         spatial_gains
                     )
+                for send in slot.sends:
+                    if send.gain:
+                        channels = self.effect_buses[send.bus].input_channels
+                        sends[send.bus][offset : offset + size] += (
+                            rendered[:, channels] * send.gain
+                        )
+                if slot.direct_gain != 1.0:
+                    rendered *= slot.direct_gain
                 output[offset : offset + size] += rendered
                 offset += size
-            if exhausted or voice.renderer.complete:
+            if exhausted or renderer.complete:
                 del self.voices[voice.voice_id]
                 self.controls.stop(voice.voice_id)
+        for name, bus in self.effect_buses.items():
+            bus.mix_returns(sends[name], output, start)
         return output
 
     def _crossfade_gain(
@@ -840,12 +961,25 @@ class PersistentSampler(OfflineSampler):
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"
             )
+        if definition.document.body.effect_buses or any(
+            s.direct_gain != 1.0 for s in definition.document.body.slots
+        ):
+            raise synth.EngineError(
+                "Sampler effect buses and direct gain require the offline sampler"
+            )
         if any(
             synth.has_stopped_transport(s)
             for s in [definition.document.body.settings, *definition.settings.values()]
         ):
             raise synth.EngineError(
                 "Stopped-rate transport LFOs require the offline sampler"
+            )
+        if any(
+            isinstance(s, instrument.GeneratedSampleSlot)
+            for s in definition.document.body.slots
+        ):
+            raise synth.EngineError(
+                "Generated sampler sources require the offline sampler"
             )
         super().__init__(definition, backend="native")
         if type(context_capacity) is not int or context_capacity <= 0:
@@ -1484,6 +1618,11 @@ class PersistentSampler(OfflineSampler):
                         f"Duplicate active voice: {action.voice_id}"
                     )
                 slot, sample, definition = self._voice_definition(action)
+                assert (
+                    sample is not None
+                    and isinstance(definition, sampler.PreparedSampleVoice)
+                    and action.alignment_frames is not None
+                )
                 source = self.native_sources[slot.name]
                 voice = next(
                     (i for i, value in enumerate(active[source]) if not value), None
@@ -1791,7 +1930,7 @@ def _equalizer_coefficients(
     return result
 
 
-def _layer_gain(slot: instrument.SampleSlot, action: trace.VoiceStart) -> float:
+def _layer_gain(slot: instrument.Slot, action: trace.VoiceStart) -> float:
     gain = 1.0
     for fade in slot.crossfades:
         if isinstance(fade, crossfade.ControlCrossfade):

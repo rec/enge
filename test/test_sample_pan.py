@@ -97,7 +97,9 @@ def pan_score(
 
 
 @pytest.mark.parametrize("law", ["native", "sfizz"])
-@pytest.mark.parametrize(("stereo", "pair_start"), [(False, 0), (True, 0), (False, 2)])
+@pytest.mark.parametrize(
+    ("stereo", "pair_start"), [(False, 0), (True, 0), (False, 2), (True, 2)]
+)
 def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
     tmp_path: Path, law: str, stereo: bool, pair_start: int
 ) -> None:
@@ -114,8 +116,12 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
             "aux-right",
         ]
         slot["channels"] = [
-            {"input": "mono", "output": c, "gain": 2**-0.5}
-            for c in ("aux-left", "aux-right")
+            {"input": i, "output": o, "gain": 1 if stereo else 2**-0.5}
+            for i, o in zip(
+                ("left", "right") if stereo else ("mono", "mono"),
+                ("aux-left", "aux-right"),
+                strict=True,
+            )
         ]
     for field in ("modulation", "bindings"):
         slot.pop(field, None)

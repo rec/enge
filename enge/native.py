@@ -1,7 +1,9 @@
 """Prepare exact envelope boundaries and owned buffers for the native kernel."""
 
+from collections.abc import Iterator
 from fractions import Fraction
 from functools import lru_cache
+from itertools import pairwise
 from math import ceil
 from typing import Literal
 
@@ -9,6 +11,7 @@ import numpy as np
 from envelfo.runtime import envelfo_at, resolved_envelope
 from ufor.approach import ExponentialApproach
 from ufor.envelfo import EnvelfoState, Envelope, EnvelopeState
+from ufor.envelope import segment_progress
 from ufor.oscillator import Oscillator
 from ufor.samples.processing import ChannelRoute, PanLaw
 from ufor.segments import IndefiniteSegment, Segment
@@ -195,6 +198,63 @@ def envelope_spans(
     )
 
 
+def segment_spans(
+    segment: Segment,
+    entry: float,
+    elapsed: Fraction,
+    frames: int,
+    sample_rate: int,
+) -> Iterator[tuple[int, int, float, float, float, float, float]]:
+    """Prepare moving spans for one finite segment's local phase."""
+    duration = segment.duration
+    first = max(0, ceil(-elapsed * sample_rate))
+    last = min(frames, ceil((duration - elapsed) * sample_rate))
+    if not duration or first >= last:
+        return
+    delta = segment.to - entry
+    table = segment.progress_table
+    if table is None:
+        yield (
+            first,
+            last,
+            entry,
+            delta,
+            float(elapsed / duration),
+            float(duration * sample_rate),
+            segment.curve,
+        )
+        return
+    if last - first == 1:
+        position = (elapsed + Fraction(first, sample_rate)) / duration
+        yield (
+            first,
+            last,
+            entry + delta * segment_progress(float(position), segment),
+            0,
+            0,
+            1,
+            0,
+        )
+        return
+    step = duration / (len(table) - 1)
+    for i, (a, b) in enumerate(pairwise(table)):
+        origin = elapsed - i * step
+        left = max(first, ceil(-origin * sample_rate))
+        right = min(last, ceil((step - origin) * sample_rate))
+        if left < right:
+            start = entry + delta * a
+            target = entry + delta * b
+            yield (
+                left,
+                right,
+                start,
+                target - start,
+                float(origin / step),
+                float(step * sample_rate),
+                0,
+            )
+
+
 def _spans(
     initial: float,
     segments: list[Segment | IndefiniteSegment | ExponentialApproach],
@@ -221,23 +281,23 @@ def _spans(
             first = min(frames, max(0, ceil((boundary - elapsed) * sample_rate)))
             spans.append([first + offset, offset + frames, entry, 0, 0, 1, offset, 0])
             return spans
-        end = boundary + segment.duration
-        first = max(0, ceil((boundary - elapsed) * sample_rate))
-        last = min(frames, ceil((end - elapsed) * sample_rate))
-        if segment.duration and first < last:
-            spans.append(
-                [
-                    first + offset,
-                    last + offset,
-                    entry,
-                    segment.to - entry,
-                    float((elapsed - boundary) / segment.duration),
-                    float(segment.duration * sample_rate),
-                    offset,
-                    segment.curve,
-                ]
+        spans.extend(
+            [
+                first + offset,
+                last + offset,
+                level,
+                delta,
+                origin,
+                duration,
+                offset,
+                curve,
+            ]
+            for first, last, level, delta, origin, duration, curve in segment_spans(
+                segment, entry, elapsed - boundary, frames, sample_rate
             )
-        boundary, entry = end, segment.to
+        )
+        boundary += segment.duration
+        entry = segment.to
     if silence_after:
         first = max(0, ceil((boundary - elapsed) * sample_rate))
         spans.append(

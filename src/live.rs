@@ -513,16 +513,22 @@ impl LiveRuntime {
             .map(|(law, common, slot)| {
                 let parameter_count = parameters.len() / 3;
                 let canonical_routes = match runtime.routes.nrows() {
-                    1 if self.channels > 2 => {
-                        runtime.routes.row(0).iter().enumerate().all(|(i, value)| {
-                            let unit_gain = if i / 2 == spatial_pair_start / 2 {
-                                1.0
-                            } else {
-                                0.0
-                            };
-                            *value == unit_gain
-                        })
-                    }
+                    rows @ (1 | 2) if self.channels > 2 => runtime
+                        .routes
+                        .rows()
+                        .into_iter()
+                        .enumerate()
+                        .all(|(source, row)| {
+                            row.iter().enumerate().all(|(i, value)| {
+                                let channel = i.checked_sub(spatial_pair_start);
+                                let active = if rows == 1 {
+                                    matches!(channel, Some(0 | 1))
+                                } else {
+                                    channel == Some(source)
+                                };
+                                *value == if active { 1.0 } else { 0.0 }
+                            })
+                        }),
                     1 | 2 => self.channels == 2,
                     _ => false,
                 };

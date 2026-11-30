@@ -11,9 +11,11 @@ from envelfo import runtime
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from ufor.base import Model
 from ufor.envelfo import EnvelopeState
+from ufor.oscillator import Oscillator, Waveform
 from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackMode
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
+from ufor.samples.source import GeneratedSource, SineSource
 
 from . import filters, synth
 from .synth import EngineError
@@ -21,6 +23,8 @@ from .synth import EngineError
 if TYPE_CHECKING:
     from . import _native
     from ._native import SampleBuffer, SampleTraversal
+
+_SINE = Oscillator(waveform=Waveform.sine)
 
 
 class PreparedSample(Model, frozen=True):
@@ -251,10 +255,9 @@ class SampleState(Model, frozen=True):
         )
 
 
-class PreparedSampleVoice(synth.PreparedVoiceEnvelope, frozen=True):
-    """Resolved voice settings; decoded audio stays in the prepared sample."""
+class _PreparedSamplerVoice(synth.PreparedVoiceEnvelope, frozen=True):
+    """Envelope, filtering, gain, and channel routing for one sampler voice."""
 
-    slice: Slice
     routes: list[list[float]] = Field(min_length=1)
     pitch_ratio: float = Field(default=1, gt=0)
     gain: float = 1
@@ -271,72 +274,39 @@ class PreparedSampleVoice(synth.PreparedVoiceEnvelope, frozen=True):
         return self
 
 
-class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
-    """A resumable sample voice, with the same envelope timing as the synth."""
+class PreparedSampleVoice(_PreparedSamplerVoice, frozen=True):
+    """Resolved file voice; decoded audio stays in the prepared sample."""
 
-    definition: PreparedSampleVoice
-    source: SampleState
+    slice: Slice
+
+
+class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
+    generator: GeneratedSource
+    reference_pitch_hz: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def generated_profile(self) -> Self:
+        if len(self.routes) != 1:
+            raise EngineError("Generated voices require mono routing")
+        if isinstance(self.generator, SineSource) and self.reference_pitch_hz is None:
+            raise EngineError("Generated sine requires a reference pitch")
+        return self
+
+
+class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
+    definition: _PreparedSamplerVoice
     filter_states: list[filters.FilterState] = Field(default_factory=list)
     backend: Literal["numpy", "native"] = "numpy"
     fade_at: int | None = Field(default=None, ge=0)
     fade_frames: float = Field(default=1, gt=0)
     fade_gain: float = Field(default=1, ge=0, le=1)
 
-    @classmethod
-    def start(
-        cls,
-        definition: PreparedSampleVoice,
-        sample: PreparedSample,
-        backend: Literal["numpy", "native"] = "numpy",
-        *,
-        alignment_frames: int = 0,
-        variation_frames: int = 0,
-    ) -> Self:
-        if (
-            definition.slice != sample.slice
-            or definition.sample_rate != sample.sample_rate
-        ):
-            raise EngineError("Sample voice must match its prepared source")
-        if len(definition.routes) != sample.samples.shape[1]:
-            raise EngineError("Sample routes must map every source channel")
-        return cls(
-            definition=definition,
-            source=SampleState.start(
-                sample,
-                backend=backend,
-                alignment_frames=alignment_frames,
-                variation_frames=variation_frames,
-            ),
-            backend=backend,
-            filter_states=filters.initial_states(
-                definition.filters, sample.samples.shape[1], len(definition.equalizer)
-            ),
-        )
-
     @property
     def complete(self) -> bool:
-        if (
+        return (
             self.fade_at is not None
             and self.frame_count - self.fade_at >= self.fade_frames
-        ):
-            return True
-        source = self.source
-        loop = self.definition.slice.loop
-        looping = source.looping and not (
-            loop is not None
-            and loop.mode == LoopMode.until_release
-            and self.release_frame is not None
-            and self.release_frame <= self.frame_count
-        )
-        exhausted = source.exhaustion_frame is not None or (
-            source.plays_remaining == 0
-            and not looping
-            and not source.overlap
-            and not self.definition.slice.start_frame
-            <= source.index
-            < self.definition.slice.end_frame
-        )
-        return exhausted or super().complete
+        ) or super().complete
 
     def release(self) -> bool:
         if self.complete:
@@ -371,6 +341,119 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
             )
         return count
 
+    def fade(self, seconds: float) -> None:
+        frames = seconds * self.definition.sample_rate
+        if not isfinite(frames) or frames <= 0:
+            raise EngineError("Fade duration must be finite and positive")
+        if self.complete:
+            return
+        if self.fade_at is not None:
+            self.fade_gain *= max(
+                0.0, 1 - (self.frame_count - self.fade_at) / self.fade_frames
+            )
+        self.fade_at = self.frame_count
+        self.fade_frames = frames
+
+    def _fade_curve(self, frames: int) -> np.ndarray | None:
+        if self.fade_at is None:
+            return None
+        return self.fade_gain * np.maximum(
+            0.0,
+            1
+            - (self.frame_count - self.fade_at + np.arange(frames)) / self.fade_frames,
+        )
+
+    def _process_audio(
+        self,
+        audio: np.ndarray,
+        active: int,
+        values: np.ndarray,
+        gains: np.ndarray | None,
+        equalizer_coefficients: np.ndarray | None,
+    ) -> np.ndarray:
+        amplitude = self.amplitude_samples(len(audio)) * self.definition.gain
+        if gains is not None:
+            amplitude *= gains
+        if self.definition.filter_order == FilterOrder.after_amplitude:
+            audio *= amplitude[:, None]
+        if self.definition.filters or self.definition.equalizer:
+            audio[:active], self.filter_states = filters.filter_samples(
+                self.definition.filters,
+                self.filter_states,
+                audio[:active],
+                values[:active],
+                self.definition.sample_rate,
+                backend=self.backend,
+                equalizer=self.definition.equalizer,
+                equalizer_coefficients=(
+                    None
+                    if equalizer_coefficients is None
+                    else equalizer_coefficients[:active]
+                ),
+            )
+        output = synth.route_samples(audio, self.definition.routes)
+        if self.definition.filter_order == FilterOrder.before_amplitude:
+            output *= amplitude[:, None]
+        return output
+
+
+class SampleVoiceRenderer(_SamplerVoiceRenderer):
+    """A resumable file voice backed by the prepared sample traversal."""
+
+    definition: PreparedSampleVoice
+    source: SampleState
+
+    @classmethod
+    def start(
+        cls,
+        definition: PreparedSampleVoice,
+        sample: PreparedSample,
+        backend: Literal["numpy", "native"] = "numpy",
+        *,
+        alignment_frames: int = 0,
+        variation_frames: int = 0,
+    ) -> Self:
+        if (
+            definition.slice != sample.slice
+            or definition.sample_rate != sample.sample_rate
+        ):
+            raise EngineError("Sample voice must match its prepared source")
+        if len(definition.routes) != sample.samples.shape[1]:
+            raise EngineError("Sample routes must map every source channel")
+        return cls(
+            definition=definition,
+            source=SampleState.start(
+                sample,
+                backend=backend,
+                alignment_frames=alignment_frames,
+                variation_frames=variation_frames,
+            ),
+            backend=backend,
+            filter_states=filters.initial_states(
+                definition.filters, sample.samples.shape[1], len(definition.equalizer)
+            ),
+        )
+
+    @property
+    def complete(self) -> bool:
+        source = self.source
+        loop = self.definition.slice.loop
+        looping = source.looping and not (
+            loop is not None
+            and loop.mode == LoopMode.until_release
+            and self.release_frame is not None
+            and self.release_frame <= self.frame_count
+        )
+        exhausted = source.exhaustion_frame is not None or (
+            source.plays_remaining == 0
+            and not looping
+            and not source.overlap
+            and not self.definition.slice.start_frame
+            <= source.index
+            < self.definition.slice.end_frame
+        )
+        return exhausted or super().complete
+
     def active_source_prefix(
         self, sample: PreparedSample, maximum_step: float, frames: int
     ) -> int:
@@ -398,19 +481,6 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
             time_constant = sample.end_hold_release_time_constant_seconds
             assert time_constant is not None
             self.choke_release(time_constant)
-
-    def fade(self, seconds: float) -> None:
-        frames = seconds * self.definition.sample_rate
-        if not isfinite(frames) or frames <= 0:
-            raise EngineError("Fade duration must be finite and positive")
-        if self.complete:
-            return
-        if self.fade_at is not None:
-            self.fade_gain *= max(
-                0.0, 1 - (self.frame_count - self.fade_at) / self.fade_frames
-            )
-        self.fade_at = self.frame_count
-        self.fade_frames = frames
 
     def render(
         self,
@@ -476,17 +546,7 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
         equalizer_coefficients: np.ndarray | None,
     ) -> np.ndarray:
         count = self.active_frames(frames)
-        fade = (
-            None
-            if self.fade_at is None
-            else self.fade_gain
-            * np.maximum(
-                0.0,
-                1
-                - (self.frame_count - self.fade_at + np.arange(frames))
-                / self.fade_frames,
-            )
-        )
+        fade = self._fade_curve(frames)
         values = filters.parameters(
             self.definition.filters,
             self.definition.sample_rate,
@@ -545,37 +605,92 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
                 self.release_frame,
                 end_fades=end_fades,
             )
-            amplitude = self.amplitude_samples(count) * self.definition.gain
-            if gains is not None:
-                amplitude *= gains[:count]
-            if self.definition.filter_order == FilterOrder.after_amplitude:
-                audio *= amplitude[:, None]
-            if self.definition.filters or self.definition.equalizer:
-                active = (
-                    count
-                    if self.source.exhaustion_frame is None
-                    else max(
-                        0, min(count, self.source.exhaustion_frame - self.frame_count)
-                    )
-                )
-                audio[:active], self.filter_states = filters.filter_samples(
-                    self.definition.filters,
-                    self.filter_states,
-                    audio[:active],
-                    values[:active],
-                    self.definition.sample_rate,
-                    equalizer=self.definition.equalizer,
-                    equalizer_coefficients=(
-                        None
-                        if equalizer_coefficients is None
-                        else equalizer_coefficients[:active]
-                    ),
-                )
-            output[:count] = synth.route_samples(audio, self.definition.routes)
-            if self.definition.filter_order == FilterOrder.before_amplitude:
-                output[:count] *= amplitude[:, None]
+            active = (
+                count
+                if self.source.exhaustion_frame is None
+                else max(0, min(count, self.source.exhaustion_frame - self.frame_count))
+            )
+            output[:count] = self._process_audio(
+                audio,
+                active,
+                values,
+                None if gains is None else gains[:count],
+                equalizer_coefficients,
+            )
             output[:count] *= end_fades[:, None]
         if fade is not None:
+            output *= fade[:, None]
+        self.frame_count += frames
+        return output
+
+
+class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
+    """A continuous mono source with resumable oscillator and voice state."""
+
+    definition: PreparedGeneratedVoice
+    oscillator: synth.OscillatorState
+
+    @classmethod
+    def start(
+        cls, definition: PreparedGeneratedVoice, backend: Literal["numpy", "native"]
+    ) -> Self:
+        generator = definition.generator
+        return cls(
+            definition=definition,
+            oscillator=synth.OscillatorState(
+                position=(generator.phase_cycles * definition.sample_rate)
+                % definition.sample_rate
+                if isinstance(generator, SineSource)
+                else 0
+            ),
+            backend=backend,
+            filter_states=filters.initial_states(
+                definition.filters, 1, len(definition.equalizer)
+            ),
+        )
+
+    def render(
+        self,
+        frames: int,
+        pitch_ratios: np.ndarray,
+        gains: np.ndarray,
+        filter_parameters: np.ndarray,
+        equalizer_coefficients: np.ndarray | None,
+    ) -> np.ndarray:
+        count = self.active_frames(frames)
+        output = np.zeros((frames, len(self.definition.routes[0])))
+        if count:
+            rate = self.definition.sample_rate
+            if isinstance(self.definition.generator, SineSource):
+                reference = self.definition.reference_pitch_hz
+                assert reference is not None
+                with np.errstate(over="ignore", under="ignore"):
+                    frequencies = pitch_ratios[:count] * reference
+                if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
+                    raise EngineError(
+                        "Generated sine frequencies must be positive and finite"
+                    )
+                samples, self.oscillator = synth.oscillator_samples(
+                    _SINE,
+                    self.oscillator,
+                    frequencies,
+                    rate,
+                    self.backend,
+                )
+            else:
+                samples = np.zeros(count)
+            values = filters.parameters(
+                self.definition.filters,
+                rate,
+                count,
+                filter_parameters[:count],
+                self.frame_count,
+                backend=self.backend,
+            )
+            output[:count] = self._process_audio(
+                samples[:, None], count, values, gains[:count], equalizer_coefficients
+            )
+        if (fade := self._fade_curve(frames)) is not None:
             output *= fade[:, None]
         self.frame_count += frames
         return output

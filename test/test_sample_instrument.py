@@ -12,10 +12,22 @@ from ufor import synth_trace
 from ufor.control import TempoMap, TempoPoint
 from ufor.envelfo import Envelope
 from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
-from ufor.instrument_trace import RetirementCause, TriggerRelease, VoiceRetirement
+from ufor.instrument_trace import (
+    RetirementCause,
+    TraceAction,
+    TriggerRelease,
+    VoiceRetirement,
+)
 from ufor.samples import instrument, trace
 from ufor.samples.enums import LoopMode
 from ufor.samples.playback import Loop, Playback, Slice
+from ufor.samples.processing import (
+    BiquadCoefficients,
+    FilterOrder,
+    FilterResponse,
+    ResonantFilter,
+)
+from ufor.samples.source import SineSource
 from ufor.segments import Segment
 from ufor.synth import SynthInstrument
 
@@ -200,6 +212,184 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         tmp_path / "stopped-rate-transport.wav",
         np.concatenate([first, second]),
         gain[:, None] * np.array([0.125, 0.09375]),
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("has_file", [False, True])
+def test_offline_sampler_renders_delayed_sine_and_silent_choke(
+    backend: Literal["numpy", "native"], has_file: bool, tmp_path: Path
+) -> None:
+    rate = 48000
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    file_slot = raw["body"]["slots"][0]
+    file_slot.update(
+        mapping={"lowest_key": 60, "highest_key": 60, "pitch_tracking": False},
+        channels=[{"input": "a", "output": "left", "gain": 1}],
+    )
+    if not has_file:
+        raw["assets"] = []
+        raw["body"]["slices"] = []
+        raw["body"]["slots"] = []
+    raw["body"]["settings"]["playback"] = {"direction": "backward", "mode": "one_shot"}
+    raw["body"]["slots"].extend(
+        [
+            {
+                "name": "sine",
+                "source": {"kind": "sine", "phase_cycles": 0.25},
+                "mapping": {
+                    "lowest_key": 69,
+                    "highest_key": 69,
+                    "reference_pitch_hz": 440,
+                },
+                "channels": [{"input": "mono", "output": "right", "gain": 0.25}],
+                "choke_group": "tone",
+                "playback": {"start_delay_seconds": "1/12000 s"},
+                "processing": {"tuning_cents": 1200},
+                "envelope": {
+                    "initial": 1.0,
+                    "segments": [{"duration": 0, "to": 1.0}],
+                    "release": [{"duration": "1/4800 s", "to": 0.0}],
+                },
+            },
+            {
+                "name": "mute",
+                "source": {"kind": "silence"},
+                "mapping": {
+                    "lowest_key": 62,
+                    "highest_key": 62,
+                    "pitch_tracking": False,
+                },
+                "channels": [{"input": "mono", "output": "right", "gain": 1}],
+                "chokes": [{"group": "tone", "mode": "release"}],
+            },
+        ]
+    )
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    decoded = np.tile([0.125, 0.0], (rate, 1))
+    definition = sample_instrument.prepare(
+        document, {"asset": decoded} if has_file else {}
+    )
+    with pytest.raises(
+        EngineError, match="Generated sampler sources require the offline sampler"
+    ):
+        sample_instrument.PersistentSampler(definition)
+    events: list[PerformanceEvent] = [
+        Trigger(tick=0, ordinal=0, part="main", trigger_id="file", key=60),
+        Trigger(
+            tick=100, ordinal=0, part="main", trigger_id="first", key=69, pitch_hz=550
+        ),
+        Trigger(tick=512, ordinal=0, part="main", trigger_id="mute", key=62),
+        Release(tick=600, ordinal=0, part="main", trigger_id="mute"),
+        Trigger(
+            tick=700, ordinal=0, part="main", trigger_id="second", key=69, pitch_hz=550
+        ),
+        Release(tick=900, ordinal=0, part="main", trigger_id="second"),
+    ]
+    actions: list[TraceAction] = list(
+        sample_instrument.prepare_trace(definition, events, seed=0).actions
+    )
+    split = 400
+    later = [a for a in actions if a.tick >= split]
+    renderer = sample_instrument.OfflineSampler(definition, backend)
+    first = renderer.advance([a for a in actions if a.tick < split], 0, split)
+    saved = sample_instrument.SamplerSnapshot.model_validate_json(
+        renderer.snapshot().model_dump_json()
+    )
+    tail = renderer.advance(later, split, rate)
+    restored = sample_instrument.OfflineSampler(definition, backend)
+    restored.restore(saved)
+    boundary = 801
+    replay = np.concatenate(
+        [
+            restored.advance([a for a in later if a.tick < boundary], split, boundary),
+            restored.advance([a for a in later if a.tick >= boundary], boundary, rate),
+        ]
+    )
+    np.testing.assert_allclose(tail, replay, rtol=0, atol=2e-12)
+
+    expected = np.zeros((rate, 2))
+    if has_file:
+        expected[:, 0] = 0.125
+    for onset_frame, release_frame in [(104, 512), (704, 900)]:
+        frames = np.arange(onset_frame, release_frame + 10)
+        level = np.minimum(1, (release_frame + 10 - frames) / 10)
+        expected[frames, 1] = (
+            0.25 * level * np.cos(2 * pi * (frames - onset_frame) * 1100 / rate)
+        )
+    check_audio(
+        tmp_path / "generated-and-file.wav", np.concatenate([first, replay]), expected
+    )
+
+
+def test_generated_sine_shares_sample_voice_processing_with_file(
+    backend: Literal["numpy", "native"], tmp_path: Path
+) -> None:
+    rate = 48000
+    frequency = 375
+    phase = 0.25
+    envelope = Envelope.model_validate(
+        {
+            "segments": [{"duration": "1/128 s", "to": 1.0}],
+            "release": [{"duration": "1/128 s", "to": 0.0}],
+        }
+    )
+    resonant = ResonantFilter(
+        name="low", response=FilterResponse.lowpass, cutoff_hz=1000, q=0.75
+    )
+    source = np.sin(2 * pi * (phase + np.arange(rate) * frequency / rate))[:, None]
+    span = Slice(name="tone", asset="tone", end_frame=rate)
+    prepared = sampler.PreparedSample(
+        samples=source, native_rate=rate, sample_rate=rate, slice=span
+    )
+    settings = {
+        "sample_rate": rate,
+        "envelope": envelope,
+        "gain": 0.5,
+        "filter_order": FilterOrder.after_amplitude,
+        "filters": [resonant],
+        "equalizer": [BiquadCoefficients(b0=0.7, b1=0.2, b2=0.1, a1=-0.1, a2=0.025)],
+        "routes": [[1.0, -0.5]],
+    }
+    file = sampler.SampleVoiceRenderer.start(
+        sampler.PreparedSampleVoice.model_validate(settings | {"slice": span}),
+        prepared,
+        backend,
+    )
+    generated = sampler.GeneratedVoiceRenderer.start(
+        sampler.PreparedGeneratedVoice.model_validate(
+            settings
+            | {
+                "generator": SineSource(phase_cycles=phase),
+                "reference_pitch_hz": frequency,
+            }
+        ),
+        backend,
+    )
+    split = 4000
+    gains = np.full(rate, 0.75)
+    ratios = np.ones(rate)
+    cutoff = np.column_stack([np.linspace(1000, 1800, rate), np.full(rate, 0.75)])[
+        :, None, :
+    ]
+    head = generated.render(split, ratios[:split], gains[:split], cutoff[:split], None)
+    expected_head = file.render(
+        prepared, split, gains=gains[:split], filter_parameters=cutoff[:split]
+    )
+    generated = sampler.GeneratedVoiceRenderer.model_validate_json(
+        generated.model_dump_json()
+    )
+    assert generated.release() and file.release()
+    tail = generated.render(
+        rate - split, ratios[split:], gains[split:], cutoff[split:], None
+    )
+    expected_tail = file.render(
+        prepared, rate - split, gains=gains[split:], filter_parameters=cutoff[split:]
+    )
+    check_audio(
+        tmp_path / "generated-filter.wav",
+        np.concatenate([head, tail]),
+        np.concatenate([expected_head, expected_tail]),
     )
 
 
