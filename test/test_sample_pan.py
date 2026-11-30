@@ -3,7 +3,7 @@ from typing import Literal
 
 import numpy as np
 import pytest
-from test_dynamic_synth import onset
+from test_dynamic_synth import change, onset
 from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor.samples import instrument, trace
@@ -94,6 +94,116 @@ def pan_score(
     )
     audio = np.tile([0.125, -0.0625] if stereo else [0.125], (48000, 1))
     return instrument.SampleInstrumentScore.model_validate(raw), audio
+
+
+@pytest.mark.parametrize("law", ["native", "sfizz"])
+@pytest.mark.parametrize("stereo", [False, True])
+def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
+    tmp_path: Path, law: str, stereo: bool
+) -> None:
+    document, source = pan_score(law, stereo, -0.5)
+    raw = document.model_dump(mode="json")
+    common = raw["body"]["settings"]
+    common["controls"] = {"pan-wheel": {"default": 0}, "expression": {"default": 0.5}}
+    slot = raw["body"]["slots"][0]
+    for field in ("modulation", "bindings"):
+        slot.pop(field, None)
+    slot["crossfades"] = [
+        {
+            "input": "control",
+            "control": "expression",
+            "scope": "part",
+            "start": 0,
+            "end": 1,
+            "direction": "in",
+            "curve": "linear",
+        }
+    ]
+    parameter = "stereo_balance" if stereo else "pan"
+    target = {"name": "processing", "parameter": parameter}
+    for settings in (common, raw["body"]["groups"][0]):
+        settings["modulation"] = {
+            "sources": [
+                {"name": "pan-wheel", "scope": "part", "minimum": 0, "maximum": 1}
+            ],
+            "parameters": [
+                {
+                    "target": target,
+                    "unit": "normalized",
+                    "scope": "voice",
+                    "default": -0.25,
+                    "minimum": -0.25,
+                    "maximum": 0.5,
+                }
+            ],
+            "routes": [
+                {
+                    "name": "pan-wheel",
+                    "source": "pan-wheel",
+                    "target": target,
+                    "operation": "add",
+                    "unit": "normalized",
+                    "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 0.75}],
+                }
+            ],
+        }
+        settings["bindings"] = [
+            {
+                "name": "pan-wheel",
+                "kind": "control",
+                "control": "pan-wheel",
+                "smoothing": "1/100",
+            }
+        ]
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    prepared = sample_instrument.prepare(document, {"asset": source})
+    actions = trace.prepare(
+        document.body,
+        [
+            onset(pitch=440).model_copy(update={"controls": {}}),
+            change(1000, 1, control="pan-wheel", scope="part"),
+        ],
+        seed=0,
+    ).actions
+    position = -0.5 + 1.5 * np.clip((np.arange(48000) - 1000) / 480, 0, 1)
+    if stereo and law == "native":
+        gains = np.column_stack(
+            (1 - np.maximum(position, 0), 1 + np.minimum(position, 0))
+        )
+    else:
+        angle = (position + 1) * (np.pi / 4)
+        gains = np.column_stack((np.cos(angle), np.sin(angle)))
+        if law == "sfizz":
+            gains *= 10 ** (6 / 20) / 2**0.5 if stereo else 10 ** (3 / 20)
+    expected = source * gains * 0.5
+    split = 1201
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        first = renderer.advance(actions, 0, split)
+        saved = renderer.snapshot()
+        tail = renderer.advance([], split, 48000)
+        renderer.restore(saved)
+        replay = np.concatenate(
+            [renderer.advance([], split, 1700), renderer.advance([], 1700, 48000)]
+        )
+        np.testing.assert_array_equal(tail, replay)
+        check_audio(
+            tmp_path / f"{backend}-spatial.wav", np.concatenate([first, tail]), expected
+        )
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared, voices=2)}, 48000
+    )
+    output = np.empty_like(expected)
+    engine.advance_into({"sample": actions}, [], 0, split, output[:split])
+    live_saved = engine.snapshot()
+    engine.advance_into({"sample": []}, [], split, 48000, output[split:])
+    check_audio(tmp_path / "live-spatial.wav", output, expected)
+    engine.restore(live_saved)
+    live_replay = np.empty_like(output)
+    for start in range(split, 48000, 997):
+        end = min(start + 997, 48000)
+        engine.advance_into({"sample": []}, [], start, end, live_replay[start:end])
+    np.testing.assert_array_equal(output[split:], live_replay[split:])
 
 
 PAN_GAINS = {

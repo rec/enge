@@ -21,6 +21,7 @@ use ufor::samples::crossfade::weight_at_position;
 use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
+use ufor::samples::routing::{PanLaw, pan_gains};
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
 
@@ -47,7 +48,7 @@ struct SampleRuntime {
     crossfades: Vec<(bool, bool)>,
     filter_routes: Vec<SampleFilter>,
     equalizer_routes: Vec<SampleEqualizer>,
-    // Common and slot amplitude/tuning, EQ and filter parameters, then crossfades.
+    // Common and slot amplitude/tuning, EQ, spatial and filter parameters, then crossfades.
     parameters: Vec<f64>,
     parameter_partials: Vec<f64>,
     filters: Vec<FilterBank>,
@@ -55,6 +56,7 @@ struct SampleRuntime {
     buffer: SampleBuffer,
     initial_cursor: Cursor,
     routes: Array2<f64>,
+    spatial: Option<(PanLaw, usize, usize)>,
     amplitude: Amplitude,
     amplitude_states: Vec<AmplitudeState>,
     minimum_hold_frames: f64,
@@ -388,6 +390,7 @@ impl LiveRuntime {
             buffer,
             initial_cursor: cursor,
             routes: routes.as_array().to_owned(),
+            spatial: None,
             amplitude,
             amplitude_states,
             minimum_hold_frames,
@@ -430,7 +433,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -442,6 +445,7 @@ impl LiveRuntime {
         crossfades: Vec<(bool, bool)>,
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
         equalizer: Option<Vec<SampleEqualizerInput>>,
+        spatial: Option<(&str, usize, usize)>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -452,7 +456,12 @@ impl LiveRuntime {
         };
         let eq = equalizer.unwrap_or_default();
         if self.frame != 0
-            || parameters.len() != 3 * (4 + 2 * filters.len() + 3 * eq.len() + crossfades.len())
+            || parameters.len()
+                != 3 * (4
+                    + 2 * filters.len()
+                    + 3 * eq.len()
+                    + 2 * usize::from(spatial.is_some())
+                    + crossfades.len())
             || parameters.iter().any(|v| !v.is_finite())
             || parameters
                 .chunks_exact(3)
@@ -462,6 +471,20 @@ impl LiveRuntime {
                 "Invalid live sample parameters or state",
             ));
         }
+        let spatial = spatial
+            .map(|(law, common, slot)| {
+                let parameter_count = parameters.len() / 3;
+                if self.channels != 2
+                    || !matches!(runtime.routes.nrows(), 1 | 2)
+                    || common >= parameter_count
+                    || slot >= parameter_count
+                    || common == slot
+                {
+                    return Err(PyValueError::new_err("Invalid live sample spatial targets"));
+                }
+                Ok((crate::performance::parse_pan_law(law)?, common, slot))
+            })
+            .transpose()?;
         let equalizer_routes = eq
             .into_iter()
             .map(|(band, f, g, w, json)| {
@@ -522,6 +545,7 @@ impl LiveRuntime {
             ControlBank::new(definitions, states, runtime.active.len(), context_capacity);
         runtime.route_maps[0] = maps;
         runtime.parameters = parameters;
+        runtime.spatial = spatial;
         runtime.crossfades = crossfades;
         runtime.equalizer_routes = equalizer_routes;
         runtime.filter_routes = filters
@@ -921,6 +945,7 @@ impl SourceRuntime {
             }
             (Self::Sample(runtime), SourceSnapshot::Sample(state)) => {
                 if runtime.routes != state.routes
+                    || runtime.spatial != state.spatial
                     || runtime.initial_cursor != state.initial_cursor
                     || runtime.controls.control_definitions != state.controls.control_definitions
                     || runtime.controls.context_kinds.len() != state.controls.context_kinds.len()
@@ -1105,7 +1130,10 @@ impl SampleRuntime {
                 for index in 0..self.crossfades.len() {
                     let position = self.parameter(
                         voice,
-                        4 + 2 * self.filter_routes.len() + 3 * self.equalizer_routes.len() + index,
+                        4 + 2 * self.filter_routes.len()
+                            + 3 * self.equalizer_routes.len()
+                            + 2 * usize::from(self.spatial.is_some())
+                            + index,
                         frame,
                     )?;
                     let (inward, equal_power) = self.crossfades[index];
@@ -1190,6 +1218,17 @@ impl SampleRuntime {
                     } else {
                         amplitude
                     };
+                let spatial_gains = if let Some((law, common, slot)) = self.spatial {
+                    let position = self.parameter(voice, common, frame)?
+                        + self.parameter(voice, slot, frame)?;
+                    Some(
+                        pan_gains(position, law, self.source_values.len() == 2).map_err(|_| {
+                            NativeError::Message("Live sample pan position is outside its domain")
+                        })?,
+                    )
+                } else {
+                    None
+                };
                 for channel in 0..channels {
                     let mixed = self
                         .source_values
@@ -1197,7 +1236,8 @@ impl SampleRuntime {
                         .enumerate()
                         .map(|(source, value)| value * self.routes[[source, channel]])
                         .sum::<f64>();
-                    output[[offset, channel]] += mixed * output_gain;
+                    let pan_gain = spatial_gains.map_or(1.0, |gains| gains[channel]);
+                    output[[offset, channel]] += (mixed * output_gain) * pan_gain;
                 }
                 self.cursors[voice]
                     .advance(step, source_frame + 1)

@@ -46,6 +46,7 @@ class PreparedSampler(Model, frozen=True):
     samples: dict[str, sampler.PreparedSample]
     settings: dict[str, processing.SoundSettings]
     routes: dict[str, list[list[float]]]
+    spatial_targets: dict[str, str] = Field(default_factory=dict)
     equalizer: dict[str, list[processing.BiquadCoefficients]]
     audio_digests: dict[str, str]
     slot_playback: dict[str, _native.PreparedSlotPlayback] = Field(exclude=True)
@@ -200,6 +201,7 @@ def prepare(
     settings: dict[str, processing.SoundSettings] = {}
     authored_slot_settings: dict[str, processing.SoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
+    spatial_targets: dict[str, str] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
     resolved_slots = _resolve_slots(prepared_slots)
     for slot in score.body.slots:
@@ -210,6 +212,17 @@ def prepare(
         _validate_settings(settings[slot.name])
         selection = slices[slot.slice]
         routes[slot.name], bands = prepared_slots.mix(slot.name)
+        stereo = decoded[selection.asset].shape[1] == 2
+        spatial_target = "stereo_balance" if stereo else "pan"
+        if any(
+            r.target.name == "processing" and r.target.parameter == spatial_target
+            for s in (score.body.settings, settings[slot.name])
+            for r in s.modulation.routes
+        ):
+            spatial_targets[slot.name] = spatial_target
+            # uFor validates the canonical layout for a spatial target. Use
+            # unit routing here and apply the resolved pan law once per frame.
+            routes[slot.name] = [[1.0, 0.0], [0.0, 1.0]] if stereo else [[1.0, 1.0]]
         equalizer[slot.name] = [
             processing.BiquadCoefficients(b0=b0, b1=b1, b2=b2, a1=a1, a2=a2)
             for b0, b1, b2, a1, a2 in bands
@@ -238,6 +251,7 @@ def prepare(
         samples=samples,
         settings=settings,
         routes=routes,
+        spatial_targets=spatial_targets,
         equalizer=equalizer,
         audio_digests=digests,
         slot_playback=slot_playback,
@@ -618,6 +632,7 @@ class OfflineSampler:
             count = voice.renderer.active_frames(frames)
             common = self.common_settings
             settings = self.slot_settings[voice.template]
+            spatial = self.definition.spatial_targets.get(voice.template)
             sample = self.definition.samples[voice.template]
             pitch_ratio = voice.renderer.definition.pitch_ratio
             if self.backend == "native":
@@ -689,7 +704,17 @@ class OfflineSampler:
                         size,
                     )
                     ratios = pitch_ratio * np.exp2((tuning + slot_tuning) / 1200)
-                output[offset : offset + size] += voice.renderer.render(
+                if spatial is not None:
+                    target = ("processing", spatial)
+                    positions = common_values.get(
+                        target, getattr(common.processing, spatial)
+                    ) + slot_values.get(target, getattr(settings.processing, spatial))
+                    spatial_gains = _native.sample_pan_gains(
+                        np.broadcast_to(positions, (size,)),
+                        self.definition.document.body.pan_law,
+                        spatial == "stereo_balance",
+                    )
+                rendered = voice.renderer.render(
                     sample,
                     size,
                     ratios,
@@ -699,6 +724,9 @@ class OfflineSampler:
                     np.concatenate((slot_filters, common_filters), axis=1),
                     equalizer,
                 )
+                if spatial is not None:
+                    rendered *= spatial_gains
+                output[offset : offset + size] += rendered
                 offset += size
             if exhausted or voice.renderer.complete:
                 del self.voices[voice.voice_id]
@@ -869,6 +897,8 @@ class PersistentSampler(OfflineSampler):
             parameters = [0.0] * 12
             filter_groups: list[list[tuple[int, int, int, bool, float, float]]] = []
             equalizer_routes: list[tuple[int, int, int, int, str]] = []
+            spatial = self.definition.spatial_targets.get(slot.name)
+            spatial_indices: list[int] = []
             maps = []
             names = []
             scopes = []
@@ -904,6 +934,10 @@ class PersistentSampler(OfflineSampler):
                             band.model_dump_json(),
                         )
                     )
+                additional_targets = eq_targets.copy()
+                if spatial is not None:
+                    spatial_indices.append(len(parameters) // 3 + len(eq_targets))
+                    additional_targets.append(("processing", spatial))
                 authored = (
                     self.definition.authored_settings
                     if group == 0
@@ -916,7 +950,7 @@ class PersistentSampler(OfflineSampler):
                     patch_binding_order=[b.name for b in template.bindings]
                     if authored is not None
                     else None,
-                    additional_targets=eq_targets,
+                    additional_targets=additional_targets,
                 )
                 controls = prepared[0]
                 filter_offset = len(parameters) // 3
@@ -948,8 +982,8 @@ class PersistentSampler(OfflineSampler):
                 filter_groups.append(
                     [
                         (
-                            filter_offset + len(eq_targets) + 2 * i,
-                            filter_offset + len(eq_targets) + 2 * i + 1,
+                            filter_offset + len(additional_targets) + 2 * i,
+                            filter_offset + len(additional_targets) + 2 * i + 1,
                             int(stages),
                             bool(boundary),
                             float(minimum),
@@ -1012,6 +1046,15 @@ class PersistentSampler(OfflineSampler):
                 fades,
                 [f for g in reversed(filter_groups) for f in g],
                 sorted(equalizer_routes),
+                spatial=(
+                    (
+                        self.definition.document.body.pan_law,
+                        spatial_indices[0],
+                        spatial_indices[1],
+                    )
+                    if spatial is not None
+                    else None
+                ),
             )
             self.native_controls[source] = NativeSampleControls(
                 names=names, scopes=scopes, events=events
@@ -1548,6 +1591,8 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             (p.target.name, p.target.parameter)
             for p in settings.modulation.parameters
             if p.target.name.startswith("eq-")
+            or p.target.name == "processing"
+            and p.target.parameter in ("pan", "stereo_balance")
         ),
     )
 

@@ -202,6 +202,8 @@ class LiveRuntime:
         crossfades: list[tuple[bool, bool]],
         filters: list[tuple[int, int, int, bool, float, float]],
         equalizer: list[tuple[int, int, int, int, str]] | None = None,
+        *,
+        spatial: tuple[str, int, int] | None = None,
     ) -> None: ...
     def set_sample_generators(
         self,
@@ -518,6 +520,7 @@ class PreparedSampleSlots:
     def playback(self, slot: str) -> PreparedSlotPlayback: ...
     def mix(self, slot: str) -> tuple[list[list[float]], list[list[float]]]: ...
 
+def sample_pan_gains(positions: np.ndarray, law: str, stereo: bool) -> np.ndarray: ...
 def prepare_channel_routes(
     inputs: list[str],
     outputs: list[str],
