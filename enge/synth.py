@@ -98,6 +98,7 @@ class ControlContext(Model, frozen=True):
     voice_id: str | None = None
     ramps: list[ControlRamp]
     velocity: float | None = Field(default=None, strict=True, ge=0, le=1)
+    key: int | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
 
 
 class LFOSource(Model, frozen=True):
@@ -884,6 +885,7 @@ class ControlRenderer:
         values: dict[str, float],
         *,
         velocity: float | None = None,
+        key: int | None = None,
     ) -> int:
         ramps: list[ControlRamp] = []
         for source_scope, name, smoothing in self.control_sources:
@@ -908,6 +910,7 @@ class ControlRenderer:
                 trigger_id=trigger_id,
                 ramps=ramps,
                 velocity=velocity,
+                key=key,
             )
         )
         return len(self.contexts) - 1
@@ -1036,41 +1039,60 @@ class ControlRenderer:
                 action.tick,
                 action.controls,
                 velocity=action.velocity,
+                key=action.key,
             )
-        elif isinstance(action, instrument_trace.ControlObservation):
+        elif isinstance(
+            action,
+            (
+                instrument_trace.ControlObservation,
+                instrument_trace.KeyPressureObservation,
+            ),
+        ):
             if action.control not in self.declarations:
                 raise EngineError(f"Unknown control: {action.control}")
             declaration = self.declarations[action.control]
             declaration.validate_value(action.value)
-            context_id = self.context(action.scope, action.part, action.trigger_id)
-            if context_id is None:
-                if action.scope == "trigger":
-                    return True
-                context_id = self.new_context(
-                    action.scope, action.part, action.trigger_id, 0, {}
-                )
-            context = self.contexts[context_id]
+            if isinstance(action, instrument_trace.KeyPressureObservation):
+                context_ids = [
+                    i
+                    for i, context in enumerate(self.contexts)
+                    if (context.part, context.key) == (action.part, action.key)
+                ]
+            else:
+                context_id = self.context(action.scope, action.part, action.trigger_id)
+                if context_id is None:
+                    if action.scope == "trigger":
+                        return True
+                    context_id = self.new_context(
+                        action.scope, action.part, action.trigger_id, 0, {}
+                    )
+                context_ids = [context_id]
             event = controls.ControlValueEvent(
                 at=Fraction(action.tick, self.sample_rate),
                 ordinal=action.ordinal,
                 value=action.value,
             )
-            self.contexts[context_id] = context.model_copy(
-                update={
-                    "ramps": [
-                        r.model_copy(
-                            update={
-                                "state": control.control_event(
-                                    declaration, r.state, event, backend=self.backend
-                                )
-                            }
-                        )
-                        if r.control == action.control
-                        else r
-                        for r in context.ramps
-                    ]
-                }
-            )
+            for context_id in context_ids:
+                context = self.contexts[context_id]
+                self.contexts[context_id] = context.model_copy(
+                    update={
+                        "ramps": [
+                            r.model_copy(
+                                update={
+                                    "state": control.control_event(
+                                        declaration,
+                                        r.state,
+                                        event,
+                                        backend=self.backend,
+                                    )
+                                }
+                            )
+                            if r.control == action.control
+                            else r
+                            for r in context.ramps
+                        ]
+                    }
+                )
         else:
             return False
         return True

@@ -93,6 +93,7 @@ class NativeSampleContext(Model, frozen=True):
     index: int
     part: str
     trigger_id: str | None
+    key: int | None = Field(default=None, strict=True, exclude_if=lambda v: v is None)
 
 
 class NativeSampleControls(Model, frozen=True):
@@ -1133,6 +1134,7 @@ class PersistentSampler(OfflineSampler):
                         contexts[source],
                         encoded[source],
                         offset,
+                        key=action.key,
                     )
                     for index, (name, scope) in enumerate(
                         zip(controls.names, controls.scopes, strict=True)
@@ -1142,50 +1144,71 @@ class PersistentSampler(OfflineSampler):
                                 [offset, 10, context, index, action.controls[name], 0]
                             )
                 continue
-            if isinstance(action, instrument_trace.ControlObservation):
+            if isinstance(
+                action,
+                (
+                    instrument_trace.ControlObservation,
+                    instrument_trace.KeyPressureObservation,
+                ),
+            ):
                 declaration = self.definition.document.body.settings.controls.get(
                     action.control
                 )
                 if declaration is None:
                     raise synth.EngineError(f"Unknown control: {action.control}")
                 declaration.validate_value(action.value)
+                scope = (
+                    "trigger"
+                    if isinstance(action, instrument_trace.KeyPressureObservation)
+                    else action.scope
+                )
                 for source, controls in self.native_controls.items():
                     indices = [
                         i
                         for i, (n, s) in enumerate(
                             zip(controls.names, controls.scopes, strict=True)
                         )
-                        if (n, s) == (action.control, action.scope)
+                        if (n, s) == (action.control, scope)
                     ]
                     if not indices:
                         continue
-                    context = -1
-                    if action.scope == "part":
+                    if isinstance(action, instrument_trace.KeyPressureObservation):
+                        targets = [
+                            c.index
+                            for c in self.native_contexts
+                            if (c.source, c.part, c.key)
+                            == (source, action.part, action.key)
+                        ]
+                    elif action.scope == "part":
                         assert action.part is not None
-                        context = self._native_context(
-                            source,
-                            action.part,
-                            None,
-                            contexts[source],
-                            encoded[source],
-                            offset,
-                        )
+                        targets = [
+                            self._native_context(
+                                source,
+                                action.part,
+                                None,
+                                contexts[source],
+                                encoded[source],
+                                offset,
+                            )
+                        ]
                     elif action.scope == "trigger":
                         context = next(
                             (
                                 c.index
-                                for c in self.native_contexts
+                                for c in reversed(self.native_contexts)
                                 if (c.source, c.part, c.trigger_id)
                                 == (source, action.part, action.trigger_id)
                             ),
-                            -1,
+                            None,
                         )
-                        if context == -1:
-                            continue
-                    for index in indices:
-                        encoded[source].append(
-                            [offset, 7, index, action.value, context, 0]
-                        )
+                        targets = [] if context is None else [context]
+                    else:
+                        targets = [-1]
+                    for context in targets:
+                        for index in indices:
+                            encoded[source].append(
+                                [offset, 7, index, action.value, context, 0]
+                            )
                 continue
             if isinstance(action, instrument_trace.LFOObservation):
                 found = False
@@ -1361,7 +1384,7 @@ class PersistentSampler(OfflineSampler):
                 trigger_context = next(
                     (
                         c.index
-                        for c in self.native_contexts
+                        for c in reversed(self.native_contexts)
                         if "trigger" in scopes
                         and (c.source, c.part, c.trigger_id)
                         == (source, action.part, action.trigger_id)
@@ -1464,11 +1487,13 @@ class PersistentSampler(OfflineSampler):
         used: list[bool],
         rows: list[list[float]],
         offset: int,
+        *,
+        key: int | None = None,
     ) -> int:
         previous = next(
             (
                 c
-                for c in self.native_contexts
+                for c in reversed(self.native_contexts)
                 if (c.source, c.part, c.trigger_id) == (source, part, trigger_id)
             ),
             None,
@@ -1479,11 +1504,11 @@ class PersistentSampler(OfflineSampler):
         if index is None:
             raise synth.EngineError("Persistent sampler context capacity exceeded")
         used[index] = True
-        if previous is not None:
+        if previous is not None and previous.key is None:
             self.native_contexts.remove(previous)
         self.native_contexts.append(
             NativeSampleContext(
-                source=source, index=index, part=part, trigger_id=trigger_id
+                source=source, index=index, part=part, trigger_id=trigger_id, key=key
             )
         )
         rows.append([offset, 9, index, 1 if trigger_id is None else 2, 0, 0])
