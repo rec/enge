@@ -1345,6 +1345,7 @@ impl SynthRuntime {
             &self.route_maps,
             &mut self.parameter_partials,
             &mut partial_count,
+            &[],
         )?;
         let definition = &self.parameter_definitions[parameter * 3..parameter * 3 + 3];
         let addition = sum_partials(&self.parameter_partials[..partial_count])?;

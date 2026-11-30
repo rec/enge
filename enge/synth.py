@@ -843,9 +843,21 @@ class ControlRenderer:
         self.settings = settings
         self.audio_modulation: dict[int, modulation.Modulation] = {}
         self.lfo_modulation: dict[int, modulation.Modulation] = {}
+        self.route_depth_sources: dict[int, list[tuple[str, str, tuple[str, str]]]] = {}
         for setting in settings:
             definition = setting.modulation
-            if not any(p.target.is_lfo_parameter() for p in definition.parameters):
+            depths = {
+                name: (p.target.name, p.target.parameter)
+                for p in definition.parameters
+                if (name := processing.route_depth_name(p.target)) is not None
+            }
+            staged = {
+                p.target
+                for p in definition.parameters
+                if p.target.is_lfo_parameter()
+                or processing.route_depth_name(p.target) is not None
+            }
+            if not staged:
                 self.audio_modulation[id(setting)] = definition
                 continue
             for is_lfo, programs in (
@@ -857,15 +869,42 @@ class ControlRenderer:
                         "parameters": [
                             p
                             for p in definition.parameters
-                            if p.target.is_lfo_parameter() == is_lfo
+                            if (p.target in staged) == is_lfo
                         ],
                         "routes": [
                             r
                             for r in definition.routes
-                            if r.target.is_lfo_parameter() == is_lfo
+                            if (r.target in staged) == is_lfo
                         ],
                     }
                 )
+            if depths:
+                audio = self.audio_modulation[id(setting)]
+                declared = {s.name: s for s in audio.sources}
+                sources = list(audio.sources)
+                routes = []
+                resolved = []
+                next_alias = 0
+                for route in audio.routes:
+                    if (target := depths.get(route.name)) is None:
+                        routes.append(route)
+                        continue
+                    # Give each scaled route its own evaluation input. The
+                    # graph and its oscillator still have one source.
+                    alias = f"route-depth-source-{next_alias}"
+                    while alias in declared:
+                        next_alias += 1
+                        alias = f"route-depth-source-{next_alias}"
+                    next_alias += 1
+                    sources.append(
+                        declared[route.source].model_copy(update={"name": alias})
+                    )
+                    routes.append(route.model_copy(update={"source": alias}))
+                    resolved.append((route.source, alias, target))
+                self.audio_modulation[id(setting)] = audio.model_copy(
+                    update={"routes": routes, "sources": sources}
+                )
+                self.route_depth_sources[id(setting)] = resolved
         self.native_modulation = (
             {
                 id(p): _native.PreparedModulation(p.model_dump_json())
@@ -1439,6 +1478,11 @@ class ControlRenderer:
             else {}
         )
         signals.update(self._graph_values(settings, sources, start, frames, lfo_values))
+        for source, alias, target in self.route_depth_sources.get(id(settings), []):
+            signal = signals[source]
+            signals[alias] = np.column_stack(
+                (signal[:, 0] * lfo_values[target], signal[:, 1])
+            )
         audio = self.audio_modulation[id(settings)]
         output = control.modulation_samples(
             audio,
@@ -2916,6 +2960,7 @@ PersistentModulation = tuple[
     dict[int, str],
     _native.PatchDeclarations,
     tuple[list[int], list[int], list[int]],
+    list[tuple[int, int]],
 ]
 
 

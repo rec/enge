@@ -421,6 +421,7 @@ impl GeneratorBank {
         maps: &[Vec<Mapping>],
         partials: &mut [f64],
         count: &mut usize,
+        route_depths: &[f64],
     ) -> NativeResult<f64> {
         for (source, definition) in self.lfo_definitions.iter().enumerate() {
             if definition.parameter != parameter {
@@ -433,7 +434,8 @@ impl GeneratorBank {
                     let (value, weight) = self.lfo_signal(voice, source, frame, controls)?;
                     (definition.intercept + definition.slope * value, weight)
                 };
-            let amount = mapped(maps, 1, source, signal)?;
+            let scale = route_depths.get(source).copied().unwrap_or(1.0);
+            let amount = mapped(maps, 1, source, signal * scale)?;
             if definition.operation == 0 {
                 add_partial(partials, count, weight * amount)?;
             } else {

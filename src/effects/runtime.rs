@@ -1360,6 +1360,7 @@ impl EffectRuntime {
                         &generators.maps,
                         &mut generators.partials,
                         &mut count,
+                        &[],
                     )?;
                     self.controls.signals[*route] = if self.controls.definitions.1[*route].2 == 0 {
                         sum_partials(&generators.partials[..count])?

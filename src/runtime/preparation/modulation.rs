@@ -18,7 +18,7 @@ use ufor::identifier::Identifier;
 use ufor::modulation::{Interpolation, Operation, SourceScope, Target};
 use ufor::samples::processing::{
     Binding, EventKind, FilterBoundary, GeneratorBinding, ReleaseTiming, SoundSettings,
-    TargetResolution,
+    TargetResolution, route_depth_name,
 };
 use ufor::voice_start::envelfo_stream_key;
 
@@ -302,6 +302,12 @@ pub(crate) fn prepare_modulation(
         .iter()
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
+    let route_depths: BTreeMap<_, _> = declarations
+        .modulation
+        .parameters()
+        .iter()
+        .filter_map(|p| route_depth_name(p.target()).map(|name| (name, indices[p.target()])))
+        .collect();
     let mut prepared = Prepared::new(declarations.records + metadata, limits);
     for route in routes {
         let source = sources
@@ -402,6 +408,11 @@ pub(crate) fn prepare_modulation(
                     operation,
                     true,
                 )? {
+                    if let (1, Some(&parameter)) = (kind, route_depths.get(route.name().as_str())) {
+                        prepared
+                            .lfo_route_depths
+                            .push((prepared.lfos.len() - 1, parameter));
+                    }
                     prepared.maps[kind].push(mapping);
                 }
             }
@@ -569,6 +580,7 @@ struct Prepared {
     lfo_documents: Vec<Identifier>,
     lfo_sources: SourceMap,
     voice_lfo_sources: SourceMap,
+    lfo_route_depths: Vec<(usize, usize)>,
     envelopes: Vec<Identifier>,
     envelope_parameters: Vec<super::EnvelopeRoute>,
     named_sources: SourceMap,
@@ -596,6 +608,7 @@ impl Prepared {
             lfo_documents: Vec::new(),
             lfo_sources: SourceMap::default(),
             voice_lfo_sources: SourceMap::default(),
+            lfo_route_depths: Vec::new(),
             envelopes: Vec::new(),
             envelope_parameters: Vec::new(),
             named_sources: SourceMap::default(),
@@ -757,7 +770,7 @@ impl Prepared {
             .collect::<PyResult<BTreeMap<_, _>>>()?;
         let definition = |name: Identifier| generators[&name].clone_ref(py);
 
-        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(22);
+        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(23);
         macro_rules! field {
             ($value:expr) => {
                 fields.push($value.into_pyobject(py)?.into_any().unbind());
@@ -820,6 +833,7 @@ impl Prepared {
         field!(self.event_bindings);
         field!(Py::new(py, patches)?);
         field!((lfo_owners, envelope_owners, stage_owners));
+        field!(self.lfo_route_depths);
         Ok(PyTuple::new(py, fields)?.unbind())
     }
 }

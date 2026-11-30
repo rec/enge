@@ -193,3 +193,179 @@ def test_live_lfo_modulation_preserves_phase_and_onset_through_restore(
             0.15,
         ]
     check_audio(tmp_path / f"live-lfo-{location}-{backend}.wav", actual, expected)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
+@pytest.mark.parametrize("location", ["instrument", "slot"])
+def test_shared_lfo_applies_independent_pitch_and_volume_depths(
+    tmp_path: Path, backend: Literal["numpy", "native", "live"], location: str
+) -> None:
+    rate = 48_000
+    raw = sample_score(frames=2 * rate).model_dump(mode="json")
+    body = raw["body"]
+    body["settings"]["controls"] = {"pitch": {}, "volume": {}}
+    settings = body["settings"] if location == "instrument" else body["slots"][0]
+    pitch = {"name": "processing", "parameter": "tuning_cents"}
+    amplitude = {"name": "processing", "parameter": "amplitude"}
+    pitch_depth = {"name": "route-pitch", "parameter": "depth"}
+    volume_depth = {"name": "route-volume", "parameter": "depth"}
+    settings.update(
+        envelfos={
+            "motion": {
+                "kind": "lfo",
+                "scope": "voice",
+                "shape": "triangle",
+                "rate": 240,
+                "phase": "1/8",
+                "fade_in": "1/200 s",
+            }
+        },
+        bindings=[
+            {
+                "kind": "control",
+                "name": name,
+                "control": name,
+                "smoothing": smoothing,
+            }
+            for name, smoothing in (("pitch", "1/6000 s"), ("volume", "1/12000 s"))
+        ]
+        + [{"kind": "envelfo", "name": "motion", "reference": "motion"}],
+        modulation={
+            "sources": [
+                {"name": "pitch", "scope": "part", "minimum": 0, "maximum": 1},
+                {"name": "volume", "scope": "part", "minimum": 0, "maximum": 1},
+                {"name": "motion", "scope": "voice", "minimum": -1, "maximum": 1},
+            ],
+            "parameters": [
+                {
+                    "target": target,
+                    "unit": unit,
+                    "scope": "voice",
+                    "minimum": minimum,
+                    "maximum": maximum,
+                    "default": default,
+                }
+                for target, unit, minimum, maximum, default in (
+                    (pitch, "cents", -150, 150, 0),
+                    (amplitude, "ratio", 0, 2, 1),
+                    (pitch_depth, "ratio", -0.5, 0.5, -0.5),
+                    (volume_depth, "ratio", 0, 1, 0),
+                )
+            ],
+            "routes": [
+                {
+                    "name": name,
+                    "source": source,
+                    "target": target,
+                    "unit": unit,
+                    "operation": operation,
+                    "interpolation": interpolation,
+                    "points": [{"input": x, "amount": y} for x, y in points],
+                }
+                for name, source, target, unit, operation, interpolation, points in (
+                    (
+                        "pitch",
+                        "motion",
+                        pitch,
+                        "cents",
+                        "add",
+                        "linear",
+                        [(-1, -150), (1, 150)],
+                    ),
+                    (
+                        "volume",
+                        "motion",
+                        amplitude,
+                        "ratio",
+                        "multiply",
+                        "exponential",
+                        [(-1, 10 ** (-6 / 20)), (1, 10 ** (6 / 20))],
+                    ),
+                    (
+                        "pitch-control",
+                        "pitch",
+                        pitch_depth,
+                        "ratio",
+                        "add",
+                        "linear",
+                        [(0, 0), (1, 1)],
+                    ),
+                    (
+                        "volume-control",
+                        "volume",
+                        volume_depth,
+                        "ratio",
+                        "add",
+                        "linear",
+                        [(0, 0), (1, 1)],
+                    ),
+                )
+            ],
+        },
+    )
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    frames = np.arange(2 * rate)
+    decoded = np.column_stack((0.125 + frames / (4 * rate), np.full(2 * rate, 0.125)))
+    prepared = sample_instrument.prepare(document, {"asset": decoded})
+    actions = sample_instrument.prepare_trace(
+        prepared,
+        [
+            onset(pitch=440).model_copy(update={"controls": {}}),
+            change(73, 1, "pitch", scope="part"),
+            change(201, 1, "volume", scope="part"),
+            change(391, 0, "pitch", scope="part"),
+            change(507, 0, "volume", scope="part"),
+        ],
+        seed=0,
+    ).actions
+    actual = np.empty((rate, 2))
+    replay = np.empty_like(actual)
+    if backend == "live":
+        engine = live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared)}, 8192
+        )
+
+        def render(output: np.ndarray, start: int, end: int) -> None:
+            selected = [a for a in actions if start <= a.tick < end]
+            engine.advance_into({"sample": selected}, [], start, end, output[start:end])
+
+        snapshot, restore = engine.snapshot, engine.restore
+    else:
+        sampler = sample_instrument.OfflineSampler(prepared, backend)
+
+        def render(output: np.ndarray, start: int, end: int) -> None:
+            selected = [a for a in actions if start <= a.tick < end]
+            output[start:end] = sampler.advance(selected, start, end)
+
+        def snapshot() -> sample_instrument.SamplerSnapshot:
+            return sample_instrument.SamplerSnapshot.model_validate_json(
+                sampler.snapshot().model_dump_json()
+            )
+
+        restore = sampler.restore
+
+    split = 203
+    render(actual, 0, split)
+    saved = snapshot()
+    for start, end in pairwise([split, *range(4096, rate, 4096), rate]):
+        render(actual, start, end)
+    restore(saved)
+    render(replay, split, 1024)
+    np.testing.assert_allclose(
+        replay[split:1024], actual[split:1024], rtol=0, atol=2e-12
+    )
+
+    frame = frames[:rate]
+    phase = (0.125 + frame / 200) % 1
+    wave = 1 - 4 * np.abs(phase - 0.5)
+    weight = np.minimum(frame / 240, 1)
+    pitch_scale = (
+        np.clip((frame - 73) / 8, 0, 1) - np.clip((frame - 391) / 8, 0, 1) - 0.5
+    )
+    volume_scale = np.clip((frame - 201) / 4, 0, 1) - np.clip((frame - 507) / 4, 0, 1)
+    steps = np.exp2(150 * wave * pitch_scale * weight / 1200)
+    positions = np.r_[0, np.cumsum(steps[:-1])]
+    signal = 0.125 + positions / (4 * rate)
+    gain = 1 + weight * (np.power(10, 6 * wave * volume_scale / 20) - 1)
+    expected = gain[:, None] * np.column_stack((signal, 0.25 * signal + 0.125))
+    check_audio(tmp_path / f"route-depth-{location}-{backend}.wav", actual, expected)

@@ -44,6 +44,8 @@ struct SampleRuntime {
     controls: ControlBank,
     route_maps: Vec<Vec<Mapping>>,
     generators: Option<GeneratorBank>,
+    route_depth_parameters: Vec<(usize, usize)>,
+    route_depth_scales: Vec<f64>,
     generator_active: Vec<bool>,
     crossfades: Vec<(bool, bool)>,
     filter_routes: Vec<SampleFilter>,
@@ -381,6 +383,8 @@ impl LiveRuntime {
             controls: ControlBank::new(Vec::new(), Vec::new(), voices, 0),
             route_maps: vec![Vec::new(); 5],
             generators: None,
+            route_depth_parameters: Vec::new(),
+            route_depth_scales: Vec::new(),
             generator_active: vec![false; voices],
             crossfades: Vec::new(),
             filter_routes: Vec::new(),
@@ -579,13 +583,14 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::type_complexity)]
-    #[pyo3(signature = (source, generators, maps, lfo_parameters=None))]
+    #[pyo3(signature = (source, generators, maps, lfo_parameters=None, route_depth_parameters=None))]
     fn set_sample_generators(
         &mut self,
         source: usize,
         generators: &GeneratorBank,
         maps: Vec<Vec<(usize, Vec<(f64, f64)>)>>,
         lfo_parameters: Option<Vec<(usize, Option<usize>, Option<usize>)>>,
+        route_depth_parameters: Option<Vec<(usize, usize)>>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -609,6 +614,19 @@ impl LiveRuntime {
             .enumerate()
             .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
             .collect::<PyResult<Vec<_>>>()?;
+        let route_count = maps[0].len();
+        let route_depth_parameters = route_depth_parameters.unwrap_or_default();
+        let mut used = vec![false; route_count];
+        for &(route, parameter) in &route_depth_parameters {
+            if route >= used.len()
+                || std::mem::replace(&mut used[route], true)
+                || parameter >= generators.parameter_count
+                || runtime.parameters[3 * parameter + 1] < -1.0
+                || runtime.parameters[3 * parameter + 2] > 1.0
+            {
+                return Err(PyValueError::new_err("Invalid live sample route depth"));
+            }
+        }
         let mut generators = generators.clone();
         generators.prepare_audio_lfos(lfo_parameters.unwrap_or_default())?;
         generators.prepare_patch(0)?;
@@ -618,6 +636,12 @@ impl LiveRuntime {
         runtime
             .parameter_partials
             .resize(runtime.route_maps.iter().map(Vec::len).sum(), 0.0);
+        runtime.route_depth_scales = if route_depth_parameters.is_empty() {
+            Vec::new()
+        } else {
+            vec![1.0; route_count]
+        };
+        runtime.route_depth_parameters = route_depth_parameters;
         runtime.generators = Some(generators);
         Ok(())
     }
@@ -963,6 +987,7 @@ impl SourceRuntime {
                     || runtime.controls.control_definitions != state.controls.control_definitions
                     || runtime.controls.context_kinds.len() != state.controls.context_kinds.len()
                     || runtime.route_maps != state.route_maps
+                    || runtime.route_depth_parameters != state.route_depth_parameters
                     || match (&runtime.generators, &state.generators) {
                         (Some(a), Some(b)) => !a.same_definition(b),
                         (None, None) => false,
@@ -1043,10 +1068,15 @@ impl SampleRuntime {
                 &self.route_maps,
                 &mut self.parameter_partials,
                 &mut count,
+                &self.route_depth_scales,
             )?
         } else {
             product
         };
+        self.parameter_value(parameter, count, product)
+    }
+
+    fn parameter_value(&self, parameter: usize, count: usize, product: f64) -> NativeResult<f64> {
         let domain = &self.parameters[parameter * 3..parameter * 3 + 3];
         let value = (domain[0] + sum_partials(&self.parameter_partials[..count])?) * product;
         if !value.is_finite() || value < domain[1] || value > domain[2] {
@@ -1055,6 +1085,21 @@ impl SampleRuntime {
             ));
         }
         Ok(value)
+    }
+
+    fn observe_route_depths(&mut self, voice: usize) -> NativeResult<()> {
+        for &(route, parameter) in &self.route_depth_parameters {
+            let mut count = 0;
+            let product = self.controls.contributions(
+                voice,
+                parameter,
+                &self.route_maps[0],
+                &mut self.parameter_partials,
+                &mut count,
+            )?;
+            self.route_depth_scales[route] = self.parameter_value(parameter, count, product)?;
+        }
+        Ok(())
     }
 
     fn observe_audio_lfos(&mut self, voice: usize, frame: usize) -> NativeResult<()> {
@@ -1188,6 +1233,7 @@ impl SampleRuntime {
                     continue;
                 }
                 self.observe_audio_lfos(voice, frame)?;
+                self.observe_route_depths(voice)?;
                 let mut level = value.value
                     * self.parameter(voice, 0, frame)?
                     * self.parameter(voice, 2, frame)?;

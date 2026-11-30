@@ -935,6 +935,7 @@ class PersistentSampler(OfflineSampler):
             events: dict[int, str] = {}
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
+            route_depth_parameters: list[tuple[int, int]] = []
             generator_groups: list[
                 tuple[
                     processing.SoundSettings,
@@ -985,7 +986,12 @@ class PersistentSampler(OfflineSampler):
                     for p in template.modulation.parameters
                     if p.target.is_lfo_parameter()
                 ]
-                lfo_parameter_count += len(lfo_targets)
+                depth_targets = [
+                    (p.target.name, p.target.parameter, p.default)
+                    for p in template.modulation.parameters
+                    if processing.route_depth_name(p.target) is not None
+                ]
+                lfo_parameter_count += len(lfo_targets) + len(depth_targets)
                 prepared = synth._persistent_modulation(
                     self.definition.sample_rate,
                     common.controls,
@@ -996,12 +1002,13 @@ class PersistentSampler(OfflineSampler):
                     additional_targets=[
                         *((name, field, None) for name, field in additional_targets),
                         *lfo_targets,
+                        *depth_targets,
                     ],
                 )
                 controls = prepared[0]
                 filter_offset = len(parameters) // 3
                 first_lfo = filter_offset + len(additional_targets)
-                first_filter = first_lfo + len(lfo_targets)
+                first_filter = first_lfo + len(lfo_targets) + len(depth_targets)
                 if template.envelfos:
                     generator_groups.append(
                         (
@@ -1144,6 +1151,10 @@ class PersistentSampler(OfflineSampler):
                         prepared,
                     )
                     lfo, envelope, stage, _ = bank.append(generators, parameter_map)
+                    route_depth_parameters.extend(
+                        (lfo + route, parameter_map[index])
+                        for route, index in prepared[22]
+                    )
                     for name, parameter, index in lfo_slots:
                         if name in prepared[9]:
                             lfo_parameters.setdefault(lfo + prepared[9][name], {})[
@@ -1184,6 +1195,7 @@ class PersistentSampler(OfflineSampler):
                         (n, p.get("rate"), p.get("depth"))
                         for n, p in lfo_parameters.items()
                     ],
+                    route_depth_parameters,
                 )
                 self.native_generators[source] = metadata
 
@@ -1662,6 +1674,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             or p.target.name == "processing"
             and p.target.parameter in ("pan", "stereo_balance")
             or p.target.is_lfo_parameter()
+            or processing.route_depth_name(p.target) is not None
         ),
     )
 
