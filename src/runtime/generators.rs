@@ -26,7 +26,7 @@ use ufor::envelfo::PreparationLimits;
 use ufor::modulation::math::{Mapping, add_partial};
 use ufor::number::Rational;
 
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 #[derive(Clone)]
 pub(crate) struct GeneratorBank {
     pub(crate) rate: f64,

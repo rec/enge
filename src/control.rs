@@ -7,7 +7,7 @@ use ufor::envelfo::PreparationLimits;
 use ufor::number::Rational;
 use ufor::samples::controls::{ControlDeclaration, ControlState};
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedTempoMap(pub(crate) TempoMap);
 
 #[pymethods]

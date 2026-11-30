@@ -106,9 +106,7 @@ envelopes, stages and Patches. Reuse its phase-preserving rate command and
 continuation state. Put any general-purpose modulation integration or release
 retiming needed by both languages in enveLFO with standalone conformance tests.
 Keep sample-frame scheduling, voice lifetime and audio block acceleration in
-enge. Evaluate the upstream bounded Patch export and state fixes in `1a21917`
-against enge's older Python and Rust pins before adding local queue fixes.
-Qualify both pins together with the existing Patch and callback regressions.
+enge.
 
 ### arpeg
 

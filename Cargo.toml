@@ -2,6 +2,7 @@
 name = "enge-native"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.87"
 publish = false
 
 [workspace]
@@ -16,12 +17,12 @@ allocation-audit = []
 rubberband = ["dep:enge-rubberband"]
 
 [dependencies]
-engelfo = { git = "ssh://git@github.com/rec/envelfo.git", rev = "1ed5e05" }
-ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "33a436a38aa8215aaa80c8532955fe57a9eed07e" }
+engelfo = { git = "ssh://git@github.com/rec/envelfo.git", rev = "1a21917e9a91c56b320de4cf36065ef96bf21389", default-features = false }
+ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "e438457ace820d5baec1d1c434f419117772d61f" }
 serde_json = "1"
-numpy = "0.29"
-pyo3 = { version = "0.29", features = ["extension-module"] }
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module"] }
 rtrb = "0.4.0"
 enge-rubberband = { path = "crates/rubberband", optional = true }
 realfft = "3.5.1"
-sha2 = "0.10.9"
+sha2 = "0.11"

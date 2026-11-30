@@ -97,7 +97,7 @@ enum SourceSnapshot {
     Sample(Box<SampleRuntime>),
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 #[derive(Clone)]
 pub struct LiveRuntimeSnapshot {
     sources: Vec<SourceSnapshot>,

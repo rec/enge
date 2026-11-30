@@ -190,7 +190,7 @@ struct GraphOperator {
     tuning_parameter: usize,
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 #[derive(Clone)]
 pub struct SynthRuntimeSnapshot {
     patch_host: Option<PatchHost>,
@@ -258,7 +258,7 @@ pub struct SynthRuntimeSnapshot {
     amplitude_states: Vec<Vec<AmplitudeState>>,
 }
 
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 #[derive(Clone)]
 pub struct SynthRuntime {
     pub(crate) generators: GeneratorBank,

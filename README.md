@@ -355,8 +355,8 @@ they want to apply after restoration.
 
 Build with `uv sync`. Python packaging uses
 [maturin](https://www.maturin.rs/project_layout.html),
-[PyO3](https://pyo3.rs/v0.29.0/), and
-[rust-numpy](https://docs.rs/numpy/0.29.0/numpy/).
+[PyO3](https://pyo3.rs/), and
+[rust-numpy](https://docs.rs/numpy/).
 After changing Rust, run `uv sync --reinstall-package enge` to rebuild the extension.
 Run `uv run pytest` for the shared NumPy/native conformance suite. It uses all
 available pytest workers and work-stealing to balance long audio cases. Use

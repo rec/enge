@@ -8,7 +8,7 @@ use ufor::codec::{self, Format};
 use ufor::envelfo::{self, PreparationLimits};
 use ufor::fm::Fm;
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedFm {
     pub(crate) graph: Fm,
     pub(crate) rate: f64,

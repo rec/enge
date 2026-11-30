@@ -36,7 +36,7 @@ pub(crate) fn response_code(response: FilterResponse) -> u8 {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedSampleEqualizer {
     slot: Vec<PreparedBand>,
     common: Vec<PreparedBand>,
@@ -160,7 +160,7 @@ fn coefficients_array(c: BiquadCoefficients) -> [f64; 5] {
     [c.b0, c.b1, c.b2, c.a1, c.a2]
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedFilterParameters {
     filters: Vec<PreparedResonantFilter>,
 }

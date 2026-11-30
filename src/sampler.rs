@@ -184,7 +184,7 @@ fn restore_cursor(cursor: Cursor, state: State, frame: i64) -> PyResult<Cursor> 
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 #[derive(Clone)]
 pub struct SampleBuffer {
     pub(crate) audio: Arc<Array2<f64>>,

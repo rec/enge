@@ -11,7 +11,7 @@ use ufor::{
 type SourceArrays<'py> = BTreeMap<String, PyReadonlyArray2<'py, f64>>;
 type BaseArrays<'py> = BTreeMap<(String, String), PyReadonlyArray1<'py, f64>>;
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedModulation(PreparedEvaluation<Modulation>);
 
 #[pymethods]

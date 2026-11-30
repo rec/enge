@@ -332,10 +332,10 @@ pub(crate) fn prepare_hold_frames(seconds: &str, sample_rate: i64) -> PyResult<(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedMidiBindings(MidiBindings);
 
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub(crate) struct MidiHeldNotes(HeldNotes);
 
 #[pymethods]
@@ -466,7 +466,7 @@ fn control_value(
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 pub(crate) struct MidiFileClock(PpqnClock);
 
 #[pymethods]
@@ -639,7 +639,7 @@ pub(crate) fn maximum_sample_step(
     playback::maximum_sample_step(base, native_rate, common_cents, layer_cents)
 }
 
-#[pyclass(frozen, skip_from_py_object)]
+#[pyclass(frozen)]
 pub(crate) struct PreparedOscillator(Oscillator);
 
 #[pyfunction]
