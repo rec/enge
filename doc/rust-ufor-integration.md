@@ -517,6 +517,9 @@ when a host supplies frame coordinates as floating-point values. The shared
 conversion preserves the exact binary value and rejects coordinates outside the
 signed 64-bit rational range before passing them to enveLFO.
 
+Native granular playback uses uFor's launch scheduler, jitter, overlap gain,
+and periodic Hann window. Enge owns grain capture, buffers, and snapshot state.
+
 The verification scope included:
 
 - Literal LFO phase/rate/reset/onset and Envelope curves, indefinite holds,

@@ -41,6 +41,7 @@ use pyo3::types::PyDict;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::PI;
+use ufor::effects::granular;
 use ufor::modulation::math::{Mapping, add_partial, sum_partials};
 use ufor::samples::processing::FilterBoundary;
 use waveshaper::Waveshaper;
@@ -2731,9 +2732,9 @@ impl LiveGranulator {
                 self.history_start += 1;
             }
         }
-        self.phase += density / rate;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
+        let (launch, phase) = granular::advance(self.phase, density, rate);
+        self.phase = phase;
+        if launch {
             let launch_counter = self.counter;
             self.counter = self.counter.wrapping_add(1);
             let slot = if !ended || self.frozen {
@@ -2744,7 +2745,7 @@ impl LiveGranulator {
             if let Some(slot) = slot {
                 let duration = (duration_seconds * rate).round_ties_even().max(2.0) as usize;
                 let end = self.frame as f64 - lookback * rate
-                    + jitter_seconds * rate * granular_jitter(launch_counter);
+                    + jitter_seconds * rate * granular::jitter(launch_counter);
                 let start = end - (duration - 1) as f64 * ratio;
                 if duration <= self.grains[slot].samples.nrows()
                     && self.capture(slot, start, ratio, duration)
@@ -2752,7 +2753,7 @@ impl LiveGranulator {
                     let grain = &mut self.grains[slot];
                     grain.len = duration;
                     grain.index = 0;
-                    grain.gain = 1.0 / (density * duration_seconds).max(1.0).sqrt();
+                    grain.gain = granular::overlap_gain(density, duration_seconds);
                     grain.active = true;
                     self.order[self.active_count] = slot;
                     self.active_count += 1;
@@ -2762,7 +2763,7 @@ impl LiveGranulator {
         input.fill(0.0);
         for index in 0..self.active_count {
             let grain = &mut self.grains[self.order[index]];
-            let window = 0.5 - 0.5 * (2.0 * PI * grain.index as f64 / grain.len as f64).cos();
+            let window = granular::window(grain.index, grain.len);
             for (channel, value) in input.iter_mut().enumerate() {
                 *value += grain.samples[[grain.index, channel]] * window * grain.gain;
             }
@@ -2849,12 +2850,4 @@ impl LiveGranulator {
             (self.history_write + self.history.nrows() - self.history_len) % self.history.nrows();
         (oldest + (frame - self.history_start) as usize) % self.history.nrows()
     }
-}
-
-fn granular_jitter(counter: u64) -> f64 {
-    let mut value = counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^= value >> 31;
-    2.0 * ((value >> 11) as f64 / 2_f64.powi(53)) - 1.0
 }
