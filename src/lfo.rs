@@ -48,9 +48,23 @@ pub(crate) fn render_lfo<'py>(
         age: rational(position.2)?,
         rate: rational(position.3)?,
     };
+    if lfo.stopped_rate_hz().is_some() && (tempo.is_none() || motion != Motion::Forward) {
+        return Err(PyValueError::new_err(
+            "Stopped-rate transport LFO requires a host tempo map and forward motion",
+        ));
+    }
     let output = py
         .detach(|| {
-            if definition.settings().clock() == Clock::Seconds && motion == Motion::Forward {
+            if let Some(tempo) = tempo.filter(|_| lfo.stopped_rate_hz().is_some()) {
+                lfo_block::sample_transport_exact(
+                    &definition,
+                    anchor.at,
+                    start,
+                    frames,
+                    sample_rate,
+                    &tempo.0,
+                )
+            } else if definition.settings().clock() == Clock::Seconds && motion == Motion::Forward {
                 lfo_block::sample(lfo, anchor, start, frames, sample_rate, interval)
             } else {
                 lfo_block::sample_exact(

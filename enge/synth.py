@@ -822,9 +822,20 @@ class ControlRenderer:
         control_interval: int = 1,
         tempo_map: TempoMap | None = None,
         control_sources: list[tuple[str, str, Fraction]] | None = None,
+        *,
+        allow_stopped_transport: bool = False,
     ) -> None:
         if type(control_interval) is not int or control_interval <= 0:
             raise EngineError("Control interval must be a positive integer")
+        if any(has_stopped_transport(s) for s in settings):
+            if not allow_stopped_transport:
+                raise EngineError(
+                    "Stopped-rate transport LFOs require the offline sampler"
+                )
+            if tempo_map is None:
+                raise EngineError(
+                    "Stopped-rate transport LFOs require a host tempo map"
+                )
         self.control_interval = control_interval
         self.cached_span: tuple[int, int] | None = None
         self.cached_values: dict[
@@ -912,7 +923,9 @@ class ControlRenderer:
         self.new_context("instrument", None, None, 0, {})
 
     def envelfo_time(self, envelfo: EnveLFO, seconds: Fraction) -> Fraction:
-        if envelfo.clock == "seconds":
+        if envelfo.clock == "seconds" or (
+            isinstance(envelfo, LFO) and envelfo.stopped_rate_hz is not None
+        ):
             return seconds
         if self._clock is None:
             raise EngineError("Beat-clock Envelfo requires a host tempo map")
@@ -1685,6 +1698,7 @@ class ControlRenderer:
                     body,
                     state,
                     self.envelfo_time(body, Fraction(start + i, self.sample_rate)),
+                    tempo_map=self._clock,
                 )
                 for i in range(frames)
             ]
@@ -2777,15 +2791,26 @@ def validate_envelope(envelope: Envelope) -> None:
         raise EngineError("Only held envelopes are implemented")
 
 
+def has_stopped_transport(settings: processing.ModulationSettings) -> bool:
+    return any(
+        isinstance(g, LFO) and g.stopped_rate_hz is not None
+        for g in settings.envelfos.values()
+    )
+
+
 def validate_generators(
     settings: SoundSettings,
     allow_beat_envelfos: bool = False,
     allow_velocity_bindings: bool = False,
     allow_key_bindings: bool = False,
+    *,
+    allow_stopped_transport: bool = False,
 ) -> None:
     """Validate the Envelfo clocks supported by the selected renderer."""
     if any(isinstance(g, EnveLFOReference) for g in settings.envelfos.values()):
         raise EngineError("Library Envelfo uses must be materialized before rendering")
+    if has_stopped_transport(settings) and not allow_stopped_transport:
+        raise EngineError("Stopped-rate transport LFOs require the offline sampler")
     if any(
         g.scope != "voice"
         for g in settings.envelfos.values()
@@ -2794,10 +2819,15 @@ def validate_generators(
         raise EngineError("Staged and envelope Envelfos require voice scope")
     if any(
         g.clock != "seconds"
-        and (
-            not (
+        and not (
+            (
                 allow_beat_envelfos
                 and isinstance(g, (Envelope, LFO, Stages, SampleHold, Patch))
+            )
+            or (
+                allow_stopped_transport
+                and isinstance(g, LFO)
+                and g.stopped_rate_hz is not None
             )
         )
         for g in settings.envelfos.values()

@@ -12,6 +12,7 @@ from envelfo.audio_lfo import AudioLFO, AudioLFOState
 from pydantic import ConfigDict, Field
 from ufor import instrument_trace
 from ufor.base import Model
+from ufor.control import TempoMap
 from ufor.envelfo import LFO, Patch
 from ufor.events import PerformanceEvent
 from ufor.samples import (
@@ -87,6 +88,7 @@ class SamplerSnapshot(Model, frozen=True):
         default_factory=dict, exclude_if=lambda v: not v
     )
     backend: Literal["numpy", "native"]
+    tempo_map: TempoMap | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class PersistentSamplerSnapshot(Model, frozen=True):
@@ -289,6 +291,8 @@ class OfflineSampler:
         definition: PreparedSampler,
         backend: Literal["numpy", "native"] = "numpy",
         control_interval: int = 1,
+        *,
+        tempo_map: TempoMap | None = None,
     ) -> None:
         if backend not in ("numpy", "native"):
             raise synth.EngineError(f"Unknown sampler backend: {backend}")
@@ -395,11 +399,13 @@ class OfflineSampler:
             [self.common_settings, *self.slot_settings.values()],
             backend,
             control_interval,
+            tempo_map=tempo_map,
             control_sources=[
                 source
                 for sources in self.crossfade_controls.values()
                 for source in sources
             ],
+            allow_stopped_transport=True,
         )
 
     def advance(
@@ -435,9 +441,12 @@ class OfflineSampler:
                 for k, lfos in self.controls.audio_lfos.items()
             },
             backend=self.backend,
+            tempo_map=self.controls.tempo_map,
         ).model_copy(deep=True)
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
+        if snapshot.tempo_map != self.controls.tempo_map:
+            raise synth.EngineError("Sampler snapshot tempo map does not match")
         if snapshot.control_interval != self.controls.control_interval:
             raise synth.EngineError("Snapshot belongs to a different control interval")
         if snapshot.backend != self.backend or any(
@@ -830,6 +839,13 @@ class PersistentSampler(OfflineSampler):
         if type(action_capacity) is not int or action_capacity <= 0:
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"
+            )
+        if any(
+            synth.has_stopped_transport(s)
+            for s in [definition.document.body.settings, *definition.settings.values()]
+        ):
+            raise synth.EngineError(
+                "Stopped-rate transport LFOs require the offline sampler"
             )
         super().__init__(definition, backend="native")
         if type(context_capacity) is not int or context_capacity <= 0:
@@ -1701,7 +1717,10 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             "are implemented"
         )
     synth.validate_generators(
-        settings, allow_velocity_bindings=True, allow_key_bindings=True
+        settings,
+        allow_velocity_bindings=True,
+        allow_key_bindings=True,
+        allow_stopped_transport=True,
     )
     synth.validate_modulation(
         settings,

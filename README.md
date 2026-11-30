@@ -149,6 +149,10 @@ NumPy, and call `advance(actions, start, end)`. The same selection is available 
 serialize voices and control ramps, and verify the score and decoded-content
 fingerprints on restore. Sampler snapshots also retain their backend and reject
 restoration into a different backend, including when no voices are active.
+For transport LFOs with a `stopped_rate_hz`, pass `tempo_map=` to `OfflineSampler`.
+While transport runs, the LFO uses the host beat position. While stopped, each
+voice uses the accumulated stopped time since its sample onset. Both offline
+backends support this mode and require the same tempo map on snapshot restore.
 Decoded NumPy audio is shared across slots and instances. Each `PreparedSample`
 lazily retains one Rust-owned audio copy, reused by its voices and restored
 cursors across calls and engine instances.

@@ -9,6 +9,7 @@ import pytest
 from test_dynamic_synth import change, dynamic_score, onset
 from test_synth import check_audio, score
 from ufor import synth_trace
+from ufor.control import TempoMap, TempoPoint
 from ufor.envelfo import Envelope
 from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
 from ufor.instrument_trace import RetirementCause, TriggerRelease, VoiceRetirement
@@ -81,6 +82,125 @@ def sample_score(
         ],
     }
     return instrument.SampleInstrumentScore.model_validate(raw)
+
+
+def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
+    backend: Literal["numpy", "native"], tmp_path: Path
+) -> None:
+    rate = 48000
+    onset_frame = 3000
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["body"]["slots"][0].update(
+        envelfos={
+            "tremolo": {
+                "kind": "lfo",
+                "shape": "triangle",
+                "clock": "beats",
+                "position_driver": "transport",
+                "reset": "transport",
+                "rate": "1/2",
+                "phase": "1/8",
+                "stopped_rate_hz": 3,
+            }
+        },
+        bindings=[{"kind": "envelfo", "name": "tremolo", "reference": "tremolo"}],
+        modulation={
+            "sources": [
+                {"name": "tremolo", "scope": "voice", "minimum": -1, "maximum": 1}
+            ],
+            "parameters": [
+                {
+                    "target": {"name": "processing", "parameter": "amplitude"},
+                    "scope": "voice",
+                    "unit": "ratio",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 1,
+                }
+            ],
+            "routes": [
+                {
+                    "name": "tremolo",
+                    "source": "tremolo",
+                    "target": {"name": "processing", "parameter": "amplitude"},
+                    "unit": "ratio",
+                    "operation": "multiply",
+                    "points": [{"input": -1, "amount": 0}, {"input": 1, "amount": 1}],
+                }
+            ],
+        },
+    )
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    prepared = sample_instrument.prepare(
+        document, {"asset": np.tile([0.125, 0.0625], (rate, 1))}
+    )
+    actions = trace.prepare(
+        document.body,
+        [
+            onset(frame, name, pitch=440).model_copy(update={"controls": {}})
+            for frame, name in [(0, "first"), (onset_frame, "second")]
+        ],
+        seed=0,
+    ).actions
+    tempo = TempoMap(
+        points=[
+            TempoPoint(at_seconds=0, beat=Fraction(5, 4), bpm=120, running=False),
+            TempoPoint(at_seconds=Fraction(1, 8), beat=Fraction(5, 4), bpm=120),
+            TempoPoint(
+                at_seconds=Fraction(1, 4), beat=Fraction(3, 2), bpm=120, running=False
+            ),
+            TempoPoint(at_seconds=Fraction(3, 8), beat=8, bpm=120, running=False),
+            TempoPoint(at_seconds=Fraction(1, 2), beat=8, bpm=120),
+            TempoPoint(at_seconds=Fraction(5, 8), beat=Fraction(1, 4), bpm=120),
+        ]
+    )
+    with pytest.raises(EngineError, match="require a host tempo map"):
+        sample_instrument.OfflineSampler(prepared, backend)
+    with pytest.raises(EngineError, match="require the offline sampler"):
+        sample_instrument.PersistentSampler(prepared)
+
+    split = 21000
+    renderer = sample_instrument.OfflineSampler(prepared, backend, tempo_map=tempo)
+    first = renderer.advance(actions, 0, split)
+    snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
+        renderer.snapshot().model_dump_json()
+    )
+    second = renderer.advance([], split, rate)
+    restored = sample_instrument.OfflineSampler(prepared, backend, tempo_map=tempo)
+    restored.restore(snapshot)
+    np.testing.assert_array_equal(restored.advance([], split, rate), second)
+    different = tempo.model_copy(update={"points": tempo.points[:1]})
+    wrong_host = sample_instrument.OfflineSampler(
+        prepared, backend, tempo_map=different
+    )
+    with pytest.raises(EngineError, match="Sampler snapshot tempo map does not match"):
+        wrong_host.restore(snapshot)
+    assert wrong_host.frame == 0
+
+    seconds = np.arange(rate) / rate
+    beat = np.where(
+        seconds < 1 / 4,
+        5 / 4 + 2 * (seconds - 1 / 8),
+        np.where(
+            seconds < 5 / 8, 8 + 2 * (seconds - 1 / 2), 1 / 4 + 2 * (seconds - 5 / 8)
+        ),
+    )
+    playing = ((seconds >= 1 / 8) & (seconds < 1 / 4)) | (seconds >= 1 / 2)
+    stopped = np.minimum(seconds, 1 / 8) + np.clip(seconds - 1 / 4, 0, 1 / 4)
+    phases = [
+        (1 / 8 + np.where(playing, beat / 2, 3 * (stopped - frame / rate))) % 1
+        for frame in (0, onset_frame)
+    ]
+    gain = (
+        1
+        - 2 * abs(phases[0] - 0.5)
+        + np.where(np.arange(rate) >= onset_frame, 1 - 2 * abs(phases[1] - 0.5), 0)
+    )
+    check_audio(
+        tmp_path / "stopped-rate-transport.wav",
+        np.concatenate([first, second]),
+        gain[:, None] * np.array([0.125, 0.09375]),
+    )
 
 
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(
