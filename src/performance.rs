@@ -12,7 +12,7 @@ use ufor::performance_binding::{ControlValue, HeldNotes, MidiBindings, RepeatedK
 use ufor::samples::playback::{self, sample_step, tuned_pitch_ratio};
 use ufor::samples::routing::{ChannelRoute, channel_matrix, sampler_matrix};
 use ufor::score::Score;
-use ufor::synth::trace;
+use ufor::synth::{SynthInstrument, score::SynthInstrumentScore, trace};
 use ufor::synth_pitch;
 use ufor::time::{PpqnClock, duration_frames};
 use ufor::yamaha::{
@@ -659,28 +659,79 @@ impl PreparedOscillator {
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (document, events, seed, *, is_score=false, clock=None, max_records=10_000))]
-pub(crate) fn prepare_synth_trace(
-    document: &str,
-    events: Vec<String>,
-    seed: u64,
-    is_score: bool,
-    clock: Option<(&str, i64)>,
-    max_records: usize,
-) -> PyResult<String> {
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
-    let instrument = if is_score {
+#[pyclass(frozen)]
+pub(crate) struct PreparedSynthScore {
+    score: Box<SynthInstrumentScore>,
+    limits: PreparationLimits,
+}
+
+#[pymethods]
+impl PreparedSynthScore {
+    #[new]
+    #[pyo3(signature = (document, *, max_records=10_000))]
+    fn new(document: &str, max_records: usize) -> PyResult<Self> {
+        let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+        let limits = PreparationLimits::new(max_records).map_err(invalid)?;
         let Score::SynthInstrument(score) =
             codec::parse_score(document, Format::Json, limits).map_err(invalid)?
         else {
             return Err(PyValueError::new_err("expected a synth instrument score"));
         };
-        score.into_body()
-    } else {
-        codec::parse_synth_instrument(document, Format::Json, limits).map_err(invalid)?
-    };
+        Ok(Self { score, limits })
+    }
+
+    fn output_layout(&self) -> (Option<i64>, Vec<String>) {
+        let stream = &self.score.output().stream;
+        let rate = self
+            .score
+            .timebases()
+            .iter()
+            .find(|timebase| timebase.name() == &stream.timebase)
+            .expect("validated synth audio timebase")
+            .rate()
+            .integer_hz();
+        (rate, stream.channels.clone())
+    }
+
+    fn document(&self) -> PyResult<String> {
+        serde_json::to_string(&self.score).map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    #[pyo3(signature = (events, seed, *, clock=None))]
+    fn prepare_trace(
+        &self,
+        events: Vec<String>,
+        seed: u64,
+        clock: Option<(&str, i64)>,
+    ) -> PyResult<String> {
+        synth_trace(self.score.body(), &events, seed, clock, self.limits)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (document, events, seed, *, clock=None, max_records=10_000))]
+pub(crate) fn prepare_synth_trace(
+    document: &str,
+    events: Vec<String>,
+    seed: u64,
+    clock: Option<(&str, i64)>,
+    max_records: usize,
+) -> PyResult<String> {
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+    let limits = PreparationLimits::new(max_records).map_err(invalid)?;
+    let instrument =
+        codec::parse_synth_instrument(document, Format::Json, limits).map_err(invalid)?;
+    synth_trace(&instrument, &events, seed, clock, limits)
+}
+
+fn synth_trace(
+    instrument: &SynthInstrument,
+    events: &[String],
+    seed: u64,
+    clock: Option<(&str, i64)>,
+    limits: PreparationLimits,
+) -> PyResult<String> {
+    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let events = events
         .iter()
         .map(|event| codec::parse_performance_event(event, Format::Json))
@@ -693,7 +744,7 @@ pub(crate) fn prepare_synth_trace(
         .transpose()
         .map_err(invalid)?;
     let trace = trace::prepare(
-        &instrument,
+        instrument,
         &events,
         seed,
         tempo.as_ref().map(|(tempo, rate)| (tempo, *rate)),

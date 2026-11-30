@@ -13,7 +13,6 @@ from ufor.envelfo import Envelope
 from ufor.fm import FM, edge_target_name
 from ufor.oscillator import Waveform
 from ufor.samples.processing import FilterOrder, Processing, ResonantFilter
-from ufor.streams import AudioType
 from ufor.synth import FMVoice, SynthInstrumentScore
 from ufor.synth_trace import VoiceStart
 
@@ -632,14 +631,9 @@ class PersistentFM(synth.PersistentSynth):
         return slot, action.pitch_hz, 10 ** (self.template.processing.volume_db / 20), 0
 
 
-def prepare(score: SynthInstrumentScore) -> PreparedFM:
+def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> PreparedFM:
     """Validate the supported source profile without silently dropping settings."""
-    score = SynthInstrumentScore.model_validate(score.model_dump())
-    output = score.outputs[0].stream
-    if not isinstance(output, AudioType):
-        raise synth.EngineError("FM output must be sampled audio")
-    timebase = next(t for t in score.timebases if t.name == output.timebase)
-    rate = synth.integer_output_rate(timebase, "FM output rate must be an integer")
+    score, rate, channels = synth.prepare_score_layout(score, "FM")
     for voice in score.body.voices:
         if not isinstance(voice, FMVoice):
             raise synth.EngineError("FM engine requires FM voice templates")
@@ -667,7 +661,7 @@ def prepare(score: SynthInstrumentScore) -> PreparedFM:
         ):
             raise synth.EngineError("Unsupported FM modulation target")
         filters.parameters(voice.processing.filters, rate, 1)
-    return PreparedFM(sample_rate=rate, channels=output.channels, score=score)
+    return PreparedFM(sample_rate=rate, channels=channels, score=score)
 
 
 def fm_samples(

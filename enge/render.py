@@ -23,7 +23,7 @@ from ufor.synth import (
     YamahaVoiceTemplate,
 )
 
-from . import fm, noise, sample_instrument, synth, yamaha_instrument
+from . import _native, fm, noise, sample_instrument, synth, yamaha_instrument
 from .midi import MidiPerformance
 
 
@@ -92,28 +92,35 @@ def render_midi(
             )
             actions = sampled_trace.actions
         else:
-            if isinstance(score.body.voices[0], YamahaVoiceTemplate):
-                if backend != "numpy":
-                    raise synth.EngineError(
-                        "Yamaha instruments support only offline NumPy rendering"
-                    )
-                renderer = yamaha_instrument.OfflineYamaha(
-                    yamaha_instrument.prepare(score)
+            first_voice = score.body.voices[0]
+            yamaha = isinstance(first_voice, YamahaVoiceTemplate)
+            if yamaha and backend != "numpy":
+                raise synth.EngineError(
+                    "Yamaha instruments support only offline NumPy rendering"
                 )
-            elif isinstance(score.body.voices[0], FMVoice):
-                renderer = fm.OfflineFM(fm.prepare(score), backend, control_interval)
-            elif isinstance(score.body.voices[0], NoiseVoice):
+            synth_score = (
+                _native.PreparedSynthScore(score.model_dump_json())
+                if backend == "native" or yamaha
+                else score
+            )
+            if yamaha:
+                renderer = yamaha_instrument.OfflineYamaha(
+                    yamaha_instrument.prepare(synth_score)
+                )
+            elif isinstance(first_voice, FMVoice):
+                renderer = fm.OfflineFM(
+                    fm.prepare(synth_score), backend, control_interval
+                )
+            elif isinstance(first_voice, NoiseVoice):
                 renderer = noise.OfflineNoise(
-                    noise.prepare(score), backend, control_interval
+                    noise.prepare(synth_score), backend, control_interval
                 )
             else:
                 renderer = synth.OfflineSynth(
-                    synth.prepare(score), backend, control_interval
+                    synth.prepare(synth_score), backend, control_interval
                 )
-            if backend == "native" or isinstance(
-                renderer, yamaha_instrument.OfflineYamaha
-            ):
-                actions = synth.prepare_trace(score, events, seed=0).actions
+            if isinstance(synth_score, _native.PreparedSynthScore):
+                actions = synth.prepare_trace(synth_score, events, seed=0).actions
             else:
                 actions = synth_trace.prepare(score.body, events, seed=0).actions
         if (

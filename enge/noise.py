@@ -9,7 +9,6 @@ from pydantic import ConfigDict, Field, model_validator
 from ufor import instrument_trace, modulation
 from ufor.base import Model
 from ufor.samples.processing import FilterOrder, Processing, ResonantFilter
-from ufor.streams import AudioType
 from ufor.synth import NoiseVoice, SynthInstrumentScore
 from ufor.synth_trace import VoiceStart
 
@@ -506,14 +505,9 @@ class PersistentNoise(synth.PersistentSynth):
         )
 
 
-def prepare(score: SynthInstrumentScore) -> PreparedNoise:
+def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> PreparedNoise:
     """Validate the supported source profile without silently dropping settings."""
-    score = SynthInstrumentScore.model_validate(score.model_dump())
-    output = score.outputs[0].stream
-    if not isinstance(output, AudioType):
-        raise synth.EngineError("Noise output must be sampled audio")
-    timebase = next(t for t in score.timebases if t.name == output.timebase)
-    rate = synth.integer_output_rate(timebase, "Noise output rate must be an integer")
+    score, rate, channels = synth.prepare_score_layout(score, "Noise")
     for voice in score.body.voices:
         if not isinstance(voice, NoiseVoice):
             raise synth.EngineError("Noise engine requires noise voice templates")
@@ -533,7 +527,7 @@ def prepare(score: SynthInstrumentScore) -> PreparedNoise:
         synth.validate_envelope(voice.envelope)
         synth.validate_modulation(voice)
         filters.parameters(voice.processing.filters, rate, 1)
-    return PreparedNoise(sample_rate=rate, channels=output.channels, score=score)
+    return PreparedNoise(sample_rate=rate, channels=channels, score=score)
 
 
 def noise_samples(stream_key: int, start: int, frames: int) -> np.ndarray:

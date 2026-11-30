@@ -10,6 +10,7 @@ from ufor.segments import Segment
 from ufor.synth import SynthInstrumentScore
 from ufor.synth_trace import prepare as prepare_trace
 
+from enge import _native
 from enge.synth import (
     EngineError,
     OfflineSynth,
@@ -170,12 +171,17 @@ def test_offline_synth_is_partition_invariant_and_restorable(
     check_audio(tmp_path / "restored.wav", np.concatenate([first, replay]), whole)
 
 
-def test_synth_output_requires_declared_integer_rate() -> None:
+@pytest.mark.parametrize("native_score", [False, True])
+def test_synth_output_requires_declared_integer_rate(native_score: bool) -> None:
     raw = score().model_dump(mode="json")
     raw["timebases"][0]["rate"] = {"numerator": 96000, "denominator": 2}
     document = SynthInstrumentScore.model_validate(raw)
     with pytest.raises(EngineError, match="output rate must be an integer"):
-        prepare(document)
+        prepare(
+            _native.PreparedSynthScore(document.model_dump_json())
+            if native_score
+            else document
+        )
 
 
 def test_offline_synth_requires_resolved_pitch(

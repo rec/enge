@@ -11,7 +11,6 @@ from ufor import instrument_trace, synth_trace, tx81z
 from ufor.control import TempoMap
 from ufor.dx7 import DX7Performance
 from ufor.samples.processing import FilterOrder, Processing
-from ufor.streams import AudioType
 from ufor.synth import (
     SynthInstrumentScore,
     YamahaDX7Voice,
@@ -19,7 +18,7 @@ from ufor.synth import (
     YamahaWT11Voice,
 )
 
-from . import filters, synth, yamaha, yamaha_lfo
+from . import _native, filters, synth, yamaha, yamaha_lfo
 
 
 class PreparedYamaha(BaseModel, frozen=True):
@@ -796,13 +795,8 @@ class OfflineYamaha:
         self.controls.stop(voice.voice_id)
 
 
-def prepare(score: SynthInstrumentScore) -> PreparedYamaha:
-    score = SynthInstrumentScore.model_validate(score.model_dump())
-    output = score.outputs[0].stream
-    if not isinstance(output, AudioType):
-        raise synth.EngineError("Yamaha output must be sampled audio")
-    timebase = next(t for t in score.timebases if t.name == output.timebase)
-    rate = synth.integer_output_rate(timebase, "Yamaha output rate must be an integer")
+def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> PreparedYamaha:
+    score, rate, channels = synth.prepare_score_layout(score, "Yamaha")
     for voice in score.body.voices:
         if not isinstance(voice, (YamahaDX7Voice, YamahaTX81ZVoice, YamahaWT11Voice)):
             raise synth.EngineError(
@@ -860,7 +854,7 @@ def prepare(score: SynthInstrumentScore) -> PreparedYamaha:
         filters.parameters(voice.processing.filters, rate, 1)
     for group in score.body.tx81z_outputs:
         filters.parameters(group.processing.filters, rate, 1)
-    return PreparedYamaha(sample_rate=rate, channels=output.channels, score=score)
+    return PreparedYamaha(sample_rate=rate, channels=channels, score=score)
 
 
 def _dx7_controller_row(

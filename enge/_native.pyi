@@ -618,12 +618,20 @@ class PreparedOscillator:
 def oscillator_phase(
     frame: int | float, frequency_hz: float, sample_rate: int
 ) -> float: ...
+
+class PreparedSynthScore:
+    def __init__(self, document: str, *, max_records: int = 10000) -> None: ...
+    def output_layout(self) -> tuple[int | None, list[str]]: ...
+    def document(self) -> str: ...
+    def prepare_trace(
+        self, events: list[str], seed: int, *, clock: tuple[str, int] | None = None
+    ) -> str: ...
+
 def prepare_synth_trace(
     document: str,
     events: list[str],
     seed: int,
     *,
-    is_score: bool = False,
     clock: tuple[str, int] | None = None,
     max_records: int = 10000,
 ) -> str: ...

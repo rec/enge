@@ -438,8 +438,12 @@ preparation runs in Rust and returns ordered actions and snapshots to Python. Th
 describes the later SoundSettings, FM, and initial effect target integration.
 Native generator preparation and synth-family command scheduling decode the
 host's `TempoMap` in Rust. See the [clock preparation contract](envelfo-contract.md).
-Complete instrument and effect document loading and changes to global modulation
-ordering and weighting remain separate milestones.
+The native synth-family render path decodes the complete synth score once.
+Renderer preparation reads the rate and channel layout from that Rust score,
+and trace preparation uses its validated body. The Yamaha offline path shares
+this score preparation. Python still checks each renderer's supported profile
+and handles resource discovery. Changes to global modulation ordering and
+weighting remain separate milestones.
 
 ## Approved decisions
 

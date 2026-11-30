@@ -531,7 +531,7 @@ def apply_amplitude_event(
 
 
 def prepare_trace(
-    definition: SynthInstrument | SynthInstrumentScore,
+    definition: SynthInstrument | SynthInstrumentScore | _native.PreparedSynthScore,
     events: list[PerformanceEvent],
     seed: int,
     *,
@@ -550,28 +550,27 @@ def prepare_trace(
         )
         else None
     )
-    return synth_trace.SynthTrace.model_validate_json(
-        _native.prepare_synth_trace(
+    documents = [e.model_dump_json() for e in events]
+    if isinstance(definition, SynthInstrumentScore):
+        definition = _native.PreparedSynthScore(
+            definition.model_dump_json(), max_records=max_records
+        )
+    if isinstance(definition, _native.PreparedSynthScore):
+        prepared = definition.prepare_trace(documents, seed, clock=clock)
+    else:
+        prepared = _native.prepare_synth_trace(
             definition.model_dump_json(),
-            [e.model_dump_json() for e in events],
+            documents,
             seed,
-            is_score=isinstance(definition, SynthInstrumentScore),
             clock=clock,
             max_records=max_records,
         )
-    )
+    return synth_trace.SynthTrace.model_validate_json(prepared)
 
 
-def prepare(score: SynthInstrumentScore) -> PreparedSynth:
+def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> PreparedSynth:
     """Validate the supported profile and isolate its prepared definitions."""
-    score = SynthInstrumentScore.model_validate(score.model_dump())
-    output = score.outputs[0].stream
-    if not isinstance(output, AudioType):
-        raise EngineError("Synth output must be sampled audio")
-    timebase = next(t for t in score.timebases if t.name == output.timebase)
-    sample_rate = integer_output_rate(
-        timebase, "Synth output rate must be an integer number of frames per second"
-    )
+    score, sample_rate, channels = prepare_score_layout(score, "Synth")
     voices: list[SynthVoice] = []
     for voice in score.body.voices:
         if not isinstance(voice, SynthVoice):
@@ -582,7 +581,7 @@ def prepare(score: SynthInstrumentScore) -> PreparedSynth:
         voices.append(voice)
     return PreparedSynth(
         sample_rate=sample_rate,
-        channels=output.channels,
+        channels=channels,
         instrument=score.body.model_copy(update={"voices": voices}),
         source_instrument=score.body if voices != score.body.voices else None,
     )
@@ -597,6 +596,28 @@ def integer_output_rate(timebase: Timebase, message: str) -> int:
     if rate is None:
         raise EngineError(message)
     return rate
+
+
+def prepare_score_layout(
+    score: SynthInstrumentScore | _native.PreparedSynthScore, engine: str
+) -> tuple[SynthInstrumentScore, int, list[str]]:
+    """Prepare the host's instrument model and its declared audio layout."""
+    message = f"{engine} output rate must be an integer"
+    if isinstance(score, _native.PreparedSynthScore):
+        rate, channels = score.output_layout()
+        if rate is None:
+            raise EngineError(message)
+        return (
+            SynthInstrumentScore.model_validate_json(score.document()),
+            rate,
+            channels,
+        )
+    score = SynthInstrumentScore.model_validate(score.model_dump())
+    output = score.outputs[0].stream
+    if not isinstance(output, AudioType):
+        raise EngineError(f"{engine} output must be sampled audio")
+    timebase = next(t for t in score.timebases if t.name == output.timebase)
+    return score, integer_output_rate(timebase, message), output.channels
 
 
 def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
