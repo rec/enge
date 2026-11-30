@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import TypeAdapter
+from ufor.codec import parse_score
 from ufor.library import Library
 from ufor.samples.instrument import SampleInstrumentScore
 from ufor.synth import SynthInstrumentScore
@@ -15,9 +15,10 @@ def materialize_instrument(
 ) -> SynthInstrumentScore | SampleInstrumentScore:
     """Resolve an instrument's Envelfo uses from the supplied score library."""
     document = prepare_library(library).materialize_instrument(selector)
-    return TypeAdapter(SynthInstrumentScore | SampleInstrumentScore).validate_json(
-        document, context={"portable": True}
-    )
+    score = parse_score(document, format="json")
+    if not isinstance(score, (SynthInstrumentScore, SampleInstrumentScore)):
+        raise ValueError("Expected a materialized instrument score")
+    return score
 
 
 def prepare_library(
