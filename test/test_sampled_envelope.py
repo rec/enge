@@ -11,7 +11,7 @@ from ufor import synth_trace
 from ufor.events import EnvelfoChange, PerformanceEvent, Release
 from ufor.synth import SynthInstrumentScore
 
-from enge import synth
+from enge import live, synth
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
@@ -86,11 +86,11 @@ def test_sampled_amplitude_and_modulation_follow_reversal_and_release(
 
 
 @pytest.mark.parametrize("target", ["amplitude", "modulation"])
-def test_native_live_preparation_diagnoses_sampled_envelopes(target: str) -> None:
+def test_native_live_round_trips_sampled_envelopes(tmp_path: Path, target: str) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
     segment = {"duration": "1/2 s", "to": 1, "progress_table": [0, 0.125, 1]}
-    release = [{"duration": "1/4 s", "to": 0}]
+    release = [{"duration": "1/4 s", "to": 0, "progress_table": [0, 0.75, 1]}]
     if target == "amplitude":
         voice["envelope"] = {"segments": [segment], "release": release}
     else:
@@ -104,6 +104,28 @@ def test_native_live_preparation_diagnoses_sampled_envelopes(target: str) -> Non
             {"input": 0, "amount": 0},
             {"input": 1, "amount": 1},
         ]
-    prepared = synth.prepare(SynthInstrumentScore.model_validate(raw))
-    with pytest.raises(ValueError, match="Sampled envelope progress requires offline"):
-        synth.PersistentSynth(prepared)
+    document = SynthInstrumentScore.model_validate(raw)
+    prepared = synth.prepare(document)
+    release_frame = 16000
+    actions = synth_trace.prepare(
+        document.body,
+        [
+            onset(0, pitch=0.1).model_copy(update={"controls": {}}),
+            Release(tick=release_frame, ordinal=0, part="main", trigger_id="note"),
+        ],
+        seed=0,
+    ).actions
+    expected = synth.OfflineSynth(prepared, "native").advance(actions, 0, 48000)
+    engine = live.NativeLiveEngine(
+        {"tone": synth.PersistentSynth(prepared, voices=1)}, 48000
+    )
+    split = release_frame + 43
+    audio = np.empty_like(expected)
+    engine.advance_into({"tone": actions}, [], 0, split, audio[:split])
+    snapshot = engine.snapshot()
+    engine.advance_into({"tone": []}, [], split, 48000, audio[split:])
+    engine.restore(snapshot)
+    replay = np.empty_like(audio[split:])
+    engine.advance_into({"tone": []}, [], split, 48000, replay)
+    np.testing.assert_array_equal(replay, audio[split:])
+    check_audio(tmp_path / f"sampled-envelope-live-{target}.wav", audio, expected)

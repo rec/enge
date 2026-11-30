@@ -10,7 +10,7 @@ import numpy as np
 from envelfo import patch
 from envelfo.audio_lfo import AudioLFO, AudioLFOState
 from pydantic import ConfigDict, Field
-from ufor import instrument_trace
+from ufor import audio_effects, instrument_trace
 from ufor.base import Model
 from ufor.control import TempoMap
 from ufor.envelfo import LFO, Patch
@@ -335,6 +335,7 @@ class OfflineSampler:
         self.backend: Literal["numpy", "native"] = backend
         self.frame = 0
         self.voices: dict[str, SampleVoiceSnapshot] = {}
+        self._window_samples: dict[str, sampler.PreparedSample] = {}
         self.pending: dict[str, trace.VoiceStart] = {}
         self.slots = {s.name: s for s in definition.document.body.slots}
         self.effect_buses = {
@@ -504,8 +505,11 @@ class OfflineSampler:
             raise synth.EngineError(
                 "Snapshot belongs to a different prepared sampler or decoded audio"
             )
+        window_samples = {}
         for voice in snapshot.voices:
             slot = self.slots.get(voice.template)
+            if slot is None:
+                raise synth.EngineError("Snapshot voice has no prepared sample slot")
             renderer = voice.renderer
             if isinstance(slot, instrument.GeneratedSampleSlot):
                 if (
@@ -521,6 +525,17 @@ class OfflineSampler:
                 raise synth.EngineError(
                     "Snapshot voice does not match its generated source"
                 )
+            else:
+                sample = self.definition.samples[slot.name]
+                selection = renderer.definition.slice
+                if selection != sample.slice:
+                    if slot.source_window is None:
+                        raise synth.EngineError(
+                            "Snapshot voice does not support a source window"
+                        )
+                    window_samples[voice.voice_id] = sample.narrowed(
+                        selection, self.backend
+                    )
         snapshot = snapshot.model_copy(deep=True)
         if snapshot.effect_buses.keys() != self.effect_buses.keys() or any(
             state.frame != snapshot.frame for state in snapshot.effect_buses.values()
@@ -548,6 +563,7 @@ class OfflineSampler:
             audio_lfos[key] = restored
         self.frame = snapshot.frame
         self.voices = {v.voice_id: v for v in snapshot.voices}
+        self._window_samples = window_samples
         self.pending = {a.voice_id: a for a in snapshot.pending}
         self.controls.clear_cache()
         self.controls.contexts = snapshot.contexts
@@ -598,6 +614,7 @@ class OfflineSampler:
                     voice.renderer.fade(action.fade_seconds)
             elif action.action == "stop":
                 self.voices.pop(action.voice_id, None)
+                self._window_samples.pop(action.voice_id, None)
                 self.controls.stop(action.voice_id)
             elif voice := self.voices.get(action.voice_id):
                 time_constant = action.release_time_constant_seconds
@@ -633,15 +650,17 @@ class OfflineSampler:
 
     def _start_voice(self, action: trace.VoiceStart) -> None:
         slot, sample, definition = self._voice_definition(action)
+        narrowed = sample
         if isinstance(definition, sampler.PreparedGeneratedVoice):
             renderer = sampler.GeneratedVoiceRenderer.start(definition, self.backend)
         else:
-            assert sample is not None and action.alignment_frames is not None
+            assert sample is not None and isinstance(slot, instrument.SampleSlot)
+            narrowed = sample.narrowed(definition.slice, self.backend)
             renderer = sampler.SampleVoiceRenderer.start(
                 definition,
-                sample,
+                narrowed,
                 backend=self.backend,
-                alignment_frames=action.alignment_frames,
+                alignment_frames=slot.alignment_frames,
                 variation_frames=action.variation.offset_frames,
             )
         settings = self.slot_settings[slot.name]
@@ -664,6 +683,8 @@ class OfflineSampler:
             slot_sources=self.controls.sources(settings, action, action.velocity),
             crossfade_sources=crossfade_sources,
         )
+        if narrowed is not None and narrowed is not sample:
+            self._window_samples[action.voice_id] = narrowed
 
     def _voice_definition(
         self, action: trace.VoiceStart
@@ -691,11 +712,16 @@ class OfflineSampler:
                 or action.start_frame
                 != sample.slice.start_frame + slot.alignment_frames
                 or action.alignment_frames != slot.alignment_frames
+                or (action.window is None) != (slot.source_window is None)
             ):
                 raise synth.EngineError(
                     "Voice start must match its prepared sample slot"
                 )
-        elif action.source != slot.source or action.variation.offset_frames:
+        elif (
+            action.source != slot.source
+            or action.variation.offset_frames
+            or action.window is not None
+        ):
             raise synth.EngineError(
                 "Voice start must match its prepared generated source"
             )
@@ -759,10 +785,21 @@ class OfflineSampler:
             )
             return slot, None, definition
         assert sample is not None
+        selection = sample.slice
+        if (window := action.window) is not None:
+            if (
+                action.variation.offset_frames
+                or not selection.start_frame
+                <= window.start_frame
+                < window.end_frame
+                <= selection.end_frame
+            ):
+                raise synth.EngineError("Invalid captured sample source window")
+            selection = selection.model_copy(update=window.model_dump())
         return (
             slot,
             sample,
-            sampler.PreparedSampleVoice.model_validate(voice | {"slice": sample.slice}),
+            sampler.PreparedSampleVoice.model_validate(voice | {"slice": selection}),
         )
 
     def _render(self, start: int, frames: int) -> np.ndarray:
@@ -795,7 +832,9 @@ class OfflineSampler:
             common = self.common_settings
             settings = self.slot_settings[voice.template]
             spatial = self.definition.spatial_targets.get(voice.template)
-            sample = self.definition.samples.get(voice.template)
+            sample = self._window_samples.get(
+                voice.voice_id, self.definition.samples.get(voice.template)
+            )
             pitch_ratio = renderer.definition.pitch_ratio
             maximum_step = 0.0
             if sample is not None and self.backend == "native":
@@ -909,6 +948,7 @@ class OfflineSampler:
                 offset += size
             if exhausted or renderer.complete:
                 del self.voices[voice.voice_id]
+                self._window_samples.pop(voice.voice_id, None)
                 self.controls.stop(voice.voice_id)
         for name, bus in self.effect_buses.items():
             bus.mix_returns(sends[name], output, start)
@@ -961,12 +1001,6 @@ class PersistentSampler(OfflineSampler):
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"
             )
-        if definition.document.body.effect_buses or any(
-            s.direct_gain != 1.0 for s in definition.document.body.slots
-        ):
-            raise synth.EngineError(
-                "Sampler effect buses and direct gain require the offline sampler"
-            )
         if any(
             synth.has_stopped_transport(s)
             for s in [definition.document.body.settings, *definition.settings.values()]
@@ -994,10 +1028,15 @@ class PersistentSampler(OfflineSampler):
         self.native_controls: dict[int, NativeSampleControls] = {}
         self.native_generators: dict[int, NativeSampleGenerators] = {}
         self.native_contexts: list[NativeSampleContext] = []
+        self._native_bus_owner = False
 
     def advance(
         self, actions: list[instrument_trace.TraceAction], start: int, end: int
     ) -> np.ndarray:
+        if self._native_bus_owner:
+            raise synth.EngineError(
+                "Sampler effect buses are attached to a native live owner"
+            )
         if len(actions) > self.action_capacity:
             raise synth.EngineError("Persistent sampler action capacity exceeded")
         return super().advance(actions, start, end)
@@ -1044,9 +1083,33 @@ class PersistentSampler(OfflineSampler):
         self.native_voices = snapshot.native_voices.copy()
         self.native_contexts = snapshot.native_contexts.copy()
 
-    def add_to_native_live(self, runtime: object, batch_capacity: int) -> None:
+    def add_to_native_live(
+        self, runtime: object, batch_capacity: int, maximum_block_frames: int
+    ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
+        authored_buses = self.definition.document.body.effect_buses
+        if authored_buses and (self.frame or self._native_bus_owner):
+            raise synth.EngineError("Live sampler effect buses require a fresh sampler")
+        for bus in authored_buses:
+            graph = bus.graph
+            if graph.maximum_block_frames < maximum_block_frames:
+                raise synth.EngineError(
+                    f"Sampler effect bus {bus.name} cannot fit the live block capacity"
+                )
+            if (
+                graph.envelfos
+                or graph.bindings
+                or graph.modulation.routes
+                or graph.modulation.parameters
+                or any(
+                    not isinstance(p, (audio_effects.Gain, audio_effects.TapDelay))
+                    for p in graph.processors
+                )
+            ):
+                raise synth.EngineError(
+                    f"Sampler effect bus {bus.name} requires static gain and tap delay"
+                )
         common = self.common_settings
         for slot in self.definition.document.body.slots:
             sample = self.definition.samples[slot.name]
@@ -1092,6 +1155,7 @@ class PersistentSampler(OfflineSampler):
                     self.definition.equalizer[slot.name],
                 ),
                 filter_order == processing.FilterOrder.after_amplitude,
+                direct_gain=slot.direct_gain,
             )
             rows = []
             smoothing = []
@@ -1386,6 +1450,28 @@ class PersistentSampler(OfflineSampler):
                     route_order=route_order,
                 )
                 self.native_generators[source] = metadata
+        for bus in authored_buses:
+            prepared = self.effect_buses[bus.name]
+            sends = [
+                (self.native_sources[slot.name], send.gain)
+                for slot in self.slots.values()
+                for send in slot.sends
+                if send.bus == bus.name
+            ]
+            runtime.set_effect_graph(
+                *effects.native_live_graph(prepared.renderer.definition),
+                batch_capacity,
+                sampler_bus=(
+                    dumps(bus.model_dump(mode="json"), sort_keys=True),
+                    bus.graph.maximum_block_frames,
+                    (prepared.input_channels[0], prepared.input_channels[1]),
+                    sends,
+                    prepared.returns,
+                ),
+            )
+        if authored_buses:
+            self.effect_buses.clear()
+            self._native_bus_owner = True
 
     def native_live_actions(
         self,
@@ -1621,7 +1707,7 @@ class PersistentSampler(OfflineSampler):
                 assert (
                     sample is not None
                     and isinstance(definition, sampler.PreparedSampleVoice)
-                    and action.alignment_frames is not None
+                    and isinstance(slot, instrument.SampleSlot)
                 )
                 source = self.native_sources[slot.name]
                 voice = next(
@@ -1640,11 +1726,16 @@ class PersistentSampler(OfflineSampler):
                         "Native sample delay is not exactly representable"
                     )
                 position_offset = sample.native_traversal.start_offset(
-                    action.alignment_frames, action.variation.offset_frames
+                    slot.alignment_frames, action.variation.offset_frames
                 )
                 if abs(position_offset) > 2**53:
                     raise synth.EngineError(
                         "Native sample offset is not exactly representable"
+                    )
+                window = action.window
+                if window is not None and window.end_frame > 2**53:
+                    raise synth.EngineError(
+                        "Native sample source window is not exactly representable"
                     )
                 self.native_voices[action.voice_id] = NativeSampleVoice(
                     source=source,
@@ -1675,6 +1766,10 @@ class PersistentSampler(OfflineSampler):
                         position_offset,
                     ]
                 )
+                if window is not None:
+                    encoded[source].append(
+                        [offset, 18, voice, window.start_frame, window.end_frame, 0]
+                    )
                 scopes = set(self.native_controls[source].scopes)
                 if source in self.native_generators:
                     scopes.update(self.native_generators[source].scopes)

@@ -96,6 +96,81 @@ def sample_score(
     return instrument.SampleInstrumentScore.model_validate(raw)
 
 
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
+def test_source_windows_capture_before_delay_and_bound_fractional_reads(
+    direction: str, backend: Literal["numpy", "native", "live"], tmp_path: Path
+) -> None:
+    rate = 48000
+    raw = sample_score(frames=rate, native_rate=rate // 2).model_dump(mode="json")
+    raw["body"]["slices"][0].update(start_frame=64, end_frame=192)
+    raw["body"]["settings"]["controls"] = {"window": {}}
+    slot = raw["body"]["slots"][0]
+    slot["mapping"]["pitch_tracking"] = False
+    slot["playback"] = {
+        "mode": "one_shot",
+        "direction": direction,
+        "start_delay_seconds": "1/9600 s",
+    }
+    slot["source_window"] = {
+        "offset_frames": 4,
+        "offset_depths": {"window": 5},
+        "end_depths": {"window": -9},
+    }
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    audio = np.zeros((rate, 2))
+    audio[:, 0] = (np.arange(rate) % 257) / 512
+    prepared = sample_instrument.prepare(document, {"asset": audio})
+    events: list[PerformanceEvent] = [
+        ControlChange(
+            tick=0, ordinal=0, scope="part", part="main", control="window", value=0.5
+        ),
+        Trigger(tick=64, ordinal=0, part="main", trigger_id="first", key=60),
+        ControlChange(
+            tick=66, ordinal=0, scope="part", part="main", control="window", value=1
+        ),
+        Trigger(tick=512, ordinal=0, part="main", trigger_id="second", key=60),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    output = np.empty((rate, 2))
+    live_state = None
+    offline_state = None
+    # Restore once while delayed, then again with the narrowed cursor in flight.
+    for start, end in pairwise((0, 67, 101, rate)):
+        selected = [a for a in actions if start <= a.tick < end]
+        if backend == "live":
+            engine = live.NativeLiveEngine(
+                {"sample": sample_instrument.PersistentSampler(prepared, voices=2)},
+                rate,
+            )
+            if live_state is not None:
+                engine.restore(live_state)
+            engine.advance_into({"sample": selected}, [], start, end, output[start:end])
+            live_state = engine.snapshot()
+        else:
+            sampler = sample_instrument.OfflineSampler(prepared, backend)
+            if offline_state is not None:
+                sampler.restore(
+                    sample_instrument.SamplerSnapshot.model_validate_json(offline_state)
+                )
+            output[start:end] = sampler.advance(selected, start, end)
+            offline_state = sampler.snapshot().model_dump_json()
+
+    expected = np.zeros((rate, 2))
+    for at, offset, trim in [(69, 6, 4), (517, 9, 9)]:
+        source = (
+            audio[64 + trim : 192 - offset, 0][::-1]
+            if direction == "backward"
+            else audio[64 + offset : 192 - trim, 0]
+        )
+        levels = np.interp(
+            np.arange(2 * len(source)) / 2, np.arange(len(source)), source
+        )
+        expected[at : at + len(levels), 0] = levels
+        expected[at : at + len(levels), 1] = 0.25 * levels
+    check_audio(tmp_path / f"source-window-{direction}-{backend}.wav", output, expected)
+
+
 def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
     backend: Literal["numpy", "native"], tmp_path: Path
 ) -> None:

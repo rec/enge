@@ -242,6 +242,7 @@ pub(super) fn envelopes(
                             duration: Some(Time::ZERO),
                             to: 0.0,
                             curve: 0.0,
+                            progress_table: None,
                         }],
                         release: vec![],
                         bipolar: true,
@@ -498,33 +499,33 @@ fn segments(values: &[envelfo::EnvelopeSegment], scale: Time) -> PyResult<Vec<en
         .iter()
         .map(|value| {
             Ok(match value {
-                envelfo::EnvelopeSegment::Definite(v) => {
-                    if v.progress_table().is_some() {
-                        return Err(invalid(
-                            "Sampled envelope progress requires offline rendering",
-                        ));
-                    }
-                    envelope::Segment {
-                        approach: None,
-                        duration: Some(
-                            exact(v.duration())?
-                                .checked_mul(scale)
-                                .map_err(core_error)?,
-                        ),
-                        to: v.to().value(),
-                        curve: v.curve(),
-                    }
-                }
+                envelfo::EnvelopeSegment::Definite(v) => envelope::Segment {
+                    approach: None,
+                    duration: Some(
+                        exact(v.duration())?
+                            .checked_mul(scale)
+                            .map_err(core_error)?,
+                    ),
+                    to: v.to().value(),
+                    curve: v.curve(),
+                    progress_table: v
+                        .progress_table()
+                        .map(envelope::ProgressTable::new)
+                        .transpose()
+                        .map_err(core_error)?,
+                },
                 envelfo::EnvelopeSegment::Indefinite => envelope::Segment {
                     approach: None,
                     duration: None,
                     to: 0.0,
                     curve: 0.0,
+                    progress_table: None,
                 },
                 envelfo::EnvelopeSegment::Approach(v) => envelope::Segment {
                     duration: Some(Time::ZERO),
                     to: v.transition_to(),
                     curve: 0.0,
+                    progress_table: None,
                     approach: Some(engelfo::approach::ExponentialApproach {
                         clock_units_per_second: scale,
                         asymptote: v.asymptote(),

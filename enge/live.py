@@ -63,7 +63,13 @@ class NativeLiveEngine:
         self.sample_rate = rates.pop()
         self.channels = list(channels.pop())
         self.source_channels = self.channels.copy()
-        self.host_widths: dict[str, int] = {}
+        self.host_widths = (
+            {}
+            if effect_chain is None
+            else _prepare_live_inputs(
+                effect_chain, self.sample_rate, self.source_channels, list(sources)
+            )
+        )
         self.maximum_block_frames = maximum_block_frames
         self.effect_chain = effect_chain
         self.runtime = (
@@ -83,11 +89,10 @@ class NativeLiveEngine:
         )
         for source in sources.values():
             if isinstance(source, sample_instrument.PersistentSampler):
-                source.add_to_native_live(self.runtime, batch_capacity)
+                source.add_to_native_live(
+                    self.runtime, batch_capacity, maximum_block_frames
+                )
         if effect_chain is not None:
-            self.host_widths = _prepare_live_inputs(
-                effect_chain, self.sample_rate, self.source_channels, list(sources)
-            )
             source_routes = {
                 n: list(s.native_sources.values())
                 if isinstance(s, sample_instrument.PersistentSampler)
@@ -139,6 +144,10 @@ class NativeLiveEngine:
                 "shape (frames, channels)"
             )
         host = _validate_host_inputs(self.host_widths, host_inputs, end - start)
+        if self.effect_chain is None and effect_actions:
+            raise synth.EngineError(
+                "Native live effect actions require a host effect chain"
+            )
         for name, source in self.sources.items():
             if isinstance(source, sample_instrument.PersistentSampler):
                 for index, encoded in source.native_live_actions(
@@ -157,10 +166,7 @@ class NativeLiveEngine:
                 )
                 if len(encoded):
                     self.runtime.submit(index, encoded)
-        if self.effect_chain is None:
-            if effect_actions:
-                raise synth.EngineError("Native live engine has no effect chain")
-        else:
+        if self.effect_chain is not None:
             encoded = effects.native_live_actions(
                 self.effect_chain, effect_actions, start, end
             )
@@ -199,6 +205,7 @@ class NativeLiveEngine:
     def restore(self, snapshot: NativeLiveEngineSnapshot) -> None:
         if snapshot.source_names != list(self.sources):
             raise synth.EngineError("Snapshot belongs to different native live sources")
+        self.runtime.validate_snapshot(snapshot.runtime)  # ty: ignore[invalid-argument-type]
         for name, source in self.sources.items():
             source.restore(snapshot.source_states[name])  # ty: ignore[invalid-argument-type]
         self.runtime.restore(snapshot.runtime)  # ty: ignore[invalid-argument-type]

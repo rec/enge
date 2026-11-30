@@ -66,6 +66,34 @@ class PreparedSample(Model, frozen=True):
             self.repeat_span_frames,
         )
 
+    def narrowed(self, selection: Slice, backend: Literal["numpy", "native"]) -> Self:
+        if selection == self.slice:
+            return self
+        if (
+            selection.name != self.slice.name
+            or selection.asset != self.slice.asset
+            or selection.loop is not None
+            or self.slice.loop is not None
+            or not self.slice.start_frame
+            <= selection.start_frame
+            < selection.end_frame
+            <= self.slice.end_frame
+        ):
+            raise EngineError("Invalid captured sample source window")
+        native_traversal = (
+            self.native_traversal.with_source_window(
+                selection.start_frame, selection.end_frame
+            )
+            if backend == "native"
+            else None
+        )
+        # The view shares immutable decoded audio and the Rust-owned buffer.
+        result = self.model_copy(update={"slice": selection})
+        result.__dict__.pop("native_traversal", None)
+        if native_traversal is not None:
+            result.__dict__["native_traversal"] = native_traversal
+        return result
+
     @field_validator("samples")
     @classmethod
     def immutable_audio(cls, samples: np.ndarray) -> np.ndarray:

@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 from test_sample_instrument import sample_score
 from test_synth import check_audio
-from ufor import audio_effects
+from ufor import audio_effects, instrument_trace
 from ufor.events import PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import effects, sample_instrument
+from enge import effects, live, sample_instrument
 from enge.synth import EngineError
 
 
@@ -26,7 +26,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     raw = sample_score(frames=rate).model_dump(mode="json")
     raw["outputs"][0]["stream"]["channels"] = ["left", "right", "aux-left", "aux-right"]
     raw["assets"][0]["audio"]["channels"] = ["mono"]
-    raw["body"]["slices"][0]["end_frame"] = 8
+    raw["body"]["slices"][0]["end_frame"] = 48 if generated else 8
     pan = [
         {"input": "mono", "output": output, "gain": sqrt(0.5)}
         for output in ("aux-left", "aux-right")
@@ -48,6 +48,11 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         ]
     ]
     if generated:
+        raw["body"]["settings"]["controls"] = {"window": {"default": 1}}
+        raw["body"]["slots"][0]["source_window"] = {
+            "offset_depths": {"window": 2},
+            "end_depths": {"window": -1},
+        }
         slot = raw["body"]["slots"][1]
         del slot["slice"], slot["playback"]
         slot["mapping"]["reference_pitch_hz"] = 440
@@ -95,7 +100,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     ]
     score = SampleInstrumentScore.model_validate(raw)
     audio = np.zeros((rate, 1))
-    audio[:8] = 0.25
+    audio[:48] = 0.25
     prepared = sample_instrument.prepare(score, {"asset": audio})
     events: list[PerformanceEvent] = [
         Trigger(tick=0, ordinal=0, part="main", trigger_id="first", key=60),
@@ -109,18 +114,19 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         trace.actions, 0, rate
     )
     expected = np.zeros_like(whole)
-    expected[:8, 2] = 0.125
+    file_frames = 45 if generated else 8
+    expected[:file_frames, 2] = 0.125
     second = np.full(8, 0.25)
     if generated:
         age = np.arange(64)
         level = np.interp(age, [0, 8, 16], [0, 0.25, 1])
         second = level * np.cos(2 * pi * age * 440 / rate)
     trim_level = 0.5 * 10 ** (gain_db / 20)
-    expected[:8, 3] += 0.25 * trim_level * 0.5
+    expected[:file_frames, 3] += 0.25 * trim_level * 0.5
     expected[4 : 4 + len(second), 3] += second * trim_level * 0.25
     for frame in range(48, rate, 48):
         decay = 0.5 ** (frame // 48 - 1)
-        expected[frame : frame + 8, 0] += 0.25 * decay * 0.75
+        expected[frame : frame + file_frames, 0] += 0.25 * decay * 0.75
         length = min(len(second), rate - frame - 4)
         expected[frame + 4 : frame + 4 + length, 0] += second[:length] * decay * 0.5
     check_audio(tmp_path / "shared-sampler-bus.wav", whole, expected)
@@ -130,7 +136,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
         sampler.snapshot().model_dump_json()
     )
-    assert len(snapshot.voices) == int(generated)
+    assert len(snapshot.voices) == (2 if generated else 0)
     assert set(snapshot.effect_buses) == {"trim", "echo"}
     restored = sample_instrument.OfflineSampler(prepared, backend)
     with pytest.raises(EngineError, match="incompatible effect bus state"):
@@ -145,7 +151,133 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         np.concatenate([first, *later]), whole, rtol=0, atol=2e-12
     )
 
-    with pytest.raises(
-        EngineError, match="effect buses and direct gain require the offline"
-    ):
-        sample_instrument.PersistentSampler(prepared)
+    if generated:
+        with pytest.raises(EngineError, match="Generated sampler sources require"):
+            sample_instrument.PersistentSampler(prepared)
+    elif backend == "native":
+        dry = np.zeros_like(expected)
+        dry[:8, 2] = 0.125
+        check_native_bus_returns(prepared, trace.actions, expected, dry, tmp_path)
+
+
+def check_native_bus_returns(
+    prepared: sample_instrument.PreparedSampler,
+    actions: list[instrument_trace.TraceAction],
+    expected: np.ndarray,
+    dry: np.ndarray,
+    tmp_path: Path,
+) -> None:
+    def owner(
+        master: effects.PreparedEffects | None = None, block: int = 127
+    ) -> live.NativeLiveEngine:
+        return live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared, voices=2)},
+            block,
+            master,
+        )
+
+    graph = audio_effects.EffectGraph(
+        scope=audio_effects.AttachmentScope.master,
+        maximum_block_frames=127,
+        inputs=[
+            audio_effects.GraphInput(
+                name="main",
+                channels=prepared.channels,
+                source=audio_effects.MainStream(),
+            ),
+            audio_effects.GraphInput(
+                name="dry",
+                channels=prepared.channels,
+                source=audio_effects.InstrumentStream(
+                    instrument="sample", tap="pre_effect"
+                ),
+            ),
+        ],
+        processors=[audio_effects.Gain(name="passthrough", gain_db=0)],
+        connections=[
+            audio_effects.Connection(
+                processor="passthrough",
+                port="input",
+                source=audio_effects.InputSource(input="main"),
+            )
+        ],
+        output=audio_effects.ProcessorSource(processor="passthrough"),
+    )
+    master = effects.prepare(graph, prepared.sample_rate)
+    post = graph.inputs[1].model_copy(
+        update={
+            "source": audio_effects.InstrumentStream(
+                instrument="sample", tap="post_effect"
+            )
+        }
+    )
+    untouched = sample_instrument.PersistentSampler(prepared, voices=2)
+    with pytest.raises(EngineError, match="no post-effect instrument tap"):
+        live.NativeLiveEngine(
+            {"sample": untouched},
+            127,
+            effects.prepare(
+                graph.model_copy(update={"inputs": [graph.inputs[0], post]}),
+                prepared.sample_rate,
+            ),
+        )
+    assert untouched.effect_buses
+    bypass = owner()
+    with pytest.raises(EngineError, match="require a host effect chain"):
+        bypass.advance_into(
+            {"sample": actions},
+            [audio_effects.StopAction(tick=0, ordinal=0)],
+            0,
+            32,
+            np.empty((32, len(prepared.channels))),
+        )
+    assert bypass.frame == 0
+    bypass.snapshot()
+    with pytest.raises(EngineError, match="cannot fit the live block capacity"):
+        owner(block=128)
+
+    expected_dry = owner(
+        effects.prepare(
+            graph.model_copy(
+                update={
+                    "connections": [
+                        graph.connections[0].model_copy(
+                            update={"source": audio_effects.InputSource(input="dry")}
+                        )
+                    ]
+                }
+            ),
+            prepared.sample_rate,
+        )
+    )
+    tapped = np.empty((127, len(prepared.channels)))
+    expected_dry.advance_into({"sample": actions}, [], 0, 127, tapped)
+    np.testing.assert_array_equal(tapped, dry[:127])
+
+    engine = owner(master)
+    output = np.empty_like(expected)
+    engine.advance_into({"sample": actions}, [], 0, 32, output[:32])
+    snapshot = engine.snapshot()
+    metadata = snapshot.source_states["sample"]
+    assert isinstance(metadata, sample_instrument.PersistentSamplerSnapshot)
+    assert not metadata.state.effect_buses
+    modified = prepared.document.model_dump(mode="json")
+    modified["body"]["effect_buses"][0]["returns"][0]["gain"] = 1.0
+    differing = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(modified),
+        {"asset": prepared.samples["first"].samples},
+    )
+    other = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(differing, voices=2)},
+        127,
+        master,
+    )
+    with pytest.raises(ValueError, match="different live sampler effect buses"):
+        other.restore(snapshot)
+    assert other.frame == 0
+    engine = owner(master)
+    engine.restore(snapshot)
+    for start in range(32, len(output), 127):
+        end = min(start + 127, len(output))
+        engine.advance_into({"sample": []}, [], start, end, output[start:end])
+    check_audio(tmp_path / "native-live-sample-buses.wav", output, expected)

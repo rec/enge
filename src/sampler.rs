@@ -19,6 +19,7 @@ use ufor::samples::playback::{Mapping, ResolvedSlotPlayback, onset_gain};
 use ufor::samples::regions::{self, Tail};
 use ufor::samples::slots::PreparedSlots;
 use ufor::samples::trace;
+use ufor::samples::window::SourceWindow;
 use ufor::score::Score;
 
 #[pyfunction]
@@ -477,6 +478,22 @@ impl SampleTraversal {
         self.cursor
             .start_offset(alignment, variation)
             .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn with_source_window(&self, start_frame: i64, end_frame: i64) -> PyResult<Self> {
+        let cursor = self
+            .cursor
+            .with_source_window(SourceWindow {
+                start_frame,
+                end_frame,
+            })
+            .ok_or_else(|| PyValueError::new_err("Invalid captured sample source window"))?;
+        Ok(Self {
+            buffer: self.buffer.clone(),
+            cursor,
+            end_hold_release_time_constant_seconds: None,
+            repeat_span_frames: None,
+        })
     }
 
     fn initial_state(&self, alignment: i64, variation: i64) -> PyResult<State> {

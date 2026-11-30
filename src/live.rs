@@ -23,8 +23,16 @@ use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains};
+use ufor::samples::window::SourceWindow;
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
+type SamplerBusDefinition = (
+    String,
+    usize,
+    [usize; 2],
+    Vec<(usize, f64)>,
+    Vec<(usize, usize, f64)>,
+);
 
 struct Source {
     runtime: SourceRuntime,
@@ -32,6 +40,13 @@ struct Source {
     consumer: Consumer<ActionBatch>,
     action_scratch: Vec<f64>,
     action_count: usize,
+    sends: Vec<(usize, f64)>,
+}
+
+struct SamplerBus {
+    definition: SamplerBusDefinition,
+    runtime: EffectRuntime,
+    output: Array2<f64>,
 }
 
 #[derive(Clone)]
@@ -42,6 +57,7 @@ enum SourceRuntime {
 
 #[derive(Clone)]
 struct SampleRuntime {
+    direct_gain: f64,
     controls: ControlBank,
     route_maps: Vec<Vec<Mapping>>,
     route_plan: RoutePlan,
@@ -117,6 +133,7 @@ enum SourceSnapshot {
 pub struct LiveRuntimeSnapshot {
     sources: Vec<SourceSnapshot>,
     effects: Option<EffectSnapshot>,
+    sampler_buses: Vec<(SamplerBusDefinition, EffectSnapshot)>,
     frame: usize,
     failed: bool,
 }
@@ -131,6 +148,7 @@ pub struct LiveRuntime {
     action_capacity: usize,
     rate: f64,
     effects: Option<EffectRuntime>,
+    sampler_buses: Vec<SamplerBus>,
     frame: usize,
     failed: bool,
 }
@@ -182,6 +200,7 @@ impl LiveRuntime {
                     consumer,
                     action_scratch: vec![0.0; action_capacity * 6],
                     action_count: 0,
+                    sends: Vec::new(),
                 }
             })
             .collect();
@@ -194,6 +213,7 @@ impl LiveRuntime {
             action_capacity,
             rate,
             effects: None,
+            sampler_buses: Vec::new(),
             frame,
             failed: false,
         })
@@ -223,13 +243,14 @@ impl LiveRuntime {
             action_capacity,
             rate,
             effects: None,
+            sampler_buses: Vec::new(),
             frame: 0,
             failed: false,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (kinds, sources, parameters, output_source, filters, granulators, tap_delays, modulated_delays, widths, main_input, tail_thresholds, port_names, control_plan, impulses, batch_capacity, input_routes=None))]
+    #[pyo3(signature = (kinds, sources, parameters, output_source, filters, granulators, tap_delays, modulated_delays, widths, main_input, tail_thresholds, port_names, control_plan, impulses, batch_capacity, input_routes=None, *, sampler_bus=None))]
     fn set_effect_graph(
         &mut self,
         kinds: Vec<u8>,
@@ -248,8 +269,12 @@ impl LiveRuntime {
         impulses: crate::effects::runtime::convolution::Definitions<'_>,
         batch_capacity: usize,
         input_routes: Option<Vec<Vec<i64>>>,
+        sampler_bus: Option<SamplerBusDefinition>,
     ) -> PyResult<()> {
-        if self.frame != 0 || self.effects.is_some() || batch_capacity == 0 {
+        if self.frame != 0
+            || (sampler_bus.is_none() && self.effects.is_some())
+            || batch_capacity == 0
+        {
             return Err(PyValueError::new_err("Invalid live effect graph setup"));
         }
         let inputs = widths
@@ -257,7 +282,32 @@ impl LiveRuntime {
             .checked_sub(kinds.len())
             .ok_or_else(|| PyValueError::new_err("Invalid live effect port widths"))?;
         let routes = input_routes.unwrap_or_else(|| vec![vec![-1]]);
-        if routes.len() != inputs
+        if let Some((_, maximum, pair, sends, returns)) = &sampler_bus {
+            if inputs != 1
+                || routes != [vec![-1]]
+                || kinds.iter().any(|kind| !matches!(kind, 0 | 5))
+                || widths.first() != Some(&2)
+                || widths.get(output_source) != Some(&2)
+                || *maximum < self.maximum_block_frames
+                || pair[0] == pair[1]
+                || pair.iter().any(|channel| *channel >= self.channels)
+                || sends.iter().any(|(source, gain)| {
+                    !matches!(
+                        self.sources.get(*source).map(|s| &s.runtime),
+                        Some(SourceRuntime::Sample(_))
+                    ) || !gain.is_finite()
+                        || *gain < 0.0
+                })
+                || returns.is_empty()
+                || returns.iter().any(|(input, output, gain)| {
+                    *input >= 2 || *output >= self.channels || !gain.is_finite()
+                })
+            {
+                return Err(PyValueError::new_err(
+                    "Invalid native sampler effect bus setup",
+                ));
+            }
+        } else if routes.len() != inputs
             || routes.iter().enumerate().any(|(input, route)| {
                 route.is_empty()
                     || route
@@ -290,9 +340,23 @@ impl LiveRuntime {
             self.action_capacity,
             batch_capacity,
         )?;
-        self.output_scratch =
-            Array2::zeros((self.maximum_block_frames, prepared.widths[output_source]));
-        self.effects = Some(prepared);
+        if let Some(definition) = sampler_bus {
+            let bus = self.sampler_buses.len();
+            for (source, gain) in &definition.3 {
+                if *gain != 0.0 {
+                    self.sources[*source].sends.push((bus, *gain));
+                }
+            }
+            self.sampler_buses.push(SamplerBus {
+                definition,
+                runtime: prepared,
+                output: Array2::zeros((self.maximum_block_frames, 2)),
+            });
+        } else {
+            self.output_scratch =
+                Array2::zeros((self.maximum_block_frames, prepared.widths[output_source]));
+            self.effects = Some(prepared);
+        }
         Ok(())
     }
 
@@ -361,7 +425,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (traversal, routes, envelope, minimum_hold_frames, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000))]
+    #[pyo3(signature = (traversal, routes, envelope, minimum_hold_frames, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0))]
     fn add_sample(
         &mut self,
         traversal: &SampleTraversal,
@@ -373,6 +437,7 @@ impl LiveRuntime {
         filters: Inputs<'_>,
         filter_after_amplitude: bool,
         max_records: usize,
+        direct_gain: f64,
     ) -> PyResult<usize> {
         let mut cursor = traversal.start();
         let rate = cursor.rate();
@@ -384,6 +449,8 @@ impl LiveRuntime {
             || routes.as_array().iter().any(|v| !v.is_finite())
             || !minimum_hold_frames.is_finite()
             || minimum_hold_frames < 0.0
+            || !direct_gain.is_finite()
+            || direct_gain < 0.0
         {
             return Err(PyValueError::new_err("Invalid live sample source"));
         }
@@ -401,6 +468,7 @@ impl LiveRuntime {
             .map(|_| amplitude.start())
             .collect::<NativeResult<_>>()?;
         let runtime = SampleRuntime {
+            direct_gain,
             controls: ControlBank::new(Vec::new(), Vec::new(), voices, 0),
             route_maps: vec![Vec::new(); 5],
             route_plan: RoutePlan::default(),
@@ -448,6 +516,7 @@ impl LiveRuntime {
             consumer,
             action_scratch: vec![0.0; self.action_capacity * 6],
             action_count: 0,
+            sends: Vec::new(),
         });
         Ok(self.sources.len() - 1)
     }
@@ -832,12 +901,17 @@ impl LiveRuntime {
         Ok(LiveRuntimeSnapshot {
             sources: self.sources.iter().map(|v| v.runtime.snapshot()).collect(),
             effects: self.effects.as_ref().map(EffectRuntime::snapshot),
+            sampler_buses: self
+                .sampler_buses
+                .iter()
+                .map(|bus| (bus.definition.clone(), bus.runtime.snapshot()))
+                .collect(),
             frame: self.frame,
             failed: self.failed,
         })
     }
 
-    fn restore(&mut self, snapshot: &LiveRuntimeSnapshot) -> PyResult<()> {
+    fn validate_snapshot(&self, snapshot: &LiveRuntimeSnapshot) -> PyResult<()> {
         if snapshot.failed {
             return Err(PyValueError::new_err(
                 "Cannot restore a failed live snapshot",
@@ -859,6 +933,24 @@ impl LiveRuntime {
         if let (Some(effects), Some(state)) = (&self.effects, &snapshot.effects) {
             effects.validate_snapshot(state)?;
         }
+        if self.sampler_buses.len() != snapshot.sampler_buses.len() {
+            return Err(PyValueError::new_err(
+                "Snapshot belongs to different live sampler effect buses",
+            ));
+        }
+        for (bus, (definition, state)) in self.sampler_buses.iter().zip(&snapshot.sampler_buses) {
+            if &bus.definition != definition {
+                return Err(PyValueError::new_err(
+                    "Snapshot belongs to different live sampler effect buses",
+                ));
+            }
+            bus.runtime.validate_snapshot(state)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, snapshot: &LiveRuntimeSnapshot) -> PyResult<()> {
+        self.validate_snapshot(snapshot)?;
         for (source, state) in self.sources.iter_mut().zip(&snapshot.sources) {
             source.runtime.restore(state)?;
             while source.consumer.pop().is_ok() {}
@@ -868,6 +960,9 @@ impl LiveRuntime {
             effects.restore(state)?;
             while effects.consumer.pop().is_ok() {}
             effects.action_count = 0;
+        }
+        for (bus, (_, state)) in self.sampler_buses.iter_mut().zip(&snapshot.sampler_buses) {
+            bus.runtime.restore(state)?;
         }
         self.frame = snapshot.frame;
         self.failed = false;
@@ -913,6 +1008,10 @@ impl LiveRuntime {
                 "effect",
             )?;
         }
+        for bus in &mut self.sampler_buses {
+            bus.runtime.inputs.fill(0.0);
+            bus.output.fill(0.0);
+        }
         for (index, source) in self.sources.iter_mut().enumerate() {
             let mut scratch = ArrayViewMut2::from_shape(
                 (frames, self.channels),
@@ -927,17 +1026,63 @@ impl LiveRuntime {
                 &source.action_scratch[..source.action_count * 6],
             )?;
             source.action_count = 0;
+            for &(index, gain) in &source.sends {
+                let bus = &mut self.sampler_buses[index];
+                let pair = bus.definition.2;
+                for frame in 0..frames {
+                    for channel in 0..2 {
+                        bus.runtime.inputs[[0, frame, channel]] +=
+                            scratch[[frame, pair[channel]]] * gain;
+                    }
+                }
+            }
+            let gain = match &source.runtime {
+                SourceRuntime::Generated(_) => 1.0,
+                SourceRuntime::Sample(runtime) => runtime.direct_gain,
+            };
             if let Some(effects) = &mut self.effects {
                 for (input, route) in effects.input_routes.iter().enumerate() {
                     if route == &[-1] || route.contains(&(index as i64)) {
                         for ((frame, channel), value) in scratch.indexed_iter() {
-                            effects.inputs[[input, frame, channel]] += *value;
+                            effects.inputs[[input, frame, channel]] += *value * gain;
                         }
                     }
                 }
             } else {
                 for (mixed, value) in self.output_scratch.iter_mut().zip(scratch.iter()) {
-                    *mixed += *value;
+                    *mixed += *value * gain;
+                }
+            }
+        }
+        for bus in &mut self.sampler_buses {
+            if bus.runtime.inputs.iter().any(|value| !value.is_finite()) {
+                return Err(NativeError::Message("Non-finite live sampler effect input"));
+            }
+            bus.runtime.process(&mut bus.output, frames, self.frame)?;
+            if bus
+                .output
+                .iter()
+                .take(frames * 2)
+                .any(|value| !value.is_finite())
+            {
+                return Err(NativeError::Message(
+                    "Non-finite live sampler effect output",
+                ));
+            }
+            for &(source, target, gain) in &bus.definition.4 {
+                if let Some(effects) = &mut self.effects {
+                    for (input, route) in effects.input_routes.iter().enumerate() {
+                        if route == &[-1] {
+                            for frame in 0..frames {
+                                effects.inputs[[input, frame, target]] +=
+                                    bus.output[[frame, source]] * gain;
+                            }
+                        }
+                    }
+                } else {
+                    for frame in 0..frames {
+                        self.output_scratch[[frame, target]] += bus.output[[frame, source]] * gain;
+                    }
                 }
             }
         }
@@ -1057,6 +1202,7 @@ impl SourceRuntime {
             }
             (Self::Sample(runtime), SourceSnapshot::Sample(state)) => {
                 if runtime.routes != state.routes
+                    || runtime.direct_gain != state.direct_gain
                     || runtime.spatial != state.spatial
                     || runtime.initial_cursor != state.initial_cursor
                     || runtime.controls.control_definitions != state.controls.control_definitions
@@ -1492,6 +1638,24 @@ impl SampleRuntime {
                 self.release_frames[voice] = None;
                 self.fade_starts[voice] = None;
                 self.fade_gains[voice] = 1.0;
+            }
+            18 => {
+                let [start, end] = [action[3], action[4]];
+                if !self.active[voice]
+                    || self.ages[voice] != 0
+                    || action[5] != 0.0
+                    || ![start, end]
+                        .iter()
+                        .all(|v| (0.0..=9007199254740992.0).contains(v) && v.fract() == 0.0)
+                {
+                    return Err(NativeError::Message("Invalid live sample source window"));
+                }
+                self.cursors[voice] = self.cursors[voice]
+                    .with_source_window(SourceWindow {
+                        start_frame: start as i64,
+                        end_frame: end as i64,
+                    })
+                    .ok_or(NativeError::Message("Invalid live sample source window"))?;
             }
             1 | 17 => {
                 let time_constant = (kind == 17).then_some(action[3]);
