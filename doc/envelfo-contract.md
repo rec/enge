@@ -79,6 +79,20 @@ and resets it when a new voice starts. The
 [sampler regression](../test/test_sample_lfo_modulation.py) checks NumPy,
 native offline and native live playback against the same phase and gain trace.
 
+## Choke-specific captured releases
+
+A sample retirement can supply `release_time_constant_seconds` for a victim
+whose release starts with a captured exponential approach. The sampler applies
+the choke at the addressed output frame, including while the pedal is held, and
+cancels a pending sample start. EnveLFO captures the current envelope level and
+uses the supplied time constant with the victim's authored minimum, threshold,
+and remaining release segments. Sustain loops exit through the existing cursor
+release. Continuous loops keep wrapping until the voice ends.
+
+The resolved release is part of the existing amplitude snapshot state. An
+explicit later retirement can shorten a running exponential from its current
+level. uFor's authored sampler trace emits one retirement per logical voice.
+
 ## Native uFor preparation boundary
 
 The native dependency is now the single Git-distributed `engelfo` crate. Rust

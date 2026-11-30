@@ -17,8 +17,8 @@ allocation-audit = []
 rubberband = ["dep:enge-rubberband"]
 
 [dependencies]
-engelfo = { git = "ssh://git@github.com/rec/envelfo.git", rev = "72ac6e24f960366a119aa98622753f80bc2b4b3e", default-features = false }
-ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "e1340210e76950714962d213a71f548d76a14940" }
+engelfo = { git = "ssh://git@github.com/rec/envelfo.git", rev = "fb8b81265dfe713be2befbdf38cb8b0eec7c461f", default-features = false }
+ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "3b6a29b97f1c63f414a5925f343ed166bdad6936" }
 serde_json = "1"
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["extension-module"] }

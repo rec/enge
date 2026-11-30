@@ -497,7 +497,13 @@ class OfflineSampler:
                 self.voices.pop(action.voice_id, None)
                 self.controls.stop(action.voice_id)
             elif voice := self.voices.get(action.voice_id):
-                if voice.renderer.release():
+                time_constant = action.release_time_constant_seconds
+                started = (
+                    voice.renderer.release()
+                    if time_constant is None
+                    else voice.renderer.choke_release(time_constant)
+                )
+                if started:
                     assert voice.renderer.release_frame is not None
                     release_at = (
                         Fraction(action.tick, self.definition.sample_rate)
@@ -1506,13 +1512,15 @@ class PersistentSampler(OfflineSampler):
                     kind = {"release": 1, "stop": 2, "fade": 5}[action.action]
                     if action.tick < voice.started_frame:
                         kind = 2
-                    duration = (
-                        0.0
-                        if action.fade_seconds is None
-                        else action.fade_seconds * self.definition.sample_rate
-                    )
+                    value = 0.0
+                    if kind == 5:
+                        assert action.fade_seconds is not None
+                        value = action.fade_seconds * self.definition.sample_rate
+                    elif kind == 1 and action.release_time_constant_seconds is not None:
+                        kind = 17
+                        value = action.release_time_constant_seconds
                     encoded[voice.source].append(
-                        [offset, kind, voice.slot, duration, 0, 0]
+                        [offset, kind, voice.slot, value, 0, 0]
                     )
                     if kind == 2:
                         active[voice.source][voice.slot] = False

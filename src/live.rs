@@ -1357,25 +1357,54 @@ impl SampleRuntime {
                 self.fade_starts[voice] = None;
                 self.fade_gains[voice] = 1.0;
             }
-            1 => {
-                if self.active[voice] && self.release_frames[voice].is_none() {
-                    if self.delays[voice] > 0 {
-                        self.active[voice] = false;
-                        self.generator_active[voice] = false;
-                        return Ok(());
-                    }
+            1 | 17 => {
+                let time_constant = (kind == 17).then_some(action[3]);
+                if time_constant.is_some_and(|v| {
+                    !v.is_finite() || v < 0.0 || action[4] != 0.0 || action[5] != 0.0
+                }) {
+                    return Err(NativeError::Message("Invalid live sample choke release"));
+                }
+                let previous = self.release_frames[voice];
+                if !self.active[voice] || (previous.is_some() && time_constant.is_none()) {
+                    return Ok(());
+                }
+                if self.delays[voice] > 0 {
+                    self.active[voice] = false;
+                    self.generator_active[voice] = false;
+                    return Ok(());
+                }
+                let hold = if time_constant.is_some() {
+                    0.0
+                } else {
+                    self.minimum_hold_frames
+                };
+                if previous.is_none() {
                     self.start_generators(voice, frame)?;
                     if let Some(generators) = &mut self.generators {
                         generators.release_voice(
                             voice,
                             frame,
                             self.ages[voice],
-                            frame_time(self.minimum_hold_frames)?,
+                            frame_time(hold)?,
                         )?;
                     }
-                    let release_frame = (self.ages[voice] as f64).max(self.minimum_hold_frames);
-                    self.release_frames[voice] = Some(release_frame);
                 }
+                let age = self.ages[voice];
+                if let Some(seconds) = time_constant {
+                    self.amplitude.settle(
+                        &mut self.amplitude_states[voice],
+                        previous.map(frame_time).transpose()?,
+                        age,
+                    )?;
+                    self.amplitude.choke_release(
+                        &mut self.amplitude_states[voice],
+                        age,
+                        seconds,
+                    )?;
+                }
+                let release_frame = (age as f64).max(hold);
+                self.release_frames[voice] =
+                    Some(previous.map_or(release_frame, |v| v.min(release_frame)));
             }
             2 => {
                 self.active[voice] = false;

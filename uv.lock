@@ -3,11 +3,11 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-11-23T12:17:19.514123Z"
+exclude-newer = "2026-11-23T12:26:07.289769Z"
 exclude-newer-span = "P1W"
 
 [manifest]
-overrides = [{ name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=e1340210e76950714962d213a71f548d76a14940" }]
+overrides = [{ name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=3b6a29b97f1c63f414a5925f343ed166bdad6936" }]
 
 [[package]]
 name = "annotated-types"
@@ -61,7 +61,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "envelfo", git = "https://github.com/rec/envelfo.git?rev=72ac6e24f960366a119aa98622753f80bc2b4b3e" },
+    { name = "envelfo", git = "https://github.com/rec/envelfo.git?rev=fb8b81265dfe713be2befbdf38cb8b0eec7c461f" },
     { name = "middy", git = "https://github.com/rec/middy.git?rev=145a4808b4829782f260ed5afced53793f6a030f" },
     { name = "numpy", specifier = ">=2.4.1" },
     { name = "pint", specifier = ">=0.25.3" },
@@ -82,7 +82,7 @@ dev = [
 [[package]]
 name = "envelfo"
 version = "0.1.0"
-source = { git = "https://github.com/rec/envelfo.git?rev=72ac6e24f960366a119aa98622753f80bc2b4b3e#72ac6e24f960366a119aa98622753f80bc2b4b3e" }
+source = { git = "https://github.com/rec/envelfo.git?rev=fb8b81265dfe713be2befbdf38cb8b0eec7c461f#fb8b81265dfe713be2befbdf38cb8b0eec7c461f" }
 dependencies = [
     { name = "ufor" },
 ]
@@ -512,7 +512,7 @@ wheels = [
 [[package]]
 name = "ufor"
 version = "0.2.1"
-source = { git = "ssh://git@github.com/rec/ufor.git?rev=e1340210e76950714962d213a71f548d76a14940#e1340210e76950714962d213a71f548d76a14940" }
+source = { git = "ssh://git@github.com/rec/ufor.git?rev=3b6a29b97f1c63f414a5925f343ed166bdad6936#3b6a29b97f1c63f414a5925f343ed166bdad6936" }
 dependencies = [
     { name = "pydantic" },
     { name = "reccy" },

@@ -195,6 +195,29 @@ impl Amplitude {
         )
     }
 
+    pub(crate) fn choke_release(
+        &self,
+        state: &mut AmplitudeState,
+        age: usize,
+        time_constant_seconds: f64,
+    ) -> NativeResult<()> {
+        let ordinal = state
+            .ordinal
+            .checked_add(1)
+            .ok_or(NativeError::Message("Amplitude ordinal overflow"))?;
+        self.body
+            .choke_release_with_storage(
+                &mut state.state,
+                &mut state.storage,
+                frame_position(age)?,
+                ordinal,
+                time_constant_seconds,
+            )
+            .map_err(error)?;
+        state.ordinal = ordinal;
+        Ok(())
+    }
+
     pub(crate) fn value(&self, state: &AmplitudeState, age: usize) -> NativeResult<Value> {
         self.body
             .value(

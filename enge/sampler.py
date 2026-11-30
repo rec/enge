@@ -7,8 +7,10 @@ from math import ceil, cos, isfinite, pi
 from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
+from envelfo import runtime
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from ufor.base import Model
+from ufor.envelfo import EnvelopeState
 from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackMode
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
@@ -293,6 +295,24 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
         if self.complete:
             return False
         return super().release()
+
+    def choke_release(self, time_constant_seconds: float) -> bool:
+        """Enter or shorten the captured release at the choking frame."""
+        if self.complete:
+            return False
+        frame = Fraction(self.frame_count)
+        state = self.amplitude_states[self.lifetime_op]
+        assert isinstance(state.runtime, EnvelopeState)
+        self.amplitude_states[self.lifetime_op] = runtime.choke_release(
+            self.definition.envelope,
+            state,
+            frame / self.definition.sample_rate,
+            state.runtime.ordinal + 1,
+            time_constant_seconds,
+        )
+        previous = self.release_frame
+        self.release_frame = frame if previous is None else min(previous, frame)
+        return previous is None
 
     def active_frames(self, frames: int) -> int:
         if self.complete:

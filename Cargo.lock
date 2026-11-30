@@ -194,7 +194,7 @@ dependencies = [
 [[package]]
 name = "engelfo"
 version = "0.1.0"
-source = "git+ssh://git@github.com/rec/envelfo.git?rev=72ac6e24f960366a119aa98622753f80bc2b4b3e#72ac6e24f960366a119aa98622753f80bc2b4b3e"
+source = "git+ssh://git@github.com/rec/envelfo.git?rev=fb8b81265dfe713be2befbdf38cb8b0eec7c461f#fb8b81265dfe713be2befbdf38cb8b0eec7c461f"
 dependencies = [
  "num-rational",
  "sha2 0.10.9",
@@ -788,7 +788,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ufor"
 version = "0.1.0"
-source = "git+ssh://git@github.com/rec/ufor.git?rev=e1340210e76950714962d213a71f548d76a14940#e1340210e76950714962d213a71f548d76a14940"
+source = "git+ssh://git@github.com/rec/ufor.git?rev=3b6a29b97f1c63f414a5925f343ed166bdad6936#3b6a29b97f1c63f414a5925f343ed166bdad6936"
 dependencies = [
  "serde",
  "serde_json",
