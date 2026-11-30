@@ -588,6 +588,52 @@ def test_trigger_envelfo_playback_matches_persistent_native(
     np.testing.assert_allclose(replay, actual[37886:], atol=0)
 
 
+@pytest.mark.parametrize("target", ["envelope", "envelfo"])
+def test_offline_native_samples_reversed_one_shot_envelopes(
+    tmp_path: Path, target: str
+) -> None:
+    raw = lfo_score("synth", "voice").model_dump(mode="json")
+    voice = raw["body"]["voices"][0]
+    envelope = {
+        "kind": "envelope",
+        "initial": 0.25,
+        "segments": [
+            {"duration": "1/8 s", "to": 0.5, "curve": -2},
+            {"duration": "0 s", "to": 0.75},
+            {"duration": "3/8 s", "to": 1},
+        ],
+        "release": [{"duration": "1/8 s", "to": 0}],
+    }
+    if target == "envelope":
+        voice["envelope"] = envelope
+    else:
+        voice["envelfos"]["envelfo"] = envelope
+        voice["modulation"]["sources"][0]["minimum"] = 0
+        voice["modulation"]["routes"][0]["points"][0]["input"] = 0
+    document = SynthInstrumentScore.model_validate(raw)
+    actions = prepare_trace(
+        document.body,
+        [
+            onset(0, pitch=110).model_copy(update={"controls": {}}),
+            EnvelfoChange(
+                tick=12000,
+                ordinal=0,
+                target=target,
+                name="envelfo" if target == "envelfo" else None,
+                part="main",
+                trigger_id="note",
+                action="reverse",
+            ),
+            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+        ],
+        seed=0,
+    ).actions
+    definition = prepare(document)
+    expected = OfflineSynth(definition, "numpy").advance(actions, 0, 48000)
+    actual = OfflineSynth(definition, "native").advance(actions, 0, 48000)
+    check_audio(tmp_path / f"reverse-one-shot-{target}.wav", actual, expected)
+
+
 @pytest.mark.parametrize("playback", ["loop", "ping_pong"])
 @pytest.mark.parametrize("named", [False, True])
 def test_envelope_playback_and_immediate_release_match_persistent_native(

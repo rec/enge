@@ -96,7 +96,17 @@ fn span_rows(
     let spans = if modulation {
         modulation_frame_spans(initial, parts, elapsed, speed, frames, sample_rate)
     } else {
-        frame_spans(initial, parts, elapsed, speed, frames, sample_rate, release)
+        let held_at_end = envelope.hold() && !envelope.release().is_empty();
+        let silence_at_end = release || (speed < 0.into() && !held_at_end);
+        frame_spans(
+            initial,
+            parts,
+            elapsed,
+            speed,
+            frames,
+            sample_rate,
+            silence_at_end,
+        )
     }
     .map_err(invalid)?;
     Ok(Some(
@@ -110,7 +120,7 @@ fn span_rows(
                     span.delta,
                     span.origin,
                     span.duration_frames,
-                    0.0,
+                    span.origin_frame as f64,
                     span.curve,
                 ]
             })

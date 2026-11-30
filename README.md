@@ -368,6 +368,10 @@ available pytest workers and work-stealing to balance long audio cases. Use
 not skipped when compilation is unavailable. `cargo fmt --check` and
 `cargo clippy --locked --all-targets -- -D warnings` check the Rust source.
 
+The offline native renderer uses Rust uFor to prepare forward and reverse
+one-shot envelope spans for amplitude and seconds-clock modulation. Python
+still manages generator commands and phase transitions.
+
 Run one full suite at a time on a shared development machine, including when
 verifying uFor or safaz. Prepare the native extension once, then use
 `uv run --no-sync pytest` for repeated verification of unchanged Rust code.

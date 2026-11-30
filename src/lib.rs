@@ -62,7 +62,7 @@ fn envelope_spans(envelope: PyReadonlyArray2<'_, f64>, count: usize) -> PyResult
             || last != last.floor()
             || !span[7].is_finite()
             || !span[5].is_finite()
-            || span[5] <= 0.0
+            || span[5] == 0.0
         {
             return Err(PyValueError::new_err("Invalid native envelope span"));
         }

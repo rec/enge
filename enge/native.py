@@ -76,7 +76,7 @@ def envelope_spans(
 ) -> np.ndarray:
     """Resolve half-open integer spans without rounding rational boundaries.
 
-    Rows contain first, last, entry, delta, progress origin, denominator, and
+    Rows contain first, last, entry, delta, progress origin, signed denominator,
     local index origin, and curve. Rust evaluates each segment per sample.
     Later rows overwrite earlier rows, including the release's terminal level.
     """
@@ -86,7 +86,26 @@ def envelope_spans(
     runtime = state.runtime
     assert isinstance(runtime, EnvelopeState)
     position = runtime.position
-    if position.direction == -1:
+    if backend == "native" and not position.paused and position.rate:
+        prepared = _native.prepare_envelope_spans(
+            envelope.model_dump_json(),
+            (
+                runtime.segment_index,
+                runtime.start_value,
+                (
+                    position.at.as_integer_ratio(),
+                    position.coordinate.as_integer_ratio(),
+                    (position.direction * position.rate).as_integer_ratio(),
+                ),
+                runtime.phase == "release",
+            ),
+            start,
+            frames,
+            sample_rate,
+        )
+        if prepared is not None:
+            return prepared
+    if backend == "numpy" and position.direction == -1:
         return np.array(
             [
                 [
@@ -110,25 +129,6 @@ def envelope_spans(
             ],
             dtype=np.float64,
         )
-    if backend == "native" and not position.paused and position.rate:
-        prepared = _native.prepare_envelope_spans(
-            envelope.model_dump_json(),
-            (
-                runtime.segment_index,
-                runtime.start_value,
-                (
-                    position.at.as_integer_ratio(),
-                    position.coordinate.as_integer_ratio(),
-                    position.rate.as_integer_ratio(),
-                ),
-                runtime.phase == "release",
-            ),
-            start,
-            frames,
-            sample_rate,
-        )
-        if prepared is not None:
-            return prepared
     if backend == "native" or position.paused or not position.rate:
         value = envelfo_at(envelope, state, Fraction(start, sample_rate))
         return np.array(

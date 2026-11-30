@@ -1767,7 +1767,9 @@ class ControlRenderer:
                 frames,
                 envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
             )
-        if position.direction != 1:
+        if position.direction != 1 and (
+            self.backend != "native" or isinstance(body, LFO)
+        ):
             return None
         if isinstance(body, LFO):
             if not frames:
@@ -1783,7 +1785,9 @@ class ControlRenderer:
             )
             return body.center + (samples[:, 0] - body.center) * samples[:, 1]
         assert isinstance(body, Envelope)
-        if body.playback != PlaybackMode.once or position.coordinate < 0:
+        if body.playback != PlaybackMode.once or (
+            position.coordinate < 0 and position.direction == 1
+        ):
             return None
         release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
         if not frames:
@@ -1797,7 +1801,7 @@ class ControlRenderer:
                     (
                         position.at.as_integer_ratio(),
                         position.coordinate.as_integer_ratio(),
-                        position.rate.as_integer_ratio(),
+                        (position.direction * position.rate).as_integer_ratio(),
                     ),
                     release,
                 ),
