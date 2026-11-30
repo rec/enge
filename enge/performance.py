@@ -12,8 +12,8 @@ from ufor.samples.instrument import SampleInstrumentScore
 from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Tuning
 
-from ._native import MidiHeldNotes, PreparedMidiBindings
-from .score_library import _library_source
+from ._native import MidiHeldNotes, PreparedMidiBindings, PreparedScoreLibrary
+from .score_library import prepare_library
 
 
 class MidiConverter:
@@ -65,16 +65,16 @@ class MidiConverter:
         cls,
         *,
         source: str,
-        library: Library | Path,
+        library: Library | Path | PreparedScoreLibrary,
         selector: str,
         max_held_notes: int = 4096,
     ) -> Self:
-        """Resolve MIDI bindings from a Library or an explicit library.toml path."""
+        """Resolve MIDI bindings from the supplied score library."""
         converter = cls.__new__(cls)
         converter._initialize(source, max_held_notes)
         converter._bindings = PreparedMidiBindings.from_library(
             selector,
-            *_library_source(library),
+            prepare_library(library),
         )
         return converter
 

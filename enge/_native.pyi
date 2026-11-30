@@ -524,14 +524,21 @@ def prepare_channel_routes(
     spatial: tuple[str, float, float] | None = None,
 ) -> list[list[float]]: ...
 
+class PreparedScoreLibrary:
+    def __init__(
+        self,
+        source: Path
+        | list[tuple[str, str, str | None, str | None, list[str], str | None]],
+        max_depth: int,
+    ) -> None: ...
+    def materialize_instrument(self, selector: str) -> str: ...
+
 class PreparedMidiBindings:
     def __init__(self, score: str, context: str) -> None: ...
     @staticmethod
     def from_library(
         selector: str,
-        source: Path
-        | list[tuple[str, str, str | None, str | None, list[str], str | None]],
-        max_depth: int,
+        library: PreparedScoreLibrary,
     ) -> PreparedMidiBindings: ...
     def parts(self) -> list[str]: ...
     def note_route(self, channel: int) -> tuple[str, bool] | None: ...
@@ -546,11 +553,6 @@ class PreparedMidiBindings:
         self, channel: int, key: int, value: int
     ) -> tuple[str, float] | None: ...
 
-def materialize_instrument(
-    selector: str,
-    source: Path | list[tuple[str, str, str | None, str | None, list[str], str | None]],
-    max_depth: int,
-) -> str: ...
 def prepare_tx81z_operators(
     patch: bytes, additional: bytes
 ) -> tuple[int, int, list[tuple[dict[str, object], dict[str, object]]]]: ...

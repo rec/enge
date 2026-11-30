@@ -59,6 +59,11 @@ For a score library, configure the converter with
 Pass a `Path` to an explicit `library.toml` to discover declarative scores and
 prepare their bindings in Rust. Pass a host-provided `Library` when the host
 supplies authored entries, including executed Python scores.
+Use `enge.score_library.prepare_library` to load those entries once when
+preparing several converters or materializing instruments from the same
+library. Pass the returned library to `MidiConverter.from_library` and
+`enge.score_library.materialize_instrument`. Load a fresh library to pick up
+changes to the source entries.
 
 The host supplies integer destination ticks and nonnegative integer ordinals.
 Pairs `(tick, ordinal)` must increase strictly, including ignored messages;

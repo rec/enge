@@ -21,7 +21,7 @@ use ufor::yamaha::{
 };
 use ufor::yamaha::{dx7, tx81z};
 
-use crate::score_library::{self, LibrarySource};
+use crate::score_library::PreparedScoreLibrary;
 
 type OperatorTuning<'py> = (PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>);
 
@@ -404,12 +404,11 @@ impl PreparedMidiBindings {
     }
 
     #[staticmethod]
-    fn from_library(selector: &str, source: LibrarySource, max_depth: usize) -> PyResult<Self> {
+    fn from_library(selector: &str, library: &PreparedScoreLibrary) -> PyResult<Self> {
         let limits = PreparationLimits::default();
         let prepare = || {
             let selector = selector.parse()?;
-            score_library::prepare(source, max_depth, limits)?
-                .prepare_midi_bindings(&selector, limits)
+            library.0.prepare_midi_bindings(&selector, limits)
         };
         prepare()
             .map(Self)

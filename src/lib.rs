@@ -209,10 +209,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_class::<live::LiveRuntime>()?;
     module.add_class::<performance::PreparedMidiBindings>()?;
-    module.add_function(wrap_pyfunction!(
-        score_library::materialize_instrument,
-        module
-    )?)?;
+    module.add_class::<score_library::PreparedScoreLibrary>()?;
     module.add_class::<performance::MidiHeldNotes>()?;
     module.add_class::<performance::MidiFileClock>()?;
     module.add_class::<performance::PreparedOscillator>()?;

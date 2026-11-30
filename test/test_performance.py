@@ -16,6 +16,7 @@ from ufor.synth import SynthInstrumentScore
 from ufor.tuning import Computed, FrequencyTable, Tuning
 
 from enge.performance import MidiConverter
+from enge.score_library import materialize_instrument, prepare_library
 
 
 @pytest.fixture
@@ -114,8 +115,12 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
             '[[libraries]]\nname = "session"\nroot = "local scores"\n',
             encoding="utf-8",
         )
+    prepared = prepare_library(source)
+    materialized = materialize_instrument(prepared, "session:/instruments/main")
+    assert type(materialized) is type(target)
+    assert materialized.body == target.body
     converter = MidiConverter.from_library(
-        source="keyboard", library=source, selector="session:/midi/input"
+        source="keyboard", library=prepared, selector="session:/midi/input"
     )
     control = converter.feed(
         messages.ControlChange(channel=2, controller=11, value=127), tick=2, ordinal=0

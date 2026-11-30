@@ -11,22 +11,23 @@ from . import _native
 
 
 def materialize_instrument(
-    library: Library | Path, selector: str
+    library: Library | Path | _native.PreparedScoreLibrary, selector: str
 ) -> SynthInstrumentScore | SampleInstrumentScore:
-    """Resolve Envelfo uses from a Library or an explicit library.toml path."""
-    document = _native.materialize_instrument(selector, *_library_source(library))
+    """Resolve an instrument's Envelfo uses from the supplied score library."""
+    document = prepare_library(library).materialize_instrument(selector)
     return TypeAdapter(SynthInstrumentScore | SampleInstrumentScore).validate_json(
         document, context={"portable": True}
     )
 
 
-def _library_source(
-    library: Library | Path,
-) -> tuple[
-    Path | list[tuple[str, str, str | None, str | None, list[str], str | None]], int
-]:
+def prepare_library(
+    library: Library | Path | _native.PreparedScoreLibrary,
+) -> _native.PreparedScoreLibrary:
+    """Load a reusable Rust score library from host entries or library.toml."""
+    if isinstance(library, _native.PreparedScoreLibrary):
+        return library
     if isinstance(library, Path):
-        return library, 128
+        return _native.PreparedScoreLibrary(library, 128)
     entries = [
         (
             e.library,
@@ -38,4 +39,4 @@ def _library_source(
         )
         for e in library.entries.values()
     ]
-    return entries, library.max_depth
+    return _native.PreparedScoreLibrary(entries, library.max_depth)

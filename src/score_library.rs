@@ -24,7 +24,7 @@ pub(crate) enum LibrarySource {
     Entries(Vec<ScoreLibraryEntry>),
 }
 
-pub(crate) fn prepare(
+fn prepare(
     source: LibrarySource,
     max_depth: usize,
     limits: PreparationLimits,
@@ -55,21 +55,29 @@ pub(crate) fn prepare(
     Library::new(entries, max_depth, limits)
 }
 
-#[pyfunction]
-pub(crate) fn materialize_instrument(
-    selector: &str,
-    source: LibrarySource,
-    max_depth: usize,
-) -> PyResult<String> {
-    let limits = PreparationLimits::default();
-    let materialize = || {
-        let selector = selector.parse()?;
-        let library = prepare(source, max_depth, limits)?;
-        let score = library.materialize(&selector, limits)?;
-        if !matches!(score, Score::Instrument(_) | Score::SynthInstrument(_)) {
-            return Err(Error::Invalid("expected an instrument score".into()));
-        }
-        codec::score_text(&score, Format::Json)
-    };
-    materialize().map_err(|error| PyValueError::new_err(error.to_string()))
+#[pyclass(frozen)]
+pub(crate) struct PreparedScoreLibrary(pub(crate) Library);
+
+#[pymethods]
+impl PreparedScoreLibrary {
+    #[new]
+    fn new(source: LibrarySource, max_depth: usize) -> PyResult<Self> {
+        prepare(source, max_depth, PreparationLimits::default())
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn materialize_instrument(&self, selector: &str) -> PyResult<String> {
+        let materialize = || {
+            let selector = selector.parse()?;
+            let score = self
+                .0
+                .materialize(&selector, PreparationLimits::default())?;
+            if !matches!(score, Score::Instrument(_) | Score::SynthInstrument(_)) {
+                return Err(Error::Invalid("expected an instrument score".into()));
+            }
+            codec::score_text(&score, Format::Json)
+        };
+        materialize().map_err(|error| PyValueError::new_err(error.to_string()))
+    }
 }
