@@ -498,7 +498,9 @@ preparation, sample playback, and mixing. Enge supplies the
 decoded shapes. Rust checks them against the referenced assets and resolves
 the output and native sample rates. The Rust library loader also accepts
 authored asset byte lengths such as `"2KiB"` in sampler TOML files and
-preserves the exact integer byte count when materializing the score.
+preserves the exact integer byte count when materializing the score. It reads
+sampler variation quantities such as `"12.5 cents"` and `"3.5 dB"` in the same
+files. They resolve to the same variation values as `12.5` and `3.5`.
 
 The sample-region player prepares both rendering backends through Rust.
 uFor validates the captured phrase and source-note ledger. Enge checks the

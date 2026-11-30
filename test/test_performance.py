@@ -88,6 +88,7 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
     if engine == "sampler":
         sampler = sample_score().model_dump()
         sampler["assets"][0]["content"]["byte_length"] = 2048
+        sampler["body"]["slots"][0]["variation"] = {"pitch_cents": 12.5, "gain_db": 3.5}
         sampler["body"]["settings"]["controls"] = instrument.model_dump()["body"][
             "controls"
         ]
@@ -112,9 +113,14 @@ def test_library_preparation_resolves_instrument_controls_and_tuning_preset(
             path.parent.mkdir(parents=True, exist_ok=True)
             text = score_toml(entry.score)
             if isinstance(entry.score, SampleInstrumentScore):
-                authored = text.replace("byte_length = 2048", 'byte_length = "2KiB"')
-                assert authored != text
-                text = authored
+                for field, numeric, quantity in (
+                    ("byte_length", 2048, "2KiB"),
+                    ("pitch_cents", 12.5, "12.5 cents"),
+                    ("gain_db", 3.5, "3.5 dB"),
+                ):
+                    literal = f"{field} = {numeric}"
+                    assert literal in text
+                    text = text.replace(literal, f'{field} = "{quantity}"')
             path.write_text(text, encoding="utf-8")
         source = tmp_path / "library.toml"
         source.write_text(
