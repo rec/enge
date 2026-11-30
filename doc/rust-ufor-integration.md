@@ -510,6 +510,11 @@ uFor's shared corpora define the portable contracts. Enge's consumer tests
 exercise the conversion and host behavior using existing audio regressions and
 standalone core expectations.
 
+Native preparation and command dispatch use `ufor::number::Rational::from_f64`
+when a host supplies frame coordinates as floating-point values. The shared
+conversion preserves the exact binary value and rejects coordinates outside the
+signed 64-bit rational range before passing them to enveLFO.
+
 The verification scope included:
 
 - Literal LFO phase/rate/reset/onset and Envelope curves, indefinite holds,

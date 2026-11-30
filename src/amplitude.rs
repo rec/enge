@@ -328,36 +328,7 @@ pub(crate) fn frame_time(value: f64) -> NativeResult<Time> {
     if !value.is_finite() {
         return Err(NativeError::Message("Invalid amplitude time"));
     }
-    if value == 0.0 {
-        return Ok(Time::ZERO);
-    }
-    let bits = value.abs().to_bits();
-    if (bits >> 52) & 0x7ff == 0 {
-        return Err(NativeError::Message("Amplitude time overflow"));
-    }
-    let mut mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
-    let mut exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 - 52;
-    let zeros = mantissa.trailing_zeros();
-    mantissa >>= zeros;
-    exponent += zeros as i32;
-    let sign = if value < 0.0 { -1_i128 } else { 1_i128 };
-    let (numerator, denominator) = if exponent >= 0 {
-        (
-            i128::from(mantissa).checked_shl(exponent as u32),
-            Some(1_i128),
-        )
-    } else {
-        (
-            Some(i128::from(mantissa)),
-            1_i128.checked_shl((-exponent) as u32),
-        )
-    };
-    let numerator = numerator
-        .and_then(|n| n.checked_mul(sign))
-        .and_then(|n| i64::try_from(n).ok())
-        .ok_or(NativeError::Message("Amplitude time overflow"))?;
-    let denominator = denominator
-        .and_then(|d| i64::try_from(d).ok())
-        .ok_or(NativeError::Message("Amplitude time overflow"))?;
-    Time::new(numerator, denominator).map_err(error)
+    let time =
+        Rational::from_f64(value).map_err(|_| NativeError::Message("Amplitude time overflow"))?;
+    Time::new(time.numerator(), time.denominator()).map_err(error)
 }
