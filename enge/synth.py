@@ -212,9 +212,17 @@ class VoiceEnvelopeRenderer(BaseModel):
     def release(self) -> bool:
         if self.release_frame is not None:
             return False
-        self.release_frame = max(
-            Fraction(self.frame_count), self.definition.minimum_hold_frames
+        minimum_hold = (
+            Fraction(
+                *_native.prepare_hold_frames(
+                    str(self.definition.minimum_hold_seconds),
+                    self.definition.sample_rate,
+                )
+            )
+            if self.backend == "native"
+            else self.definition.minimum_hold_frames
         )
+        self.release_frame = max(Fraction(self.frame_count), minimum_hold)
         return True
 
     def active_frames(self, frames: int) -> int:

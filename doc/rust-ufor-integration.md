@@ -442,7 +442,9 @@ Native generator preparation and synth-family command scheduling decode the
 host's `TempoMap` in Rust. See the [clock preparation contract](envelfo-contract.md).
 The native synth-family render path decodes the complete synth score once.
 Renderer preparation reads the rate and channel layout from that Rust score,
-and trace preparation uses its validated body. The Yamaha offline path shares
+and trace preparation uses its validated body. Native offline and persistent
+synth, FM, and noise convert minimum-hold durations with the same checked
+uFor frame arithmetic. The Yamaha offline path shares
 this score preparation. Python still checks each renderer's supported profile
 and handles resource discovery. Changes to global modulation ordering and
 weighting remain separate milestones.

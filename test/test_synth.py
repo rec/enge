@@ -1,4 +1,5 @@
 import wave
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
@@ -15,6 +16,8 @@ from enge.synth import (
     EngineError,
     OfflineSynth,
     PersistentSynth,
+    PreparedVoiceEnvelope,
+    VoiceEnvelopeRenderer,
     prepare,
     waveform_samples,
 )
@@ -195,6 +198,25 @@ def test_offline_synth_requires_resolved_pitch(
     )
     with pytest.raises(EngineError, match="pitch_hz"):
         OfflineSynth(prepare(document), backend).advance(trace.actions, 0, 1)
+
+
+def test_offline_native_release_uses_the_portable_hold_range() -> None:
+    definition = PreparedVoiceEnvelope(
+        sample_rate=48_000,
+        envelope=Envelope(
+            segments=[Segment(duration=1, to=1)],
+            release=[Segment(duration=1, to=0)],
+        ),
+        minimum_hold_seconds=Fraction(1, 10**40),
+    )
+    native = VoiceEnvelopeRenderer(definition=definition, backend="native")
+    with pytest.raises(ValueError):
+        native.release()
+    assert native.release_frame is None
+
+    reference = VoiceEnvelopeRenderer(definition=definition, backend="numpy")
+    assert reference.release()
+    assert reference.release_frame == Fraction(48_000, 10**40)
 
 
 def test_offline_synth_defers_release_until_the_voice_minimum_hold(
