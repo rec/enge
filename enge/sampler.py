@@ -33,6 +33,9 @@ class PreparedSample(Model, frozen=True):
     playback: Playback = Playback()
     play_count: int = Field(default=1, ge=1, le=2**64)
     end_fade_seconds: float = Field(default=0, ge=0)
+    end_hold_release_time_constant_seconds: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
 
     @cached_property
     def native_buffer(self) -> "SampleBuffer":
@@ -52,6 +55,7 @@ class PreparedSample(Model, frozen=True):
             self.sample_rate,
             self.play_count - 1,
             self.end_fade_seconds,
+            self.end_hold_release_time_constant_seconds,
         )
 
     @field_validator("samples")
@@ -78,6 +82,15 @@ class PreparedSample(Model, frozen=True):
             raise EngineError("Repeated sample playback requires one_shot mode")
         if self.slice.end_frame > len(self.samples):
             raise EngineError("Sample slice exceeds decoded audio")
+        if self.end_hold_release_time_constant_seconds is not None and (
+            self.playback.mode != PlaybackMode.one_shot
+            or self.playback.direction == Direction.mirror
+            or self.play_count != 1
+            or self.end_fade_seconds
+            or self.slice.loop is not None
+            or self.slice.end_frame - self.slice.start_frame < 2
+        ):
+            raise EngineError("Invalid held sample end settings")
         if (loop := self.slice.loop) is not None:
             if (count := loop.repeat_count) is not None and count >= 2**64:
                 raise EngineError(
@@ -122,6 +135,9 @@ class SampleState(Model, frozen=True):
     repeats_remaining: int | None = Field(default=None, ge=0, le=2**64 - 1)
     plays_remaining: int = Field(default=0, ge=0, le=2**64 - 1)
     end_fade_at: int | None = Field(default=None, ge=0)
+    terminal_at: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     def native_state(self) -> "_native.SampleState":
         return (
@@ -136,6 +152,7 @@ class SampleState(Model, frozen=True):
             self.repeats_remaining,
             self.plays_remaining,
             self.end_fade_at,
+            self.terminal_at,
         )
 
     @classmethod
@@ -152,6 +169,7 @@ class SampleState(Model, frozen=True):
             repeats_remaining,
             plays_remaining,
             end_fade_at,
+            terminal_at,
         ) = values
         return cls(
             frame=frame,
@@ -166,6 +184,7 @@ class SampleState(Model, frozen=True):
             repeats_remaining=repeats_remaining,
             plays_remaining=plays_remaining,
             end_fade_at=end_fade_at,
+            terminal_at=terminal_at,
         )
 
     @classmethod
@@ -190,7 +209,7 @@ class SampleState(Model, frozen=True):
             definition.slice.end_frame - 1 if backward else definition.slice.start_frame
         )
         index = base + alignment_frames + direction * variation_frames
-        return cls(
+        state = cls(
             index=index,
             direction=direction,
             exhaustion_frame=None
@@ -201,6 +220,13 @@ class SampleState(Model, frozen=True):
             repeats_remaining=None
             if definition.slice.loop is None
             else definition.slice.loop.repeat_count,
+        )
+        if definition.end_hold_release_time_constant_seconds is None:
+            return state
+        cursor = _Cursor(definition, state)
+        cursor.settle(0)
+        return state.model_copy(
+            update={"index": cursor.index, "terminal_at": cursor.terminal_at}
         )
 
 
@@ -329,6 +355,8 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
     ) -> int:
         """Bound control evaluation to the traversal and next pending release."""
         state = self.source
+        if state.terminal_at is not None:
+            return self.active_frames(frames)
         release_now = False
         if self.release_frame is not None and not state.released:
             until_release = self.release_frame - state.frame
@@ -343,6 +371,12 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
         if release_now:
             cursor.release()
         return cursor.active_prefix(state.frame, maximum_step, frames)
+
+    def _settle_terminal_release(self, sample: PreparedSample) -> None:
+        if self.source.terminal_at == self.source.frame == self.frame_count:
+            time_constant = sample.end_hold_release_time_constant_seconds
+            assert time_constant is not None
+            self.choke_release(time_constant)
 
     def fade(self, seconds: float) -> None:
         frames = seconds * self.definition.sample_rate
@@ -372,6 +406,54 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
         arrays replace the prepared ratio; gain arrays multiply prepared gain.
         Filter parameters have shape (active frames, filters, 2): cutoff Hz, Q.
         """
+        if sample.end_hold_release_time_constant_seconds is None:
+            return self._render_span(
+                sample,
+                frames,
+                pitch_ratios,
+                gains,
+                filter_parameters,
+                equalizer_coefficients,
+            )
+        maximum_ratio = (
+            self.definition.pitch_ratio
+            if pitch_ratios is None
+            else float(np.max(pitch_ratios, initial=0))
+        )
+        maximum_step = maximum_ratio * sample.native_rate
+        output = np.zeros((frames, len(self.definition.routes[0])))
+        offset = 0
+        while offset < frames and not self.complete:
+            self._settle_terminal_release(sample)
+            count = self.active_source_prefix(
+                sample, maximum_step, self.active_frames(frames - offset)
+            )
+            if count == 0:
+                break
+            span = slice(offset, offset + count)
+            output[span] = self._render_span(
+                sample,
+                count,
+                None if pitch_ratios is None else pitch_ratios[span],
+                None if gains is None else gains[span],
+                None if filter_parameters is None else filter_parameters[span],
+                None
+                if equalizer_coefficients is None
+                else equalizer_coefficients[span],
+            )
+            offset += count
+        self.frame_count += frames - offset
+        return output
+
+    def _render_span(
+        self,
+        sample: PreparedSample,
+        frames: int,
+        pitch_ratios: np.ndarray | None,
+        gains: np.ndarray | None,
+        filter_parameters: np.ndarray | None,
+        equalizer_coefficients: np.ndarray | None,
+    ) -> np.ndarray:
         count = self.active_frames(frames)
         fade = (
             None
@@ -548,20 +630,7 @@ def sample_frames(
                 cursor.advance(float(Fraction(float(step)) - before), frame + 1)
         else:
             cursor.advance(float(step), frame + 1)
-    return output, SampleState(
-        frame=state.frame + len(steps),
-        index=cursor.index,
-        position=cursor.position,
-        error=cursor.error,
-        direction=cursor.direction,
-        looping=cursor.looping,
-        overlap=cursor.overlap,
-        released=cursor.released,
-        exhaustion_frame=cursor.exhaustion_frame,
-        repeats_remaining=cursor.repeats_remaining,
-        plays_remaining=cursor.plays_remaining,
-        end_fade_at=cursor.end_fade_at,
-    )
+    return output, cursor.snapshot(state.frame + len(steps))
 
 
 def pitch_steps(
@@ -618,8 +687,40 @@ class _Cursor:
         self.repeats_remaining = state.repeats_remaining
         self.plays_remaining = state.plays_remaining
         self.end_fade_at = state.end_fade_at
+        self.terminal_at = state.terminal_at
+        self.end_hold_entry = None
+        if definition.end_hold_release_time_constant_seconds is not None:
+            self.end_hold_entry = (
+                definition.slice.end_frame - 2
+                if self.direction == 1
+                else definition.slice.start_frame + 1
+            )
+
+    def snapshot(self, frame: int) -> SampleState:
+        return SampleState(
+            frame=frame,
+            index=self.index,
+            position=self.position,
+            error=self.error,
+            direction=self.direction,
+            looping=self.looping,
+            overlap=self.overlap,
+            released=self.released,
+            exhaustion_frame=self.exhaustion_frame,
+            repeats_remaining=self.repeats_remaining,
+            plays_remaining=self.plays_remaining,
+            end_fade_at=self.end_fade_at,
+            terminal_at=self.terminal_at,
+        )
 
     def remaining(self) -> float | None:
+        if self.terminal_at is not None:
+            return None
+        if self.end_hold_entry is not None:
+            return (
+                self.direction * (self.end_hold_entry - self.index)
+                - self.position / self.definition.sample_rate
+            )
         selection = self.definition.slice
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror
@@ -711,7 +812,15 @@ class _Cursor:
             self.looping = False
 
     def settle(self, frame: int) -> None:
-        if self.exhaustion_frame is not None:
+        if self.exhaustion_frame is not None or self.terminal_at is not None:
+            return
+        if (
+            self.end_hold_entry is not None
+            and self.direction * (self.index - self.end_hold_entry) >= 0
+        ):
+            self.index = self.end_hold_entry + self.direction
+            self.position = self.error = 0
+            self.terminal_at = frame
             return
         selection = self.definition.slice
         loop = selection.loop
@@ -805,7 +914,8 @@ class _Cursor:
         following = copy(self)
         following.index += following.direction
         following.position = 0
-        following.settle(frame)
+        if self.end_hold_entry is None:
+            following.settle(frame)
         if following.exhaustion_frame is not None:
             return first
         return first + fraction * (following.read() - first)
@@ -844,7 +954,7 @@ class _Cursor:
         return (1 - weight) * outgoing_sample + weight * incoming_sample
 
     def advance(self, step: float, frame: int) -> None:
-        if self.exhaustion_frame is not None:
+        if self.exhaustion_frame is not None or self.terminal_at is not None:
             return
         increment = step - self.error
         total = self.position + increment
@@ -882,12 +992,14 @@ class _Cursor:
             move = min(count, self.direction * (boundary - self.index))
             self.index += self.direction * move
             count -= move
-            if count or self.position:
+            if count or self.position or self.end_hold_entry is not None:
                 self.settle(frame)
-                if self.exhaustion_frame is not None:
+                if self.exhaustion_frame is not None or self.terminal_at is not None:
                     return
 
     def boundary(self) -> tuple[int, int]:
+        if self.end_hold_entry is not None:
+            return self.end_hold_entry, 0
         selection = self.definition.slice
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror

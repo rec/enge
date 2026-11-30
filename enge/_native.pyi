@@ -654,7 +654,7 @@ def prepare_sampler(
 ) -> tuple[int, dict[str, int], PreparedSampleSlots]: ...
 
 class PreparedSlotPlayback:
-    def resolved(self) -> tuple[str, int, float]: ...
+    def resolved(self) -> tuple[str, int, float, float | None]: ...
     def delay_frames(self, variation: str, sample_rate: int) -> int: ...
 
 def tuned_sample_ratios(
@@ -675,6 +675,7 @@ class SampleTraversal:
         rate: float,
         additional_plays: int = 0,
         end_fade_seconds: float = 0,
+        end_hold_release_time_constant_seconds: float | None = None,
     ) -> None: ...
     def start_offset(self, alignment: int, variation: int) -> int: ...
     def initial_state(self, alignment: int, variation: int) -> SampleState: ...
@@ -698,6 +699,7 @@ type SampleState = tuple[
     int | None,
     int | None,
     int,
+    int | None,
     int | None,
 ]
 

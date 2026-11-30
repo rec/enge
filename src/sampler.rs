@@ -130,6 +130,7 @@ pub(crate) type State = (
     Option<u64>,
     u64,
     Option<i64>,
+    Option<i64>,
 );
 
 type RenderedSample<'py> = (Bound<'py, PyArray2<f64>>, State, Bound<'py, PyArray3<f64>>);
@@ -147,6 +148,7 @@ fn state_tuple(state: &CursorState) -> State {
         state.repeats_remaining,
         state.plays_remaining,
         state.end_fade_at,
+        state.terminal_at,
     )
 }
 
@@ -163,6 +165,7 @@ fn restore_cursor(cursor: Cursor, state: State, frame: i64) -> PyResult<Cursor> 
         repeats_remaining,
         plays_remaining,
         end_fade_at,
+        terminal_at,
     ) = state;
     cursor
         .resume(
@@ -178,7 +181,7 @@ fn restore_cursor(cursor: Cursor, state: State, frame: i64) -> PyResult<Cursor> 
                 repeats_remaining,
                 plays_remaining,
                 end_fade_at,
-                terminal_at: None,
+                terminal_at,
             },
             frame,
         )
@@ -350,10 +353,15 @@ pub(crate) struct PreparedSlotPlayback(ResolvedSlotPlayback);
 
 #[pymethods]
 impl PreparedSlotPlayback {
-    fn resolved(&self) -> PyResult<(String, u64, f64)> {
+    fn resolved(&self) -> PyResult<(String, u64, f64, Option<f64>)> {
         let playback = serde_json::to_string(&self.0.playback)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok((playback, self.0.additional_plays, self.0.end_fade_seconds))
+        Ok((
+            playback,
+            self.0.additional_plays,
+            self.0.end_fade_seconds,
+            self.0.end_hold_release_time_constant_seconds,
+        ))
     }
 
     fn delay_frames(&self, variation: &str, sample_rate: i64) -> PyResult<i64> {
@@ -392,12 +400,13 @@ impl SamplePitchMapping {
 pub(crate) struct SampleTraversal {
     pub(crate) buffer: SampleBuffer,
     cursor: Cursor,
+    pub(crate) end_hold_release_time_constant_seconds: Option<f64>,
 }
 
 #[pymethods]
 impl SampleTraversal {
     #[new]
-    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0))]
+    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0, end_hold_release_time_constant_seconds=None))]
     fn new(
         buffer: &SampleBuffer,
         slice: &str,
@@ -405,24 +414,37 @@ impl SampleTraversal {
         rate: f64,
         additional_plays: u64,
         end_fade_seconds: f64,
+        end_hold_release_time_constant_seconds: Option<f64>,
     ) -> PyResult<Self> {
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let slice = codec::parse_sample_slice(slice, Format::Json).map_err(invalid)?;
         let playback = codec::parse_sample_playback(playback, Format::Json).map_err(invalid)?;
         let frames = i64::try_from(buffer.audio.nrows())
             .map_err(|_| PyValueError::new_err("Decoded sample frame count exceeds i64"))?;
-        let cursor = Cursor::new(
-            &slice,
-            playback,
-            frames,
-            rate,
-            additional_plays,
-            end_fade_seconds,
-        )
+        let cursor = if let Some(time_constant) = end_hold_release_time_constant_seconds {
+            if !time_constant.is_finite()
+                || time_constant <= 0.0
+                || additional_plays != 0
+                || end_fade_seconds != 0.0
+            {
+                return Err(PyValueError::new_err("Invalid held sample end settings"));
+            }
+            Cursor::new_with_end_hold(&slice, playback, frames, rate)
+        } else {
+            Cursor::new(
+                &slice,
+                playback,
+                frames,
+                rate,
+                additional_plays,
+                end_fade_seconds,
+            )
+        }
         .map_err(invalid)?;
         Ok(Self {
             buffer: buffer.clone(),
             cursor,
+            end_hold_release_time_constant_seconds,
         })
     }
 
@@ -483,7 +505,7 @@ pub(crate) fn render_sample<'py>(
 ) -> PyResult<RenderedSample<'py>> {
     let count = steps.len();
     let channels = routes.shape()[1];
-    let SampleTraversal { buffer, cursor } = traversal;
+    let SampleTraversal { buffer, cursor, .. } = traversal;
     let rate = cursor.rate();
     if i64::try_from(count)
         .ok()

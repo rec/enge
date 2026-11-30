@@ -232,10 +232,8 @@ def prepare(
             for b0, b1, b2, a1, a2 in bands
         ]
         traversal = prepared_slots.playback(slot.name)
-        if slot.playback.end_hold_release_time_constant_seconds is not None:
-            raise synth.EngineError("Held sample ends are not supported by enge")
         slot_playback[slot.name] = traversal
-        resolved, additional_plays, end_fade_seconds = traversal.resolved()
+        resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
         samples[slot.name] = sampler.PreparedSample(
             samples=decoded[selection.asset],
             native_rate=native_rates[selection.asset],
@@ -243,6 +241,7 @@ def prepare(
             slice=selection,
             play_count=additional_plays + 1,
             end_fade_seconds=end_fade_seconds,
+            end_hold_release_time_constant_seconds=end_hold,
             playback=playback.Playback.model_validate_json(resolved),
         )
     return PreparedSampler(
@@ -683,6 +682,7 @@ class OfflineSampler:
             while offset < count:
                 if voice.renderer.complete:
                     break
+                voice.renderer._settle_terminal_release(sample)
                 # Parameters may become invalid after natural exhaustion. Use
                 # their declared maximum tuning to find a prefix guaranteed to
                 # remain within the source, then resolve/render that prefix in
@@ -743,7 +743,7 @@ class OfflineSampler:
                         self.definition.document.body.pan_law,
                         spatial == "stereo_balance",
                     )
-                rendered = voice.renderer.render(
+                rendered = voice.renderer._render_span(
                     sample,
                     size,
                     ratios,

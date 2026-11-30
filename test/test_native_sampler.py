@@ -119,9 +119,13 @@ def test_native_buffer_owns_strided_audio_and_keeps_large_frame_coordinates(
     )
     original[:] = -1
     origin = 2**53 + 125
+    initial = traversal.initial_state(0, 0)
+    snapshot = sampler.SampleState.from_native(origin, initial).model_dump()
+    assert "terminal_at" not in snapshot
+    assert sampler.SampleState.model_validate(snapshot).native_state() == initial
     actual, state, _ = _native.render_sample(
         traversal,
-        (0, 0, 0, 1, False, False, False, None, None, 0, None),
+        initial,
         origin,
         np.full(48000, 48000.0),
         (123, 0, 1),
@@ -132,7 +136,7 @@ def test_native_buffer_owns_strided_audio_and_keeps_large_frame_coordinates(
         48000,
     )
     check_audio(tmp_path / "owned-sample.wav", actual, expected)
-    assert state == (48000, 0, 0, 1, False, False, True, None, None, 0, None)
+    assert state == (48000, 0, 0, 1, False, False, True, None, None, 0, None, None)
     tail, ended, _ = _native.render_sample(
         traversal,
         state,
@@ -146,7 +150,8 @@ def test_native_buffer_owns_strided_audio_and_keeps_large_frame_coordinates(
         1,
     )
     assert not np.any(tail)
-    assert ended[-4] == origin + 48000
+    final_state = sampler.SampleState.from_native(origin + 48001, ended)
+    assert final_state.exhaustion_frame == origin + 48000
     assert not np.shares_memory(actual, original)
 
 

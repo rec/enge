@@ -61,6 +61,7 @@ struct SampleRuntime {
     amplitude: Amplitude,
     amplitude_states: Vec<AmplitudeState>,
     minimum_hold_frames: f64,
+    end_hold_release_time_constant_seconds: Option<f64>,
     cursors: Vec<Cursor>,
     steps: Vec<f64>,
     gains: Vec<f64>,
@@ -363,7 +364,9 @@ impl LiveRuntime {
             return Err(PyValueError::new_err("Invalid live sample source"));
         }
         let buffer = traversal.buffer.clone();
-        cursor.settle(0);
+        if traversal.end_hold_release_time_constant_seconds.is_none() {
+            cursor.settle(0);
+        }
         if cursor.state().exhausted.is_some() {
             return Err(PyValueError::new_err("Live sample starts exhausted"));
         }
@@ -395,6 +398,8 @@ impl LiveRuntime {
             amplitude,
             amplitude_states,
             minimum_hold_frames,
+            end_hold_release_time_constant_seconds: traversal
+                .end_hold_release_time_constant_seconds,
             cursors: vec![cursor; voices],
             steps: vec![1.0; voices],
             gains: vec![0.0; voices],
@@ -973,6 +978,8 @@ impl SourceRuntime {
                         .all(|(a, b)| a.same_definition(b))
                     || runtime.amplitude != state.amplitude
                     || runtime.minimum_hold_frames != state.minimum_hold_frames
+                    || runtime.end_hold_release_time_constant_seconds
+                        != state.end_hold_release_time_constant_seconds
                     || runtime.cursors.len() != state.cursors.len()
                     || runtime.buffer.audio.as_ref() != state.buffer.audio.as_ref()
                 {
@@ -1143,11 +1150,31 @@ impl SampleRuntime {
                         self.cursors[voice].release();
                     }
                 }
+                let source_frame = i64::try_from(frame)
+                    .map_err(|_| NativeError::Message("Live sample frame overflow"))?;
+                self.cursors[voice].settle(source_frame);
+                if self.cursors[voice].state().exhausted.is_some() {
+                    self.active[voice] = false;
+                    continue;
+                }
                 self.amplitude.settle(
                     &mut self.amplitude_states[voice],
                     self.release_frames[voice].map(frame_time).transpose()?,
                     self.ages[voice],
                 )?;
+                if self.cursors[voice].state().terminal_at == Some(source_frame) {
+                    let time_constant = self
+                        .end_hold_release_time_constant_seconds
+                        .expect("held-end cursor has a prepared release time constant");
+                    self.amplitude.choke_release(
+                        &mut self.amplitude_states[voice],
+                        self.ages[voice],
+                        time_constant,
+                    )?;
+                    self.release_frames[voice] =
+                        Some(self.release_frames[voice].map_or(age, |previous| previous.min(age)));
+                    self.cursors[voice].release();
+                }
                 let value = self
                     .amplitude
                     .value(&self.amplitude_states[voice], self.ages[voice])?;
@@ -1177,14 +1204,7 @@ impl SampleRuntime {
                     self.parameter(voice, 3, frame)?,
                 )
                 .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
-                let source_frame = i64::try_from(frame)
-                    .map_err(|_| NativeError::Message("Live sample frame overflow"))?;
                 let cursor = &mut self.cursors[voice];
-                cursor.settle(source_frame);
-                if cursor.state().exhausted.is_some() {
-                    self.active[voice] = false;
-                    continue;
-                }
                 let end_gain = cursor.end_gain(source_frame, step);
                 let Some(read) = cursor.read_plan(source_frame) else {
                     self.active[voice] = false;
