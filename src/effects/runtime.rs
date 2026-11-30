@@ -26,6 +26,7 @@ use crate::error::{NativeError, NativeResult};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
 use crate::runtime::controls::ControlBank;
 use crate::runtime::generators::GeneratorBank;
+use crate::runtime::routes::RoutePlan;
 use captured_buffer::CapturedBuffer;
 use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
@@ -182,6 +183,7 @@ struct Alignment {
 pub(crate) struct EffectGenerators {
     pub(crate) bank: GeneratorBank,
     pub(crate) controls: ControlBank,
+    pub(crate) route_plan: RoutePlan,
     pub(crate) maps: Vec<Vec<Mapping>>,
     pub(crate) targets: Vec<usize>,
     pub(crate) partials: Vec<f64>,
@@ -1350,23 +1352,18 @@ impl EffectRuntime {
                 generators.bank.settle_patches(&[true], at, true)?;
                 generators.bank.observe_patch(0, at, &generators.controls)?;
                 for (index, route) in generators.targets.iter().enumerate() {
-                    let mut count = 0;
-                    let product = generators.bank.contributions(
-                        0,
+                    let neutral = f64::from(self.controls.definitions.1[*route].2);
+                    self.controls.signals[*route] = generators.route_plan.evaluate(
                         index,
-                        1.0,
+                        neutral,
+                        0,
                         at,
                         &generators.controls,
+                        Some(&generators.bank),
+                        &[],
                         &generators.maps,
                         &mut generators.partials,
-                        &mut count,
-                        &[],
                     )?;
-                    self.controls.signals[*route] = if self.controls.definitions.1[*route].2 == 0 {
-                        sum_partials(&generators.partials[..count])?
-                    } else {
-                        product
-                    };
                 }
             }
             let inputs = self.input_routes.len();
@@ -2373,7 +2370,10 @@ impl EffectRuntime {
             || self.input_routes != snapshot.input_routes
             || match (&self.generators, &snapshot.generators) {
                 (Some(a), Some(b)) => {
-                    a.targets != b.targets || a.maps != b.maps || !a.bank.same_definition(&b.bank)
+                    a.targets != b.targets
+                        || a.maps != b.maps
+                        || a.route_plan != b.route_plan
+                        || !a.bank.same_definition(&b.bank)
                 }
                 (None, None) => false,
                 _ => true,

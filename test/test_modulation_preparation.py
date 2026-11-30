@@ -7,9 +7,37 @@ import numpy as np
 import pytest
 from test_live import native_oscillator_runtime
 from test_synth import check_audio
+from ufor import modulation
 from ufor.envelfo_random import stream_key
 
-from enge import _native
+from enge import _native, control
+
+
+@pytest.mark.parametrize("frames", [1, 2])
+def test_scaled_route_inputs_keep_authored_source_order(frames: int) -> None:
+    raw = control_context("instrument")["modulation"]
+    template = raw["routes"][0]
+    raw["sources"] = [
+        {"name": n, "scope": "instrument", "minimum": 0, "maximum": 1}
+        for n in ("b", "c", "a")
+    ]
+    raw["routes"] = [
+        {**template, "name": n, "source": s, "points": points}
+        for n, s, points in (
+            ("first", "b", [{"input": 0, "amount": 1e200}]),
+            ("second", "c", [{"input": 0, "amount": 1e200}]),
+            ("zero", "a", [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}]),
+        )
+    ]
+    definition = modulation.Modulation.model_validate(raw)
+    signals = {n: np.ones((frames, 2)) for n in ("a", "b", "c")}
+    scales = {"zero": np.zeros(frames)}
+    native = _native.PreparedModulation(definition.model_dump_json())
+    for prepared in (None, native):
+        actual = control.modulation_samples(
+            definition, signals, frames, prepared=prepared, route_scales=scales
+        )
+        np.testing.assert_array_equal(actual["processing", "amplitude"], 0)
 
 
 @pytest.mark.parametrize("scope", ["instrument", "part", "trigger"])

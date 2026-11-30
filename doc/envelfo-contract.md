@@ -623,12 +623,15 @@ modulation and sampler crossfades. The bank still owns context routing and
 snapshot storage. The callback compares frame positions to the exact
 fractional smoothing duration before evaluating the ramp.
 
-Enge retains its controls/events, LFO, named-generator, Stages and Patch-transform
-contribution order and direct full-weight shortcuts. These differ from the
-reference evaluator's global ordering and universal weighting expression; tiny
-multiplier rounding can therefore differ. Changing those policies is separate
-work, not an implied consequence of sharing the numerical kernels. Callback state
-ownership, execution profiles and snapshot representation are unchanged.
+Native voice preparation orders contributions by source name and then route
+name across controls, events, LFOs, named generators, Stages and Patch
+transforms. Effect routes retain this order through follower and generator
+alignment delays. Both paths use uFor's weighting expression at every source
+weight, including full activation, and check arithmetic at each reduction
+step. The route plan and scratch storage are prepared before playback. Native
+snapshots check that the prepared route plan matches when restored.
+Sampler LFO route depths scale each route's input before interpolation while
+preserving its authored source name and order in both offline and live playback.
 
 Modulation qualification passed 3,641 Python tests with 29 optional skips. The
 24,704 successful and 71 failed callbacks recorded zero Rust allocations,

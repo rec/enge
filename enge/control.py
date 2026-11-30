@@ -111,6 +111,7 @@ def modulation_samples(
     defaults: dict[tuple[str, str], np.ndarray] | None = None,
     *,
     prepared: _native.PreparedModulation | None = None,
+    route_scales: dict[str, np.ndarray] | None = None,
 ) -> dict[tuple[str, str], np.ndarray]:
     """Evaluate blocks in arrays and single observations with uFor's scalar math."""
     if prepared is not None:
@@ -123,8 +124,17 @@ def modulation_samples(
             None
             if defaults is None
             else {n: np.asarray(v, dtype=np.float64) for n, v in defaults.items()},
+            route_scales=None
+            if route_scales is None
+            else {n: np.asarray(s, dtype=np.float64) for n, s in route_scales.items()},
         )
     sources = {s.name: s for s in definition.sources}
+    scales = route_scales or {}
+    if scales and scales.keys() - {r.name for r in definition.routes}:
+        raise ValueError("Route scale references an unknown route")
+    for name, scale in scales.items():
+        if scale.shape != (frames,) or not np.all((scale >= -1) & (scale <= 1)):
+            raise ValueError(f"Invalid input scale for route {name}")
     for name, signal in signals.items():
         if name not in sources:
             raise ValueError(f"Unknown modulation source {name}")
@@ -142,6 +152,7 @@ def modulation_samples(
                 n: modulation.SourceValue(value=float(s[0, 0]), weight=float(s[0, 1]))
                 for n, s in signals.items()
             },
+            route_scales={n: float(s[0]) for n, s in scales.items()},
         )
         return {
             (v.target.name, v.target.parameter): np.array([v.value]) for v in values
@@ -154,16 +165,22 @@ def modulation_samples(
         if route.source not in signals:
             raise ValueError(f"missing modulation source {route.source}")
         signal = signals[route.source]
+        inputs = signal[:, 0]
+        if (scale := scales.get(route.name)) is not None:
+            inputs = inputs * scale
+            source = sources[route.source]
+            if np.any((inputs < source.minimum) | (inputs > source.maximum)):
+                raise ValueError("Scaled route input outside source domain")
         knots = np.array([p.input for p in route.points])
         amounts = np.array([p.amount for p in route.points])
         index = np.clip(
-            np.searchsorted(knots, signal[:, 0], side="right") - 1, 0, len(knots) - 1
+            np.searchsorted(knots, inputs, side="right") - 1, 0, len(knots) - 1
         )
         mapped = amounts[index]
         if route.interpolation != modulation.Interpolation.step and len(knots) > 1:
             lower = np.minimum(index, len(knots) - 2)
             progress = np.clip(
-                (signal[:, 0] - knots[lower]) / (knots[lower + 1] - knots[lower]), 0, 1
+                (inputs - knots[lower]) / (knots[lower + 1] - knots[lower]), 0, 1
             )
             if route.interpolation == modulation.Interpolation.exponential:
                 mapped = np.exp(
@@ -174,8 +191,8 @@ def modulation_samples(
                 mapped = amounts[lower] + progress * (
                     amounts[lower + 1] - amounts[lower]
                 )
-            mapped = np.where(signal[:, 0] <= knots[0], amounts[0], mapped)
-            mapped = np.where(signal[:, 0] >= knots[-1], amounts[-1], mapped)
+            mapped = np.where(inputs <= knots[0], amounts[0], mapped)
+            mapped = np.where(inputs >= knots[-1], amounts[-1], mapped)
         if route.operation == modulation.Operation.add:
             additions[route.target].append(signal[:, 1] * mapped)
         else:

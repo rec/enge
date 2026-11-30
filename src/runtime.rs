@@ -16,7 +16,7 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 use ufor::envelfo::Waveform;
 use ufor::fm::FmTopology;
-use ufor::modulation::math::{Mapping, sum_partials};
+use ufor::modulation::math::Mapping;
 use ufor::modulation::{Interpolation, Point};
 use ufor::oscillator::{advance_phase, sample_at_angle};
 use ufor::samples::controls::FrameRamp;
@@ -30,7 +30,9 @@ pub(crate) mod controls;
 pub(crate) mod generators;
 mod patch_host;
 pub(crate) mod preparation;
+pub(crate) mod routes;
 use controls::{ControlBank, ControlDefinition, control_definitions};
+use routes::RoutePlan;
 
 pub(crate) fn route_map(interpolation: usize, points: Vec<(f64, f64)>) -> PyResult<Mapping> {
     let interpolation = match interpolation {
@@ -213,6 +215,7 @@ pub struct SynthRuntimeSnapshot {
     minimum_hold_frames: Time,
     routes: Array2<f64>,
     route_maps: Vec<Vec<Mapping>>,
+    route_plan: RoutePlan,
     control_definitions: Vec<ControlDefinition>,
     control_states: Vec<FrameRamp>,
     voice_control_values: Vec<f64>,
@@ -280,6 +283,7 @@ pub struct SynthRuntime {
     minimum_hold_frames: Time,
     routes: Array2<f64>,
     route_maps: Vec<Vec<Mapping>>,
+    route_plan: RoutePlan,
     filter_definitions: Vec<FilterDefinition>,
     filter_coefficients: Vec<crate::filters::Coefficients>,
     parameter_definitions: Vec<f64>,
@@ -384,6 +388,7 @@ impl SynthRuntime {
             minimum_hold_frames,
             routes: routes.as_array().to_owned(),
             route_maps: vec![vec![]; 5],
+            route_plan: RoutePlan::default(),
             parameter_partials: Vec::new(),
             controls: ControlBank::new(
                 control_definitions,
@@ -445,7 +450,16 @@ impl SynthRuntime {
         self.route_maps[kind] = maps;
         self.parameter_partials
             .resize(self.route_maps.iter().map(Vec::len).sum(), 0.0);
-        Ok(())
+        self.prepare_route_order(None)
+    }
+
+    fn set_route_order(&mut self, order: Vec<(usize, usize)>) -> PyResult<()> {
+        if self.frame != 0 || self.active.iter().any(|active| *active) {
+            return Err(PyValueError::new_err(
+                "Invalid modulation route order state",
+            ));
+        }
+        self.prepare_route_order(Some(&order))
     }
 
     #[new]
@@ -732,6 +746,7 @@ impl SynthRuntime {
             minimum_hold_frames: self.minimum_hold_frames,
             routes: self.routes.clone(),
             route_maps: self.route_maps.clone(),
+            route_plan: self.route_plan.clone(),
             control_definitions: self.controls.control_definitions.clone(),
             control_states: self.controls.control_states.clone(),
             voice_control_values: self.controls.voice_values.clone(),
@@ -847,6 +862,17 @@ impl SynthRuntime {
 }
 
 impl SynthRuntime {
+    fn prepare_route_order(&mut self, order: Option<&[(usize, usize)]>) -> PyResult<()> {
+        self.route_plan = RoutePlan::prepare(
+            self.parameter_definitions.len() / 3,
+            order,
+            &self.route_maps,
+            &self.controls,
+            Some(&self.generators),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn validate_snapshot(&self, snapshot: &SynthRuntimeSnapshot) -> PyResult<()> {
         if self.rate != snapshot.rate
             || self.waveform != snapshot.waveform
@@ -861,6 +887,7 @@ impl SynthRuntime {
             || self.minimum_hold_frames != snapshot.minimum_hold_frames
             || self.routes != snapshot.routes
             || self.route_maps != snapshot.route_maps
+            || self.route_plan != snapshot.route_plan
             || self.controls.control_definitions != snapshot.control_definitions
             || self.generators.lfo_definitions != snapshot.lfo_definitions
             || self.generators.lfo_owners != snapshot.lfo_owners
@@ -1328,29 +1355,19 @@ impl SynthRuntime {
     }
 
     fn parameter(&mut self, voice: usize, parameter: usize) -> NativeResult<f64> {
-        let mut partial_count = 0;
-        let mut product = self.controls.contributions(
-            voice,
+        let definition = &self.parameter_definitions[parameter * 3..parameter * 3 + 3];
+        let value = self.route_plan.evaluate(
             parameter,
-            &self.route_maps[0],
-            &mut self.parameter_partials,
-            &mut partial_count,
-        )?;
-        product = self.generators.contributions(
+            definition[0],
             voice,
-            parameter,
-            product,
             self.frame,
             &self.controls,
+            Some(&self.generators),
+            &[],
             &self.route_maps,
             &mut self.parameter_partials,
-            &mut partial_count,
-            &[],
         )?;
-        let definition = &self.parameter_definitions[parameter * 3..parameter * 3 + 3];
-        let addition = sum_partials(&self.parameter_partials[..partial_count])?;
-        let value = (definition[0] + addition) * product;
-        if !value.is_finite() || value < definition[1] || value > definition[2] {
+        if value < definition[1] || value > definition[2] {
             return Err(NativeError::Message(
                 "Modulated persistent synth parameter is outside its domain",
             ));

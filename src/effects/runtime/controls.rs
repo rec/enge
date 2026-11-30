@@ -5,7 +5,10 @@ use crate::runtime::route_map;
 use numpy::ndarray::{Array2, ArrayView2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use ufor::modulation::math::{Mapping, add_partial, sum_partials};
+use ufor::modulation::{
+    Operation,
+    math::{Accumulation, Mapping, weighted_amount},
+};
 
 pub(crate) type Definitions = (
     Vec<(usize, usize, f64, f64)>,
@@ -171,13 +174,17 @@ impl Controls {
             if let Some(delay) = &mut target.base {
                 base = delay.advance(base);
             }
-            let mut count = 0;
-            let mut product = 1.0;
+            let mut sum = Accumulation::new(&mut self.partials);
             for (route_index, route) in self.routes.iter_mut().enumerate() {
                 if route.target != index {
                     continue;
                 }
                 let mut route_ended = true;
+                let operation = if route.multiply {
+                    Operation::Multiply
+                } else {
+                    Operation::Add
+                };
                 let mut amount = if let Some(source) = route.source {
                     let value = values[[inputs + source, 0]];
                     if value < route.minimum || value > route.maximum || !value.is_finite() {
@@ -186,7 +193,7 @@ impl Controls {
                         ));
                     }
                     route_ended = ended[inputs + source];
-                    route.mapping.value(value)?
+                    weighted_amount(operation, route.mapping.value(value)?, 1.0)?
                 } else {
                     self.signals[route_index]
                 };
@@ -203,19 +210,10 @@ impl Controls {
                     }
                 }
                 all_ended &= route_ended;
-                if !amount.is_finite() {
-                    return Err(NativeError::Message(
-                        "Non-finite effect control contribution",
-                    ));
-                }
-                if route.multiply {
-                    product *= amount;
-                } else {
-                    add_partial(&mut self.partials, &mut count, amount)?;
-                }
+                sum.push(operation, amount)?;
             }
-            let value = (base + sum_partials(&self.partials[..count])?) * product;
-            if !value.is_finite() || value < target.minimum || value > target.maximum {
+            let value = sum.finish(base)?;
+            if value < target.minimum || value > target.maximum {
                 return Err(NativeError::Message(
                     "Modulated effect parameter is outside its domain",
                 ));

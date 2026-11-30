@@ -83,6 +83,7 @@ def prepare_modulation(
     PatchDeclarations,
     tuple[list[int], list[int], list[int]],
     list[tuple[int, int]],
+    list[tuple[int, int]],
 ]: ...
 
 class RubberBandLiveShifter:
@@ -189,6 +190,8 @@ class LiveRuntime:
         self,
         generators: GeneratorBank,
         maps: list[list[tuple[int, list[tuple[float, float]]]]],
+        *,
+        route_order: list[tuple[int, int]] | None = None,
     ) -> None: ...
     def active_slots(self, source: int) -> list[bool]: ...
     def active_contexts(self, source: int) -> list[bool]: ...
@@ -215,6 +218,8 @@ class LiveRuntime:
         maps: list[list[tuple[int, list[tuple[float, float]]]]],
         lfo_parameters: list[tuple[int, int | None, int | None]] | None = None,
         route_depth_parameters: list[tuple[int, int]] | None = None,
+        *,
+        route_order: list[tuple[int, int]] | None = None,
     ) -> None: ...
     def add_sample(
         self,
@@ -279,6 +284,7 @@ class SynthRuntime:
     def set_route_maps(
         self, kind: int, maps: list[tuple[int, list[tuple[float, float]]]]
     ) -> None: ...
+    def set_route_order(self, order: list[tuple[int, int]]) -> None: ...
     def __init__(
         self,
         rate: float,
@@ -406,6 +412,8 @@ class PreparedModulation:
         signals: dict[str, np.ndarray],
         frames: int,
         defaults: dict[tuple[str, str], np.ndarray] | None = None,
+        *,
+        route_scales: dict[str, np.ndarray] | None = None,
     ) -> dict[tuple[str, str], np.ndarray]: ...
 
 class PreparedSampleEqualizer:

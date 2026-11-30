@@ -23,7 +23,7 @@ use numpy::PyReadonlyArray2;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
-use ufor::modulation::math::{Mapping, add_partial};
+use ufor::modulation::math::Mapping;
 use ufor::number::Rational;
 
 #[derive(Clone)]
@@ -410,89 +410,59 @@ impl GeneratorBank {
         Ok((value.value, value.weight))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn contributions(
+    pub(crate) fn route_target(&self, kind: usize, index: usize) -> Option<(usize, usize)> {
+        Some(match kind {
+            1 => {
+                let route = self.lfo_definitions.get(index)?;
+                (route.parameter, route.operation)
+            }
+            2 => {
+                let route = self.named_envelopes.get(index)?;
+                (route.parameter, route.operation)
+            }
+            3 => {
+                let route = self.staged_envelfos.get(index)?;
+                (route.parameter?, route.operation)
+            }
+            4 => {
+                let (_, parameter, operation) = *self.envelfo_transform_routes.get(index)?;
+                (parameter, operation)
+            }
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn route_signal(
         &self,
         voice: usize,
-        parameter: usize,
-        mut product: f64,
+        (kind, source): (usize, usize),
         frame: usize,
         controls: &ControlBank,
-        maps: &[Vec<Mapping>],
-        partials: &mut [f64],
-        count: &mut usize,
-        route_depths: &[f64],
-    ) -> NativeResult<f64> {
-        for (source, definition) in self.lfo_definitions.iter().enumerate() {
-            if definition.parameter != parameter {
-                continue;
-            }
-            let (signal, weight) =
+    ) -> NativeResult<(f64, f64)> {
+        match kind {
+            1 => {
                 if let Some(Some(lfo)) = self.audio_lfos.get(self.lfo_owners[source]) {
-                    lfo.voices[voice].1
-                } else {
-                    let (value, weight) = self.lfo_signal(voice, source, frame, controls)?;
-                    (definition.intercept + definition.slope * value, weight)
-                };
-            let scale = route_depths.get(source).copied().unwrap_or(1.0);
-            let amount = mapped(maps, 1, source, signal * scale)?;
-            if definition.operation == 0 {
-                add_partial(partials, count, weight * amount)?;
-            } else {
-                product *= 1.0 + weight * (amount - 1.0);
+                    return Ok(lfo.voices[voice].1);
+                }
+                let definition = &self.lfo_definitions[source];
+                let (value, weight) = self.lfo_signal(voice, source, frame, controls)?;
+                Ok((definition.intercept + definition.slope * value, weight))
             }
+            2 | 3 => Ok((
+                self.patch_value(voice, (kind - 1) as u8, source, frame)?
+                    .value,
+                1.0,
+            )),
+            4 => {
+                let (node, _, _) = self.envelfo_transform_routes[source];
+                Ok((
+                    self.envelfo_transform_values[voice * self.envelfo_transforms.len() + node],
+                    1.0,
+                ))
+            }
+            _ => Err(NativeError::Message("Invalid modulation generator route")),
         }
-        for (source, definition) in self.named_envelopes.iter().enumerate() {
-            if definition.parameter != parameter {
-                continue;
-            }
-            let value = self.patch_value(voice, 1, source, frame)?.value;
-            let amount = mapped(maps, 2, source, value)?;
-            if definition.operation == 0 {
-                add_partial(partials, count, amount)?;
-            } else {
-                product *= amount;
-            }
-        }
-        for (source, definition) in self.staged_envelfos.iter().enumerate() {
-            if definition.parameter != Some(parameter) {
-                continue;
-            }
-            let value = self.patch_value(voice, 2, source, frame)?.value;
-            let amount = mapped(maps, 3, source, value)?;
-            if definition.operation == 0 {
-                add_partial(partials, count, amount)?;
-            } else {
-                product *= amount;
-            }
-        }
-        for (index, (source, target, operation)) in self.envelfo_transform_routes.iter().enumerate()
-        {
-            if *target != parameter {
-                continue;
-            }
-            let amount = mapped(
-                maps,
-                4,
-                index,
-                self.envelfo_transform_values[voice * self.envelfo_transforms.len() + source],
-            )?;
-            if *operation == 0 {
-                add_partial(partials, count, amount)?;
-            } else {
-                product *= amount;
-            }
-        }
-        Ok(product)
     }
-}
-
-fn mapped(maps: &[Vec<Mapping>], kind: usize, source: usize, value: f64) -> NativeResult<f64> {
-    maps[kind]
-        .get(source)
-        .ok_or(NativeError::Message("Unprepared modulation mapping"))?
-        .value(value)
-        .map_err(NativeError::Calculation)
 }
 
 #[pymethods]

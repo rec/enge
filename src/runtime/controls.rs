@@ -1,7 +1,6 @@
 //! Shared bounded control ramps, addressed contexts and voice bindings.
 use crate::error::{NativeError, NativeResult};
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-use ufor::modulation::math::{Mapping, add_partial};
 use ufor::samples::controls::{FrameRamp, FrameSmoothing};
 
 #[derive(Clone, PartialEq)]
@@ -33,32 +32,6 @@ impl ControlBank {
         for (source, definition) in self.control_definitions.iter().enumerate() {
             self.voice_values[voice * self.control_definitions.len() + source] = definition.default;
         }
-    }
-
-    pub(crate) fn contributions(
-        &self,
-        voice: usize,
-        parameter: usize,
-        maps: &[Mapping],
-        partials: &mut [f64],
-        count: &mut usize,
-    ) -> NativeResult<f64> {
-        let mut product = 1.0;
-        for (source, definition) in self.control_definitions.iter().enumerate() {
-            if definition.parameter != parameter {
-                continue;
-            }
-            let mapping = maps
-                .get(source)
-                .ok_or(NativeError::Message("Missing modulation mapping"))?;
-            let amount = mapping.value(self.value(voice, source)?)?;
-            if definition.operation == 0 {
-                add_partial(partials, count, amount)?;
-            } else {
-                product *= amount;
-            }
-        }
-        Ok(product)
     }
 
     pub(crate) fn new(

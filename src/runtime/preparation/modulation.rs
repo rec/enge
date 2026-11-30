@@ -309,6 +309,7 @@ pub(crate) fn prepare_modulation(
         .filter_map(|p| route_depth_name(p.target()).map(|name| (name, indices[p.target()])))
         .collect();
     let mut prepared = Prepared::new(declarations.records + metadata, limits);
+    let mut patch_routes = 0;
     for route in routes {
         let source = sources
             .get(route.source())
@@ -354,7 +355,7 @@ pub(crate) fn prepare_modulation(
                 prepared.smoothing.push((0, 1));
                 prepared.control_scopes.push("voice".to_owned());
                 prepared.source_controls.push(String::new());
-                prepared.maps[0].push(mapping);
+                prepared.push_map(0, mapping);
             }
             Binding::Control(binding) => {
                 let control = &declarations.controls[binding.control()];
@@ -397,7 +398,7 @@ pub(crate) fn prepare_modulation(
                 prepared
                     .source_controls
                     .push(binding.control().as_str().to_owned());
-                prepared.maps[0].push(mapping);
+                prepared.push_map(0, mapping);
             }
             Binding::Generator(binding) => {
                 if let Some(kind) = prepared.generator(
@@ -413,7 +414,11 @@ pub(crate) fn prepare_modulation(
                             .lfo_route_depths
                             .push((prepared.lfos.len() - 1, parameter));
                     }
-                    prepared.maps[kind].push(mapping);
+                    prepared.push_map(kind, mapping);
+                } else {
+                    // Patch outputs are mapped separately, in the same route order.
+                    prepared.route_order.push((4, patch_routes));
+                    patch_routes += 1;
                 }
             }
             Binding::Follower(_) => {
@@ -590,6 +595,7 @@ struct Prepared {
     stage_bindings: BTreeMap<Identifier, usize>,
     connections: Vec<StageConnection>,
     maps: RouteMaps,
+    route_order: Vec<(usize, usize)>,
     event_bindings: BTreeMap<usize, String>,
     generator_sizes: BTreeMap<Identifier, (usize, usize)>,
     records: usize,
@@ -618,12 +624,18 @@ impl Prepared {
             stage_bindings: BTreeMap::new(),
             connections: Vec::new(),
             maps: vec![Vec::new(); 4],
+            route_order: Vec::new(),
             event_bindings: BTreeMap::new(),
             generator_sizes: BTreeMap::new(),
             records,
             characters: 0,
             limits,
         }
+    }
+
+    fn push_map(&mut self, kind: usize, mapping: (usize, Vec<(f64, f64)>)) {
+        self.route_order.push((kind, self.maps[kind].len()));
+        self.maps[kind].push(mapping);
     }
 
     fn generator(
@@ -770,7 +782,7 @@ impl Prepared {
             .collect::<PyResult<BTreeMap<_, _>>>()?;
         let definition = |name: Identifier| generators[&name].clone_ref(py);
 
-        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(23);
+        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(24);
         macro_rules! field {
             ($value:expr) => {
                 fields.push($value.into_pyobject(py)?.into_any().unbind());
@@ -834,6 +846,7 @@ impl Prepared {
         field!(Py::new(py, patches)?);
         field!((lfo_owners, envelope_owners, stage_owners));
         field!(self.lfo_route_depths);
+        field!(self.route_order);
         Ok(PyTuple::new(py, fields)?.unbind())
     }
 }

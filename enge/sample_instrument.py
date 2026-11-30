@@ -963,6 +963,7 @@ class PersistentSampler(OfflineSampler):
                     synth.PersistentModulation,
                     list[int],
                     list[tuple[str, str, int]],
+                    int,
                 ]
             ] = []
             for group, template in enumerate((common, settings)):
@@ -1047,6 +1048,7 @@ class PersistentSampler(OfflineSampler):
                                 (n.removeprefix("envelfo-"), p, first_lfo + i)
                                 for i, (n, p, _) in enumerate(lfo_targets)
                             ],
+                            len(maps),
                         )
                     )
                 controls[:, 2] = np.where(
@@ -1165,7 +1167,14 @@ class PersistentSampler(OfflineSampler):
                     scopes=[],
                     patch_targets=[],
                 )
-                for template, prepared, parameter_map, lfo_slots in generator_groups:
+                route_order: list[tuple[int, int]] = []
+                for (
+                    template,
+                    prepared,
+                    parameter_map,
+                    lfo_slots,
+                    control_offset,
+                ) in generator_groups:
                     generators, _, transforms = synth._prepare_native_generators(
                         self.definition.sample_rate,
                         self.voice_capacity,
@@ -1205,10 +1214,16 @@ class PersistentSampler(OfflineSampler):
                     metadata.patch_targets.extend(
                         n for n, v in template.envelfos.items() if isinstance(v, Patch)
                     )
+                    offsets = [control_offset, *(len(m) for m in generator_maps)]
+                    route_order.extend((k, offsets[k] + i) for k, i in prepared[23])
                     for target, mappings in zip(
                         generator_maps, [*prepared[18][1:], transforms], strict=True
                     ):
                         target.extend(mappings)
+                ordered_controls = {i for k, i in route_order if k == 0}
+                route_order.extend(
+                    (0, i) for i in range(len(maps)) if i not in ordered_controls
+                )
                 runtime.set_sample_generators(
                     source,
                     bank,
@@ -1218,6 +1233,7 @@ class PersistentSampler(OfflineSampler):
                         for n, p in lfo_parameters.items()
                     ],
                     route_depth_parameters,
+                    route_order=route_order,
                 )
                 self.native_generators[source] = metadata
 

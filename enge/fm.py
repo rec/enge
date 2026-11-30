@@ -570,6 +570,7 @@ class PersistentFM(synth.PersistentSynth):
         )
         for kind, mappings in enumerate(route_maps):
             self.runtime.set_route_maps(kind, mappings)
+        self.runtime.set_route_order(prepared[23])
 
     def snapshot(self) -> PersistentFMSnapshot:  # ty: ignore[invalid-method-override]
         return PersistentFMSnapshot(

@@ -10,6 +10,7 @@ use ufor::{
 
 type SourceArrays<'py> = BTreeMap<String, PyReadonlyArray2<'py, f64>>;
 type BaseArrays<'py> = BTreeMap<(String, String), PyReadonlyArray1<'py, f64>>;
+type RouteScales<'py> = BTreeMap<String, PyReadonlyArray1<'py, f64>>;
 
 #[pyclass(frozen)]
 pub(crate) struct PreparedModulation(PreparedEvaluation<Modulation>);
@@ -23,13 +24,14 @@ impl PreparedModulation {
         Ok(Self(PreparedEvaluation::new(definition)))
     }
 
-    #[pyo3(signature = (signals, frames, defaults=None))]
+    #[pyo3(signature = (signals, frames, defaults=None, *, route_scales=None))]
     fn evaluate<'py>(
         &self,
         py: Python<'py>,
         signals: SourceArrays<'py>,
         frames: usize,
         defaults: Option<BaseArrays<'py>>,
+        route_scales: Option<RouteScales<'py>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let definition = self.0.definition();
         let mut source_arrays = vec![None; definition.sources().len()];
@@ -68,6 +70,28 @@ impl PreparedModulation {
         }
         let mut sources = vec![None; source_arrays.len()];
         let mut bases = vec![None; base_arrays.len()];
+        let mut route_arrays = Vec::new();
+        if let Some(scales) = route_scales.as_ref().filter(|scales| !scales.is_empty()) {
+            route_arrays.resize(definition.routes().len(), None);
+            for (index, route) in definition.routes().iter().enumerate() {
+                let name = route.name().as_str();
+                let Some(values) = scales.get(name) else {
+                    continue;
+                };
+                if values.shape() != [frames] {
+                    return Err(PyValueError::new_err(format!(
+                        "Invalid modulation route scale {name}"
+                    )));
+                }
+                route_arrays[index] = Some(values.as_array());
+            }
+            if route_arrays.iter().flatten().count() != scales.len() {
+                return Err(PyValueError::new_err(
+                    "Route scale references an unknown route",
+                ));
+            }
+        }
+        let mut scales = vec![None; route_arrays.len()];
         let mut values = vec![0.0; bases.len()];
         let mut partials = vec![0.0; self.0.scratch_len()];
         let mut output: Vec<_> = (0..bases.len())
@@ -92,8 +116,11 @@ impl PreparedModulation {
             for (base, signal) in bases.iter_mut().zip(&base_arrays) {
                 *base = signal.as_ref().map(|signal| signal[frame]);
             }
+            for (scale, signal) in scales.iter_mut().zip(&route_arrays) {
+                *scale = signal.as_ref().map(|signal| signal[frame]);
+            }
             self.0
-                .evaluate_frame(&sources, &bases, &mut values, &mut partials)
+                .evaluate_frame_scaled(&sources, &scales, &bases, &mut values, &mut partials)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
             for (series, value) in output.iter_mut().zip(&values) {
                 series.push(*value);

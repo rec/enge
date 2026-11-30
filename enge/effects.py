@@ -2220,6 +2220,7 @@ def configure_native_generators(
     runtime.set_effect_generators(
         bank,
         [*prepared[18][1:], transforms],
+        route_order=prepared[23],
     )
 
 

@@ -843,7 +843,7 @@ class ControlRenderer:
         self.settings = settings
         self.audio_modulation: dict[int, modulation.Modulation] = {}
         self.lfo_modulation: dict[int, modulation.Modulation] = {}
-        self.route_depth_sources: dict[int, list[tuple[str, str, tuple[str, str]]]] = {}
+        self.route_depth_targets: dict[int, dict[str, tuple[str, str]]] = {}
         for setting in settings:
             definition = setting.modulation
             depths = {
@@ -879,32 +879,7 @@ class ControlRenderer:
                     }
                 )
             if depths:
-                audio = self.audio_modulation[id(setting)]
-                declared = {s.name: s for s in audio.sources}
-                sources = list(audio.sources)
-                routes = []
-                resolved = []
-                next_alias = 0
-                for route in audio.routes:
-                    if (target := depths.get(route.name)) is None:
-                        routes.append(route)
-                        continue
-                    # Give each scaled route its own evaluation input. The
-                    # graph and its oscillator still have one source.
-                    alias = f"route-depth-source-{next_alias}"
-                    while alias in declared:
-                        next_alias += 1
-                        alias = f"route-depth-source-{next_alias}"
-                    next_alias += 1
-                    sources.append(
-                        declared[route.source].model_copy(update={"name": alias})
-                    )
-                    routes.append(route.model_copy(update={"source": alias}))
-                    resolved.append((route.source, alias, target))
-                self.audio_modulation[id(setting)] = audio.model_copy(
-                    update={"routes": routes, "sources": sources}
-                )
-                self.route_depth_sources[id(setting)] = resolved
+                self.route_depth_targets[id(setting)] = depths
         self.native_modulation = (
             {
                 id(p): _native.PreparedModulation(p.model_dump_json())
@@ -1478,11 +1453,6 @@ class ControlRenderer:
             else {}
         )
         signals.update(self._graph_values(settings, sources, start, frames, lfo_values))
-        for source, alias, target in self.route_depth_sources.get(id(settings), []):
-            signal = signals[source]
-            signals[alias] = np.column_stack(
-                (signal[:, 0] * lfo_values[target], signal[:, 1])
-            )
         audio = self.audio_modulation[id(settings)]
         output = control.modulation_samples(
             audio,
@@ -1490,6 +1460,10 @@ class ControlRenderer:
             frames,
             defaults,
             prepared=self.native_modulation.get(id(audio)),
+            route_scales={
+                n: lfo_values[t]
+                for n, t in self.route_depth_targets.get(id(settings), {}).items()
+            },
         )
         output.update(lfo_values)
         if defaults is None:
@@ -2193,6 +2167,7 @@ class PersistentSynth:
         for kind, mappings in enumerate(route_maps):
             self.runtime.set_route_maps(kind, mappings)
         self.runtime.set_route_maps(4, transform_maps)
+        self.runtime.set_route_order(prepared[23])
 
     def advance(
         self, actions: list[instrument_trace.TraceAction], start: int, end: int
@@ -2960,6 +2935,7 @@ PersistentModulation = tuple[
     dict[int, str],
     _native.PatchDeclarations,
     tuple[list[int], list[int], list[int]],
+    list[tuple[int, int]],
     list[tuple[int, int]],
 ]
 

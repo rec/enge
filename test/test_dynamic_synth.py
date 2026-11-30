@@ -13,6 +13,7 @@ from ufor.instrument_trace import TraceAction, VoiceRetirement
 from ufor.segments import Segment
 from ufor.synth import SynthInstrumentScore
 
+from enge.live import NativeLiveEngine
 from enge.synth import (
     EngineError,
     OfflineSynth,
@@ -186,6 +187,72 @@ def test_pitch_steps_preserve_phase_and_gain_ramps_interrupt(
     check_audio(tmp_path / "pitch-and-gain.wav", actual, expected)
     assert actual[120, 0] == pytest.approx(0.5, rel=0, abs=1e-12)
     assert np.all(actual[360:] == 0)
+
+
+@pytest.mark.parametrize("mixed_sources", [False, True])
+def test_live_modulation_matches_portable_route_reduction(
+    tmp_path: Path, mixed_sources: bool
+) -> None:
+    raw = dynamic_score(waveform="square").model_dump(mode="json")
+    amounts = (
+        {"b-control": 1e200, "c-control": 1e200}
+        if mixed_sources
+        else {"b-control": 1e-200}
+    )
+    raw["body"]["controls"] = {name: {"default": 0} for name in amounts}
+    voice = raw["body"]["voices"][0]
+    parameter = voice["modulation"]["parameters"][0]
+    voice["modulation"] = {
+        "parameters": [parameter],
+        "sources": [
+            {"name": name, "scope": "instrument", "minimum": 0, "maximum": 1}
+            for name in amounts
+        ],
+        "routes": [
+            {
+                "name": f"map-{name}",
+                "source": name,
+                "target": parameter["target"],
+                "unit": "ratio",
+                "operation": "multiply",
+                "points": [{"input": 0, "amount": amount}],
+            }
+            for name, amount in amounts.items()
+        ],
+    }
+    voice["bindings"] = [
+        {"name": name, "kind": "control", "control": name} for name in amounts
+    ]
+    if mixed_sources:
+        voice["envelfos"] = {"zero": {"kind": "lfo", "rate": 1}}
+        voice["bindings"].append(
+            {"name": "a-lfo", "kind": "envelfo", "reference": "zero"}
+        )
+        voice["modulation"]["sources"].append(
+            {"name": "a-lfo", "scope": "voice", "minimum": -1, "maximum": 1}
+        )
+        voice["modulation"]["routes"].append(
+            {
+                "name": "z-zero",
+                "source": "a-lfo",
+                "target": parameter["target"],
+                "unit": "ratio",
+                "operation": "multiply",
+                "points": [{"input": 0, "amount": 0}],
+            }
+        )
+    document = SynthInstrumentScore.model_validate(raw)
+    definition = prepare(document)
+    actions = synth_trace.prepare(
+        document.body, [onset().model_copy(update={"controls": {}})], seed=0
+    ).actions
+    expected = OfflineSynth(definition, "native").advance(actions, 0, 48000)
+    actual = np.empty_like(expected)
+    live = NativeLiveEngine({"tone": PersistentSynth(definition)}, 48000)
+    live.advance_into({"tone": actions}, [], 0, 48000, actual)
+    np.testing.assert_array_equal(expected, 0)
+    np.testing.assert_array_equal(actual, expected)
+    check_audio(tmp_path / "modulation-route-order.wav", actual, expected)
 
 
 def test_square_pitch_steps_switch_on_the_exact_sample(
