@@ -283,6 +283,9 @@ def _spans(
             first = min(frames, max(0, ceil((boundary - elapsed) * sample_rate)))
             spans.append([first + offset, offset + frames, entry, 0, 0, 1, offset, 0])
             return spans
+        if boundary == 0 and segment.duration > 0 and elapsed < 0:
+            first = min(frames, ceil(-elapsed * sample_rate))
+            spans.append([offset, first + offset, entry, 0, 0, 1, offset, 0])
         spans.extend(
             [
                 first + offset,
@@ -301,7 +304,7 @@ def _spans(
         boundary += segment.duration
         entry = segment.to
     if silence_after:
-        first = max(0, ceil((boundary - elapsed) * sample_rate))
+        first = max(0, ceil((boundary - elapsed) * sample_rate)) if boundary else 0
         spans.append(
             [min(first, frames) + offset, frames + offset, 0, 0, 0, 1, offset, 0]
         )
