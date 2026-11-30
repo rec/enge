@@ -10,7 +10,9 @@ use pyo3::prelude::*;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use ufor::codec::{self, Format};
-use ufor::samples::processing::{BiquadCoefficients, EqualizerBand, ResonantFilter};
+use ufor::samples::processing::{
+    BiquadCoefficients, EqualizerBand, FilterResponse, ResonantFilter,
+};
 
 pub type Inputs<'py> = (
     Vec<u8>,
@@ -24,6 +26,15 @@ type VoiceParameters<'py> = (
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray3<f64>>,
 );
+
+pub(crate) fn response_code(response: FilterResponse) -> u8 {
+    match response {
+        FilterResponse::Lowpass => 0,
+        FilterResponse::Highpass => 1,
+        FilterResponse::Bandpass => 2,
+        FilterResponse::Notch => 3,
+    }
+}
 
 #[pyclass(frozen, skip_from_py_object)]
 pub(crate) struct PreparedSampleEqualizer {
@@ -185,6 +196,20 @@ impl PreparedFilterParameters {
                 })
                 .collect(),
         })
+    }
+
+    fn stage_layout(&self) -> (Vec<usize>, Vec<usize>) {
+        self.filters
+            .iter()
+            .enumerate()
+            .flat_map(|(index, prepared)| {
+                let filter = &prepared.definition;
+                std::iter::repeat_n(
+                    (index, usize::from(response_code(filter.response()))),
+                    usize::from(filter.stages()),
+                )
+            })
+            .unzip()
     }
 
     #[pyo3(signature = (frames, values=None, start=0))]

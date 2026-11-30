@@ -86,7 +86,12 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
                 gains,
                 self.amplitude_spans(count),
                 np.array(definition.routes[0]),
-                filters.native_inputs(definition.filters, self.filter_states, values),
+                filters.native_inputs(
+                    definition.filters,
+                    self.filter_states,
+                    values,
+                    definition.sample_rate,
+                ),
                 definition.filter_order == FilterOrder.after_amplitude,
             )
             states = filters.restored_states(memory)

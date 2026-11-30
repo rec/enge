@@ -17,8 +17,8 @@ use ufor::envelfo::{self, Body, Initial, PreparationLimits};
 use ufor::identifier::Identifier;
 use ufor::modulation::{Interpolation, Operation, SourceScope, Target};
 use ufor::samples::processing::{
-    Binding, EventKind, FilterBoundary, FilterResponse, GeneratorBinding, ReleaseTiming,
-    SoundSettings, TargetResolution,
+    Binding, EventKind, FilterBoundary, GeneratorBinding, ReleaseTiming, SoundSettings,
+    TargetResolution,
 };
 use ufor::voice_start::envelfo_stream_key;
 
@@ -502,12 +502,7 @@ fn prepare_filters(
             maximum,
         ));
         targets.push((name, "q".into(), q, None, f64::MIN_POSITIVE, 1e300));
-        let response = match filter.response() {
-            FilterResponse::Lowpass => 0.0,
-            FilterResponse::Highpass => 1.0,
-            FilterResponse::Bandpass => 2.0,
-            FilterResponse::Notch => 3.0,
-        };
+        let response = f64::from(crate::filters::response_code(filter.response()));
         let boundary = match filter.boundary() {
             FilterBoundary::Error => 0.0,
             FilterBoundary::Clamp => 1.0,

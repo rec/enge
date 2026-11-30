@@ -433,7 +433,12 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
                 self.amplitude_spans(count),
                 definition.routes,
                 frames,
-                filters.native_inputs(definition.filters, self.filter_states, values),
+                filters.native_inputs(
+                    definition.filters,
+                    self.filter_states,
+                    values,
+                    definition.sample_rate,
+                ),
                 definition.filter_order == processing.FilterOrder.after_amplitude,
             )
             self.filter_states = filters.restored_states(memory)

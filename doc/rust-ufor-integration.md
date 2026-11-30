@@ -27,6 +27,8 @@ Native definitions, route maps and execution adapters live in `src/runtime.rs`,
 
 Synth, FM and noise use the shared generator bank. Sampler preparation also
 uses that machinery, including common/slot remapping.
+Native filter preparation expands cascade stages from Rust uFor declarations
+and uses the same response codes for offline and persistent rendering.
 
 | Owner | Responsibility |
 |---|---|

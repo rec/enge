@@ -858,6 +858,7 @@ class PersistentSampler(OfflineSampler):
                     filter_definitions,
                     filter_states,
                     filter_values,
+                    self.definition.sample_rate,
                     self.definition.equalizer[slot.name],
                 ),
                 filter_order == processing.FilterOrder.after_amplitude,

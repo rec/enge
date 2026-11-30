@@ -101,12 +101,20 @@ def native_inputs(
     definitions: list[ResonantFilter],
     states: list[FilterState],
     values: np.ndarray,
+    rate: int,
     equalizer: list[BiquadCoefficients] | None = None,
     equalizer_coefficients: np.ndarray | None = None,
+    *,
+    backend: Literal["numpy", "native"] = "native",
 ) -> tuple[list[int], np.ndarray, np.ndarray]:
     """Expand the ordered stage cascade; Rust computes its own coefficients."""
-    stages = [i for i, f in enumerate(definitions) for _ in range(f.stages)]
-    responses = [list(FilterResponse).index(definitions[i].response) for i in stages]
+    if backend == "native":
+        stages, responses = prepared_parameters(tuple(definitions), rate).stage_layout()
+    else:
+        stages = [i for i, f in enumerate(definitions) for _ in range(f.stages)]
+        responses = [
+            list(FilterResponse).index(definitions[i].response) for i in stages
+        ]
     channels = len(states[0].integrators) if states else 0
     memory = np.array([s.integrators for s in states], dtype=np.float64).reshape(
         len(states), channels, 2
@@ -144,7 +152,13 @@ def filter_samples(
     State and parameter arrays cross the same boundary for both realizations.
     """
     responses, memory, values = native_inputs(
-        definitions, states, values, equalizer, equalizer_coefficients
+        definitions,
+        states,
+        values,
+        rate,
+        equalizer,
+        equalizer_coefficients,
+        backend=backend,
     )
     if backend == "native":
         from . import _native

@@ -390,6 +390,7 @@ class SampleVoiceRenderer(synth.VoiceEnvelopeRenderer):
                     self.definition.filters,
                     self.filter_states,
                     values,
+                    self.definition.sample_rate,
                     self.definition.equalizer,
                     None
                     if equalizer_coefficients is None
