@@ -33,6 +33,11 @@ from . import (
 )
 
 
+class PreparedSpatial(Model, frozen=True):
+    target: Literal["pan", "stereo_balance"]
+    pair_start: int
+
+
 class PreparedSampler(Model, frozen=True):
     document: instrument.SampleInstrumentScore
     native_slots: _native.PreparedSampleSlots = Field(exclude=True)
@@ -47,7 +52,7 @@ class PreparedSampler(Model, frozen=True):
     samples: dict[str, sampler.PreparedSample]
     settings: dict[str, processing.SoundSettings]
     routes: dict[str, list[list[float]]]
-    spatial_targets: dict[str, str] = Field(default_factory=dict)
+    spatial_targets: dict[str, PreparedSpatial] = Field(default_factory=dict)
     equalizer: dict[str, list[processing.BiquadCoefficients]]
     audio_digests: dict[str, str]
     slot_playback: dict[str, _native.PreparedSlotPlayback] = Field(exclude=True)
@@ -205,7 +210,7 @@ def prepare(
     settings: dict[str, processing.SoundSettings] = {}
     authored_slot_settings: dict[str, processing.SoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
-    spatial_targets: dict[str, str] = {}
+    spatial_targets: dict[str, PreparedSpatial] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
     resolved_slots = _resolve_slots(prepared_slots)
     for slot in score.body.slots:
@@ -223,10 +228,22 @@ def prepare(
             for s in (score.body.settings, settings[slot.name])
             for r in s.modulation.routes
         ):
-            spatial_targets[slot.name] = spatial_target
             # uFor validates the canonical layout for a spatial target. Use
             # unit routing here and apply the resolved pan law once per frame.
-            routes[slot.name] = [[1.0, 0.0], [0.0, 1.0]] if stereo else [[1.0, 1.0]]
+            if stereo:
+                pair_start = 0
+                routes[slot.name] = [[1.0, 0.0], [0.0, 1.0]]
+            else:
+                pair_start = processing.mono_pan_pair_start(
+                    output.channels, slot.channels
+                )
+                assert pair_start is not None
+                row = [0.0] * len(output.channels)
+                row[pair_start : pair_start + 2] = [1.0, 1.0]
+                routes[slot.name] = [row]
+            spatial_targets[slot.name] = PreparedSpatial(
+                target=spatial_target, pair_start=pair_start
+            )
         equalizer[slot.name] = [
             processing.BiquadCoefficients(b0=b0, b1=b1, b2=b2, a1=a1, a2=a2)
             for b0, b1, b2, a1, a2 in bands
@@ -735,14 +752,16 @@ class OfflineSampler:
                     )
                     ratios = pitch_ratio * np.exp2((tuning + slot_tuning) / 1200)
                 if spatial is not None:
-                    target = ("processing", spatial)
+                    target = ("processing", spatial.target)
                     positions = common_values.get(
-                        target, getattr(common.processing, spatial)
-                    ) + slot_values.get(target, getattr(settings.processing, spatial))
+                        target, getattr(common.processing, spatial.target)
+                    ) + slot_values.get(
+                        target, getattr(settings.processing, spatial.target)
+                    )
                     spatial_gains = _native.sample_pan_gains(
                         np.broadcast_to(positions, (size,)),
                         self.definition.document.body.pan_law,
-                        spatial == "stereo_balance",
+                        spatial.target == "stereo_balance",
                     )
                 rendered = voice.renderer._render_span(
                     sample,
@@ -755,7 +774,9 @@ class OfflineSampler:
                     equalizer,
                 )
                 if spatial is not None:
-                    rendered *= spatial_gains
+                    rendered[:, spatial.pair_start : spatial.pair_start + 2] *= (
+                        spatial_gains
+                    )
                 output[offset : offset + size] += rendered
                 offset += size
             if exhausted or voice.renderer.complete:
@@ -975,7 +996,7 @@ class PersistentSampler(OfflineSampler):
                 additional_targets = eq_targets.copy()
                 if spatial is not None:
                     spatial_indices.append(len(parameters) // 3 + len(eq_targets))
-                    additional_targets.append(("processing", spatial))
+                    additional_targets.append(("processing", spatial.target))
                 authored = (
                     self.definition.authored_settings
                     if group == 0
@@ -1114,6 +1135,7 @@ class PersistentSampler(OfflineSampler):
                     if spatial is not None
                     else None
                 ),
+                spatial_pair_start=spatial.pair_start if spatial is not None else 0,
                 lfo_parameter_count=lfo_parameter_count,
             )
             self.native_controls[source] = NativeSampleControls(

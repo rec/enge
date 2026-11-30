@@ -59,7 +59,7 @@ struct SampleRuntime {
     buffer: SampleBuffer,
     initial_cursor: Cursor,
     routes: Array2<f64>,
-    spatial: Option<(PanLaw, usize, usize)>,
+    spatial: Option<SampleSpatial>,
     amplitude: Amplitude,
     amplitude_states: Vec<AmplitudeState>,
     minimum_hold_frames: f64,
@@ -77,6 +77,14 @@ struct SampleRuntime {
     fade_gains: Vec<f64>,
     source_values: Vec<f64>,
     frame: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SampleSpatial {
+    law: PanLaw,
+    common: usize,
+    slot: usize,
+    pair_start: usize,
 }
 
 #[derive(Clone, PartialEq)]
@@ -445,7 +453,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, lfo_parameter_count=0))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -458,6 +466,7 @@ impl LiveRuntime {
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
         equalizer: Option<Vec<SampleEqualizerInput>>,
         spatial: Option<(&str, usize, usize)>,
+        spatial_pair_start: usize,
         lfo_parameter_count: usize,
     ) -> PyResult<()> {
         let Some(Source {
@@ -469,6 +478,7 @@ impl LiveRuntime {
         };
         let eq = equalizer.unwrap_or_default();
         if self.frame != 0
+            || (spatial.is_none() && spatial_pair_start != 0)
             || parameters.len() % 3 != 0
             || (parameters.len() / 3).checked_sub(
                 4 + 2 * filters.len()
@@ -488,15 +498,36 @@ impl LiveRuntime {
         let spatial = spatial
             .map(|(law, common, slot)| {
                 let parameter_count = parameters.len() / 3;
-                if self.channels != 2
-                    || !matches!(runtime.routes.nrows(), 1 | 2)
+                let canonical_routes = match runtime.routes.nrows() {
+                    1 if self.channels > 2 => {
+                        runtime.routes.row(0).iter().enumerate().all(|(i, value)| {
+                            let unit_gain = if i / 2 == spatial_pair_start / 2 {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            *value == unit_gain
+                        })
+                    }
+                    1 | 2 => self.channels == 2,
+                    _ => false,
+                };
+                if !canonical_routes
+                    || !self.channels.is_multiple_of(2)
+                    || !spatial_pair_start.is_multiple_of(2)
+                    || self.channels.saturating_sub(spatial_pair_start) < 2
                     || common >= parameter_count
                     || slot >= parameter_count
                     || common == slot
                 {
                     return Err(PyValueError::new_err("Invalid live sample spatial targets"));
                 }
-                Ok((crate::performance::parse_pan_law(law)?, common, slot))
+                Ok(SampleSpatial {
+                    law: crate::performance::parse_pan_law(law)?,
+                    common,
+                    slot,
+                    pair_start: spatial_pair_start,
+                })
             })
             .transpose()?;
         let equalizer_routes = eq
@@ -1328,25 +1359,26 @@ impl SampleRuntime {
                     } else {
                         amplitude
                     };
-                let spatial_gains = if let Some((law, common, slot)) = self.spatial {
-                    let position = self.parameter(voice, common, frame)?
-                        + self.parameter(voice, slot, frame)?;
-                    Some(
-                        pan_gains(position, law, self.source_values.len() == 2).map_err(|_| {
+                let (columns, spatial_gains) = if let Some(spatial) = self.spatial {
+                    let position = self.parameter(voice, spatial.common, frame)?
+                        + self.parameter(voice, spatial.slot, frame)?;
+                    let gains = pan_gains(position, spatial.law, self.source_values.len() == 2)
+                        .map_err(|_| {
                             NativeError::Message("Live sample pan position is outside its domain")
-                        })?,
-                    )
+                        })?;
+                    (spatial.pair_start..spatial.pair_start + 2, Some(gains))
                 } else {
-                    None
+                    (0..channels, None)
                 };
-                for channel in 0..channels {
+                let first = columns.start;
+                for channel in columns {
                     let mixed = self
                         .source_values
                         .iter()
                         .enumerate()
                         .map(|(source, value)| value * self.routes[[source, channel]])
                         .sum::<f64>();
-                    let pan_gain = spatial_gains.map_or(1.0, |gains| gains[channel]);
+                    let pan_gain = spatial_gains.map_or(1.0, |gains| gains[channel - first]);
                     output[[offset, channel]] += (mixed * output_gain) * pan_gain;
                 }
                 self.cursors[voice]

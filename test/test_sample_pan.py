@@ -97,15 +97,26 @@ def pan_score(
 
 
 @pytest.mark.parametrize("law", ["native", "sfizz"])
-@pytest.mark.parametrize("stereo", [False, True])
+@pytest.mark.parametrize(("stereo", "pair_start"), [(False, 0), (True, 0), (False, 2)])
 def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
-    tmp_path: Path, law: str, stereo: bool
+    tmp_path: Path, law: str, stereo: bool, pair_start: int
 ) -> None:
     document, source = pan_score(law, stereo, -0.5)
     raw = document.model_dump(mode="json")
     common = raw["body"]["settings"]
     common["controls"] = {"pan-wheel": {"default": 0}, "expression": {"default": 0.5}}
     slot = raw["body"]["slots"][0]
+    if pair_start:
+        raw["outputs"][0]["stream"]["channels"] = [
+            "main-left",
+            "main-right",
+            "aux-left",
+            "aux-right",
+        ]
+        slot["channels"] = [
+            {"input": "mono", "output": c, "gain": 2**-0.5}
+            for c in ("aux-left", "aux-right")
+        ]
     for field in ("modulation", "bindings"):
         slot.pop(field, None)
     slot["crossfades"] = [
@@ -176,6 +187,8 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
         if law == "sfizz":
             gains *= 10 ** (6 / 20) / 2**0.5 if stereo else 10 ** (3 / 20)
     expected = source * gains * 0.5
+    if pair_start:
+        expected = np.column_stack((np.zeros_like(expected), expected))
     split = 1201
     for backend in ("numpy", "native"):
         renderer = sample_instrument.OfflineSampler(prepared, backend)

@@ -205,6 +205,7 @@ class LiveRuntime:
         equalizer: list[tuple[int, int, int, int, str]] | None = None,
         *,
         spatial: tuple[str, int, int] | None = None,
+        spatial_pair_start: int = 0,
         lfo_parameter_count: int = 0,
     ) -> None: ...
     def set_sample_generators(
