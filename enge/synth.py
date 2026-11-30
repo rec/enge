@@ -1703,10 +1703,17 @@ class ControlRenderer:
                 for i in range(frames)
             ]
             return np.array([[v.value, v.weight] for v in values])
+        tempo = None
         if (
-            body.clock == "seconds"
-            and (span := self._envelfo_span(body, state, start, frames)) is not None
+            self.backend == "native"
+            and isinstance(body, (Envelope, Stages))
+            and body.clock == "beats"
+            and isinstance(self._clock, control.NativeTempoMap)
         ):
+            tempo = self._clock.prepared
+        if (body.clock == "seconds" or tempo is not None) and (
+            span := self._envelfo_span(body, state, start, frames, tempo=tempo)
+        ) is not None:
             return np.column_stack((span, np.ones(frames)))
         return np.array(
             [
@@ -1723,7 +1730,13 @@ class ControlRenderer:
         )
 
     def _envelfo_span(
-        self, envelfo: EnveLFO, state: EnvelfoState, start: int, frames: int
+        self,
+        envelfo: EnveLFO,
+        state: EnvelfoState,
+        start: int,
+        frames: int,
+        *,
+        tempo: _native.PreparedTempoMap | None = None,
     ) -> np.ndarray | None:
         """Render an event-free interval; zero frames checks block support."""
         runtime = state.runtime
@@ -1740,15 +1753,24 @@ class ControlRenderer:
             if runtime.phase == "idle" or runtime.complete_coordinate is not None:
                 return np.full(
                     frames,
-                    envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
+                    envelfo_at(
+                        envelfo,
+                        state,
+                        self.envelfo_time(envelfo, Fraction(start, self.sample_rate)),
+                    ).value,
                 )
             initial = runtime.start_value
         elif isinstance(runtime, SampleHoldState):
             return np.full(frames, runtime.value)
         else:
             return None
-        if isinstance(body, Envelope) and any(
-            isinstance(s, IndefiniteSegment) for s in [*body.segments, *body.release]
+        if (
+            tempo is None
+            and isinstance(body, Envelope)
+            and any(
+                isinstance(s, IndefiniteSegment)
+                for s in [*body.segments, *body.release]
+            )
         ):
             observed = envelfo_at(envelfo, state, Fraction(start, self.sample_rate))
             if observed.status == "held" and (
@@ -1762,14 +1784,19 @@ class ControlRenderer:
             ):
                 return np.full(frames, observed.value)
         position = runtime.position
-        if position.paused:
+        if position.paused and (
+            self.backend != "native"
+            or (isinstance(body, Envelope) and body.playback != PlaybackMode.once)
+        ):
             return np.full(
                 frames,
-                envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
+                envelfo_at(
+                    envelfo,
+                    state,
+                    self.envelfo_time(envelfo, Fraction(start, self.sample_rate)),
+                ).value,
             )
-        if position.direction != 1 and (
-            self.backend != "native" or isinstance(body, LFO)
-        ):
+        if position.direction != 1 and self.backend != "native":
             return None
         if isinstance(body, LFO):
             if not frames:
@@ -1782,18 +1809,23 @@ class ControlRenderer:
                 self.sample_rate,
                 self.backend,
                 1,
+                tempo=tempo,
             )
             return body.center + (samples[:, 0] - body.center) * samples[:, 1]
         assert isinstance(body, Envelope)
         if body.playback != PlaybackMode.once or (
-            position.coordinate < 0 and position.direction == 1
+            tempo is None
+            and position.coordinate < 0
+            and position.direction == 1
+            and not position.paused
+            and position.rate
         ):
             return None
         release = isinstance(runtime, EnvelopeState) and runtime.phase == "release"
         if not frames:
             return np.empty(0)
         if self.backend == "native":
-            prepared = _native.sample_modulation_envelope(
+            return _native.sample_modulation_envelope(
                 body.model_dump_json(),
                 (
                     runtime.segment_index,
@@ -1801,19 +1833,18 @@ class ControlRenderer:
                     (
                         position.at.as_integer_ratio(),
                         position.coordinate.as_integer_ratio(),
-                        (position.direction * position.rate).as_integer_ratio(),
+                        (
+                            Fraction(0)
+                            if position.paused
+                            else position.direction * position.rate
+                        ).as_integer_ratio(),
                     ),
                     release,
                 ),
                 start,
                 frames,
                 self.sample_rate,
-            )
-            if prepared is not None:
-                return prepared
-            return np.full(
-                frames,
-                envelfo_at(envelfo, state, Fraction(start, self.sample_rate)).value,
+                tempo,
             )
         segments = body.release if release else body.segments
         indefinite = any(

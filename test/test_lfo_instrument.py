@@ -2338,12 +2338,14 @@ def test_release_free_envelope_finishes_after_note_off_and_restores(
 
 
 @pytest.mark.parametrize("interval", [1, 64])
+@pytest.mark.parametrize("clock", ["seconds", "beats"])
 def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
-    tmp_path: Path, backend: Literal["numpy", "native"], interval: int
+    tmp_path: Path, backend: Literal["numpy", "native"], interval: int, clock: str
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     raw["body"]["voices"][0]["envelfos"]["envelfo"] = {
         "kind": "stages",
+        "clock": clock,
         "initial_stage": "wave",
         "stages": [
             {
@@ -2365,14 +2367,25 @@ def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
     actions = synth_trace.prepare(
         document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
     ).actions
-    renderer = synth.OfflineSynth(prepared, backend, control_interval=interval)
+    tempo_map = (
+        TempoMap.model_validate({"points": [{"at_seconds": 0, "beat": 0, "bpm": 60}]})
+        if clock == "beats"
+        else None
+    )
+    renderer = synth.OfflineSynth(
+        prepared, backend, control_interval=interval, tempo_map=tempo_map
+    )
     whole = renderer.advance(actions, 0, 48000)
     frames = np.arange(48000)
     weights = np.clip((frames - 1.5) / 2400.5, 0, 1)
     values = 0.3 + 0.4 * weights * np.sin(2 * np.pi * (1 / 7 + frames * 3 / 48000))
     expected = np.column_stack((0.625 + 0.375 * values, np.zeros(48000)))
-    check_audio(tmp_path / f"stage-lfo-{backend}-{interval}.wav", whole, expected)
-    partitioned = synth.OfflineSynth(prepared, backend, control_interval=interval)
+    check_audio(
+        tmp_path / f"stage-lfo-{backend}-{interval}-{clock}.wav", whole, expected
+    )
+    partitioned = synth.OfflineSynth(
+        prepared, backend, control_interval=interval, tempo_map=tempo_map
+    )
     pieces = [partitioned.advance(actions, 0, 1), partitioned.advance([], 1, 2)]
     saved = partitioned.snapshot()
     tail = partitioned.advance([], 2, 48000)

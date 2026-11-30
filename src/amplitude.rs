@@ -1,5 +1,6 @@
 //! Voice-owned amplitude policy over the standalone Envelope core.
 
+use crate::control::PreparedTempoMap;
 use crate::error::{NativeError, NativeResult};
 use engelfo::Status;
 use engelfo::envelope::{
@@ -10,8 +11,8 @@ use engelfo::time::Time;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ufor::codec::{self, Format};
-use ufor::envelfo::{Body, EnvelopeSegment, PreparationLimits};
-use ufor::envelope::{FrameAnchor, frame_spans, modulation_frame_spans};
+use ufor::envelfo::{self, Body, EnvelopeSegment, PreparationLimits};
+use ufor::envelope::{FrameAnchor, ResolvedPhase, frame_spans, modulation_frame_spans};
 use ufor::number::Rational;
 
 type Ratio = (i64, i64);
@@ -25,16 +26,18 @@ pub(crate) fn prepare_envelope_spans<'py>(
     start: i64,
     frames: i64,
     sample_rate: i64,
-) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
-    let Some(values) = span_rows(document, position, start, frames, sample_rate, false)? else {
-        return Ok(None);
-    };
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
+        .map_err(span_error)?;
+    let envelope = span_envelope(&definition)?;
+    let values = span_rows(envelope, position, start, frames, sample_rate, false)?;
     let result = Array2::from_shape_vec((values.len() / 8, 8), values)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Ok(Some(result.into_pyarray(py)))
+    Ok(result.into_pyarray(py))
 }
 
 #[pyfunction]
+#[pyo3(signature = (document, position, start, frames, sample_rate, tempo=None))]
 pub(crate) fn sample_modulation_envelope<'py>(
     py: Python<'py>,
     document: &str,
@@ -42,33 +45,44 @@ pub(crate) fn sample_modulation_envelope<'py>(
     start: i64,
     frames: i64,
     sample_rate: i64,
-) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
-    let Some(values) = span_rows(document, position, start, frames, sample_rate, true)? else {
-        return Ok(None);
-    };
+    tempo: Option<&PreparedTempoMap>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let count = usize::try_from(frames)
         .map_err(|_| PyValueError::new_err("Invalid Envelope frame count"))?;
-    Ok(Some(
-        py.detach(|| crate::envelope_amplitudes(&values, count))
-            .into_pyarray(py),
-    ))
+    let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
+        .map_err(span_error)?;
+    let envelope = span_envelope(&definition)?;
+    if let Some(tempo) = tempo {
+        let (parts, indefinite, anchor) = span_phase(envelope, position, true)?;
+        let phase = ResolvedPhase::new(position.1, parts, indefinite).map_err(span_error)?;
+        let values = py
+            .detach(|| phase.beat_samples(anchor, &tempo.0, start, count, sample_rate))
+            .map_err(span_error)?;
+        return Ok(values.into_pyarray(py));
+    }
+    let values = span_rows(envelope, position, start, frames, sample_rate, true)?;
+    Ok(py
+        .detach(|| crate::envelope_amplitudes(&values, count))
+        .into_pyarray(py))
 }
 
-fn span_rows(
-    document: &str,
-    position: SpanPosition,
-    start: i64,
-    frames: i64,
-    sample_rate: i64,
-    modulation: bool,
-) -> PyResult<Option<Vec<f64>>> {
-    let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let definition = codec::parse_generator(document, Format::Json, PreparationLimits::default())
-        .map_err(invalid)?;
+fn span_envelope(definition: &envelfo::Generator) -> PyResult<&envelfo::Envelope> {
     let Body::Envelope(envelope) = definition.body() else {
         return Err(PyValueError::new_err("Expected an Envelope definition"));
     };
-    let (index, initial, (at, coordinate, rate), release) = position;
+    Ok(envelope)
+}
+
+fn span_error(error: ufor::error::Error) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn span_phase(
+    envelope: &envelfo::Envelope,
+    position: SpanPosition,
+    modulation: bool,
+) -> PyResult<(&[EnvelopeSegment], bool, FrameAnchor)> {
+    let (index, _, (at, coordinate, rate), release) = position;
     let parts = if release {
         envelope.release()
     } else {
@@ -83,20 +97,48 @@ fn span_rows(
     let parts = parts
         .get(index..)
         .ok_or_else(|| PyValueError::new_err("Invalid Envelope segment index"))?;
-    let ratio = |(n, d)| Rational::new(n, d).map_err(invalid);
+    let ratio = |(n, d)| Rational::new(n, d).map_err(span_error);
     let anchor = FrameAnchor {
         at: ratio(at)?,
         coordinate: ratio(coordinate)?,
         rate: ratio(rate)?,
     };
-    let first = Rational::new(start, sample_rate).map_err(invalid)?;
-    let Some((elapsed, speed)) = anchor.timing(parts, indefinite, first).map_err(invalid)? else {
-        return Ok(None);
+    Ok((parts, indefinite, anchor))
+}
+
+fn span_rows(
+    envelope: &envelfo::Envelope,
+    position: SpanPosition,
+    start: i64,
+    frames: i64,
+    sample_rate: i64,
+    modulation: bool,
+) -> PyResult<Vec<f64>> {
+    let (parts, indefinite, anchor) = span_phase(envelope, position, modulation)?;
+    let (_, initial, _, release) = position;
+    let first = Rational::new(start, sample_rate).map_err(span_error)?;
+    let held_at_end = !release && envelope.hold() && !envelope.release().is_empty();
+    let Some((elapsed, speed)) = anchor
+        .timing(parts, indefinite, first)
+        .map_err(span_error)?
+    else {
+        if first < anchor.at {
+            return Err(PyValueError::new_err(
+                "query precedes current state; replay events to seek",
+            ));
+        }
+        let phase = ResolvedPhase::new(initial, parts, indefinite).map_err(span_error)?;
+        let (value, complete) = phase.value_at(anchor.coordinate).map_err(span_error)?;
+        let value = if !modulation && complete && !held_at_end {
+            0.0
+        } else {
+            value
+        };
+        return Ok(vec![0.0, frames as f64, value, 0.0, 0.0, 1.0, 0.0, 0.0]);
     };
     let spans = if modulation {
         modulation_frame_spans(initial, parts, elapsed, speed, frames, sample_rate)
     } else {
-        let held_at_end = envelope.hold() && !envelope.release().is_empty();
         let silence_at_end = release || (speed < 0.into() && !held_at_end);
         frame_spans(
             initial,
@@ -108,24 +150,22 @@ fn span_rows(
             silence_at_end,
         )
     }
-    .map_err(invalid)?;
-    Ok(Some(
-        spans
-            .into_iter()
-            .flat_map(|span| {
-                [
-                    span.first as f64,
-                    span.end as f64,
-                    span.entry,
-                    span.delta,
-                    span.origin,
-                    span.duration_frames,
-                    span.origin_frame as f64,
-                    span.curve,
-                ]
-            })
-            .collect(),
-    ))
+    .map_err(span_error)?;
+    Ok(spans
+        .into_iter()
+        .flat_map(|span| {
+            [
+                span.first as f64,
+                span.end as f64,
+                span.entry,
+                span.delta,
+                span.origin,
+                span.duration_frames,
+                span.origin_frame as f64,
+                span.curve,
+            ]
+        })
+        .collect())
 }
 
 #[derive(Clone, PartialEq)]

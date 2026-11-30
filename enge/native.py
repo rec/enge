@@ -89,8 +89,8 @@ def envelope_spans(
     runtime = state.runtime
     assert isinstance(runtime, EnvelopeState)
     position = runtime.position
-    if backend == "native" and not position.paused and position.rate:
-        prepared = _native.prepare_envelope_spans(
+    if backend == "native" and runtime.phase != "idle":
+        return _native.prepare_envelope_spans(
             envelope.model_dump_json(),
             (
                 runtime.segment_index,
@@ -98,7 +98,11 @@ def envelope_spans(
                 (
                     position.at.as_integer_ratio(),
                     position.coordinate.as_integer_ratio(),
-                    (position.direction * position.rate).as_integer_ratio(),
+                    (
+                        Fraction(0)
+                        if position.paused
+                        else position.direction * position.rate
+                    ).as_integer_ratio(),
                 ),
                 runtime.phase == "release",
             ),
@@ -106,8 +110,6 @@ def envelope_spans(
             frames,
             sample_rate,
         )
-        if prepared is not None:
-            return prepared
     if backend == "numpy" and position.direction == -1:
         return np.array(
             [

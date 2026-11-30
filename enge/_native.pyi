@@ -463,7 +463,7 @@ def prepare_envelope_spans(
     start: int,
     frames: int,
     sample_rate: int,
-) -> np.ndarray | None: ...
+) -> np.ndarray: ...
 def sample_modulation_envelope(
     document: str,
     position: tuple[
@@ -472,7 +472,8 @@ def sample_modulation_envelope(
     start: int,
     frames: int,
     sample_rate: int,
-) -> np.ndarray | None: ...
+    tempo: PreparedTempoMap | None = None,
+) -> np.ndarray: ...
 def render_lfo(
     document: str,
     position: tuple[

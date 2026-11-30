@@ -589,7 +589,7 @@ def test_trigger_envelfo_playback_matches_persistent_native(
 
 
 @pytest.mark.parametrize("target", ["envelope", "envelfo"])
-def test_offline_native_samples_reversed_one_shot_envelopes(
+def test_offline_native_samples_paused_and_reversed_one_shot_envelopes(
     tmp_path: Path, target: str
 ) -> None:
     raw = lfo_score("synth", "voice").model_dump(mode="json")
@@ -623,6 +623,24 @@ def test_offline_native_samples_reversed_one_shot_envelopes(
                 part="main",
                 trigger_id="note",
                 action="reverse",
+            ),
+            EnvelfoChange(
+                tick=15000,
+                ordinal=0,
+                target=target,
+                name="envelfo" if target == "envelfo" else None,
+                part="main",
+                trigger_id="note",
+                action="pause",
+            ),
+            EnvelfoChange(
+                tick=18000,
+                ordinal=0,
+                target=target,
+                name="envelfo" if target == "envelfo" else None,
+                part="main",
+                trigger_id="note",
+                action="resume",
             ),
             Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
         ],
