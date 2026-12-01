@@ -1,14 +1,11 @@
 //! Linked two-follower contrast, with fixed detector times and bounded gain.
 
 use crate::error::{NativeError, NativeResult};
-use numpy::ndarray::ArrayView1;
+use ufor::effects::peak::TransientState;
 
 #[derive(Clone, Default)]
 pub(super) struct Transient {
-    fast_coefficients: super::follower::Coefficients,
-    slow_coefficients: super::follower::Coefficients,
-    pub(super) fast: f64,
-    pub(super) slow: f64,
+    pub(super) detector: TransientState,
 }
 
 impl Transient {
@@ -32,32 +29,16 @@ impl Transient {
             return Err(NativeError::Message("Non-finite transient shaper input"));
         }
         if ended {
-            self.fast = 0.0;
-            self.slow = 0.0;
+            self.detector.fast = 0.0;
+            self.detector.slow = 0.0;
             audio.fill(0.0);
             return Ok(());
         }
-        super::follower::process(
-            &mut self.fast,
-            ArrayView1::from(&*audio),
-            0.001,
-            0.01,
-            rate,
-            1e-30,
-            &mut self.fast_coefficients,
-        )?;
-        super::follower::process(
-            &mut self.slow,
-            ArrayView1::from(&*audio),
-            0.01,
-            0.1,
-            rate,
-            1e-30,
-            &mut self.slow_coefficients,
-        )?;
-        let contrast = (self.fast - self.slow) / self.fast.max(self.slow).max(1e-12);
-        let gain_db = attack_db * contrast.max(0.0) + sustain_db * (-contrast).max(0.0);
-        let gain = 10_f64.powf(gain_db / 20.0);
+        let peak = audio.iter().map(|value| value.abs()).fold(0.0, f64::max);
+        let gain = self
+            .detector
+            .advance(peak, attack_db, sustain_db, rate)
+            .map_err(|_| NativeError::Message("Invalid transient shaper controls or detector"))?;
         for value in audio.iter_mut() {
             *value *= gain;
         }

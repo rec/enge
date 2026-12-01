@@ -4,7 +4,6 @@ mod bitcrusher;
 mod captured_buffer;
 pub(crate) mod controls;
 pub(crate) mod convolution;
-mod follower;
 mod frequency_shifter;
 mod highpass;
 mod limiter;
@@ -43,6 +42,7 @@ use std::f64::consts::PI;
 use ufor::effects::delay::{self as delay_math, LinearTap, ReadHead};
 use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
+use ufor::effects::peak::Follower;
 use ufor::effects::waveshaper::Curve;
 use ufor::envelfo::Waveform;
 use ufor::modulation::math::{Mapping, add_partial, sum_partials};
@@ -53,7 +53,7 @@ use waveshaper::Waveshaper;
 pub(crate) struct EffectRuntime {
     filter_coefficients: Vec<crate::filters::Coefficients>,
     compressor_coefficients: Vec<compressor::Coefficients>,
-    follower_coefficients: Vec<follower::Coefficients>,
+    follower_coefficients: Vec<Follower>,
     kinds: Vec<u8>,
     rate: f64,
     main_input: usize,
@@ -1296,7 +1296,7 @@ impl EffectRuntime {
             parameters,
             filter_coefficients: vec![crate::filters::Coefficients::default(); filter_rows.len()],
             compressor_coefficients: vec![compressor::Coefficients::default(); nodes],
-            follower_coefficients: vec![follower::Coefficients::default(); nodes],
+            follower_coefficients: vec![Follower::default(); nodes],
             filter_states: Array3::zeros((filter_rows.len(), channels, 2)),
             filter_rows,
             granulators: prepared_granulators,
@@ -1760,18 +1760,18 @@ impl EffectRuntime {
                 }
                 14 => {
                     let width = self.widths[first];
-                    follower::process(
-                        &mut self.follower_levels[node],
-                        self.port_values
-                            .index_axis(Axis(0), node)
-                            .row(0)
-                            .slice_axis(Axis(0), numpy::ndarray::Slice::from(..width)),
-                        self.resolved[[node, 0]],
-                        self.resolved[[node, 3]],
-                        rate,
-                        self.resolved[[node, 4]],
-                        &mut self.follower_coefficients[node],
-                    )?;
+                    let peak = (0..width)
+                        .map(|channel| self.port_values[[node, 0, channel]].abs())
+                        .fold(0.0, f64::max);
+                    self.follower_levels[node] = self.follower_coefficients[node]
+                        .advance(
+                            self.follower_levels[node],
+                            peak,
+                            [self.resolved[[node, 0]], self.resolved[[node, 3]]],
+                            rate,
+                            self.resolved[[node, 4]],
+                        )
+                        .map_err(|_| NativeError::Message("Invalid follower controls or level"))?;
                     self.wet[0] = self.follower_levels[node];
                 }
                 _ => {

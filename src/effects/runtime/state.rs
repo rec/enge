@@ -4,9 +4,10 @@ use super::EffectRuntime;
 use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use ufor::effects::delay::ReadHead;
 use ufor::effects::frequency_shifter::TAIL_FRAMES;
+use ufor::effects::peak::OctaveState;
 
 impl EffectRuntime {
     pub(super) fn export_processors<'py>(
@@ -109,8 +110,8 @@ impl EffectRuntime {
                         .as_ref()
                         .expect("prepared transient shaper");
                     let state = PyDict::new(py);
-                    state.set_item("fast", transient.fast)?;
-                    state.set_item("slow", transient.slow)?;
+                    state.set_item("fast", transient.detector.fast)?;
+                    state.set_item("slow", transient.detector.slow)?;
                     value.set_item("transient", state)?;
                 }
                 22 => {
@@ -127,10 +128,22 @@ impl EffectRuntime {
                         .as_ref()
                         .expect("prepared octave divider");
                     let state = PyDict::new(py);
-                    state.set_item("levels", &octave.levels)?;
-                    state.set_item("armed", &octave.armed)?;
-                    state.set_item("positive", &octave.positive)?;
-                    state.set_item("active", &octave.active)?;
+                    state.set_item(
+                        "levels",
+                        PyList::new(py, octave.states.iter().map(|s| s.level))?,
+                    )?;
+                    state.set_item(
+                        "armed",
+                        PyList::new(py, octave.states.iter().map(|s| s.armed))?,
+                    )?;
+                    state.set_item(
+                        "positive",
+                        PyList::new(py, octave.states.iter().map(|s| s.positive))?,
+                    )?;
+                    state.set_item(
+                        "active",
+                        PyList::new(py, octave.states.iter().map(|s| s.active))?,
+                    )?;
                     value.set_item("octave", state)?;
                 }
                 20 => {
@@ -480,8 +493,8 @@ impl EffectRuntime {
                     if !fast.is_finite() || !slow.is_finite() || fast < 0.0 || slow < 0.0 {
                         return Err(PyValueError::new_err("Invalid transient shaper snapshot"));
                     }
-                    transient.fast = fast;
-                    transient.slow = slow;
+                    transient.detector.fast = fast;
+                    transient.detector.slow = slow;
                 }
                 22 => {
                     let state = field(value, "limiter")?;
@@ -513,7 +526,7 @@ impl EffectRuntime {
                     let armed: Vec<bool> = field(state, "armed")?.extract()?;
                     let positive: Vec<bool> = field(state, "positive")?.extract()?;
                     let active: Vec<bool> = field(state, "active")?.extract()?;
-                    if levels.len() != octave.levels.len()
+                    if levels.len() != octave.states.len()
                         || armed.len() != levels.len()
                         || positive.len() != levels.len()
                         || active.len() != levels.len()
@@ -521,10 +534,14 @@ impl EffectRuntime {
                     {
                         return Err(PyValueError::new_err("Invalid octave divider snapshot"));
                     }
-                    octave.levels = levels;
-                    octave.armed = armed;
-                    octave.positive = positive;
-                    octave.active = active;
+                    for (channel, state) in octave.states.iter_mut().enumerate() {
+                        *state = OctaveState {
+                            level: levels[channel],
+                            armed: armed[channel],
+                            positive: positive[channel],
+                            active: active[channel],
+                        };
+                    }
                 }
                 20 => {
                     let state = field(value, "bitcrusher")?;

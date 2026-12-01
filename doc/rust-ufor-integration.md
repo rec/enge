@@ -540,6 +540,9 @@ fixed-tap retiming. Modulated delays use uFor for the per-channel read distance
 and shared phase advance. Enge owns the delay rings and snapshot transport.
 The frequency shifter uses uFor's paired Hilbert taps and signed phase advance.
 Enge owns the channel histories and dry-path alignment.
+Followers, octave dividers, and transient shapers use uFor's peak detector
+updates. Enge supplies the input peak or channel sample and retains the
+portable snapshot fields for each detector.
 
 The verification scope included:
 
@@ -594,3 +597,7 @@ The frequency shifter follow-up passed 27 macOS cases, including sideband
 rejection, signed shifts, snapshot replay, and graph latency alignment. The
 audit recorded zero heap operations in 667 successful callbacks and one
 deliberately failed callback.
+Shared peak processing passed 60 macOS cases covering followers, octave
+division, transient shaping, dynamics, and latency through the waveshaper.
+The audit recorded zero heap operations in 2,702 successful and 16
+deliberately failed callbacks.
