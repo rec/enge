@@ -11,9 +11,10 @@ use numpy::ndarray::{Array2, Array3, ArrayViewMut2};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
+use ufor::effects::state_variable::Coefficients as StateVariable;
 use ufor::envelfo::Waveform;
 use ufor::fm::FmTopology;
 use ufor::modulation::math::Mapping;
@@ -982,15 +983,10 @@ impl SynthRuntime {
         }
         let channels = self.routes.ncols();
         let gain = 10_f64.powf(gain_db / 20.0);
-        let filter = cutoff_hz > 0.0;
-        let g = (PI * cutoff_hz / self.rate).tan();
-        let a1 = if q < 1.0 {
-            q / (q * (1.0 + g * g) + g)
-        } else {
-            1.0 / (1.0 + g * (g + 1.0 / q))
-        };
-        let a2 = g * a1;
-        let a3 = g * a2;
+        let filter = (cutoff_hz > 0.0)
+            .then(|| StateVariable::new(cutoff_hz, q, self.rate))
+            .transpose()
+            .map_err(|_| NativeError::Message("Invalid synth runtime block filter"))?;
         output.fill(0.0);
         // Keep the topology available while parameter resolution mutates scratch state.
         let graph_topology = self.graph_topology.clone();
@@ -1194,16 +1190,18 @@ impl SynthRuntime {
             }
             self.controls.advance();
             for channel in 0..channels {
-                if filter {
+                if let Some(coefficients) = filter {
                     let input = output[[frame, channel]];
-                    let s1 = self.filter_states[[channel, 0]];
-                    let s2 = self.filter_states[[channel, 1]];
-                    let v3 = input - s2;
-                    let v1 = a1 * s1 + a2 * v3;
-                    let v2 = s2 + a2 * s1 + a3 * v3;
-                    self.filter_states[[channel, 0]] = 2.0 * v1 - s1;
-                    self.filter_states[[channel, 1]] = 2.0 * v2 - s2;
-                    output[[frame, channel]] = v2 * gain;
+                    let step = coefficients.step(
+                        input,
+                        [
+                            self.filter_states[[channel, 0]],
+                            self.filter_states[[channel, 1]],
+                        ],
+                    );
+                    self.filter_states[[channel, 0]] = step.state[0];
+                    self.filter_states[[channel, 1]] = step.state[1];
+                    output[[frame, channel]] = step.low * gain;
                 } else {
                     output[[frame, channel]] *= gain;
                 }
@@ -1397,30 +1395,28 @@ impl SynthRuntime {
                     "Invalid persistent synth filter cutoff",
                 ))?;
             let index = voice * self.filter_definitions.len() + filter_index;
-            let [g, d, a1, a2, a3] = self.filter_coefficients[index].get(cutoff, q, self.rate);
+            let coefficients = self.filter_coefficients[index]
+                .get(cutoff, q, self.rate)
+                .map_err(|_| {
+                    NativeError::Message("Non-finite persistent synth filter coefficients")
+                })?;
             for _ in 0..filter.stages {
-                let s1 = self.voice_filter_states[[voice, stage, 0]];
-                let s2 = self.voice_filter_states[[voice, stage, 1]];
-                let v3 = sample - s2;
-                let v1 = a1 * s1 + a2 * v3;
-                let v2 = s2 + a2 * s1 + a3 * v3;
-                let band = if q < 1.0 {
-                    s1 / d + (g / d) * v3
-                } else {
-                    v1 / q
-                };
+                let step = coefficients.step(
+                    sample,
+                    [
+                        self.voice_filter_states[[voice, stage, 0]],
+                        self.voice_filter_states[[voice, stage, 1]],
+                    ],
+                );
                 sample = match filter.response {
-                    0 => v2,
-                    1 => sample - band - v2,
-                    2 => band,
-                    _ => sample - band,
+                    0 => step.low,
+                    1 => sample - step.band - step.low,
+                    2 => step.band,
+                    _ => sample - step.band,
                 };
-                self.voice_filter_states[[voice, stage, 0]] = 2.0 * v1 - s1;
-                self.voice_filter_states[[voice, stage, 1]] = 2.0 * v2 - s2;
-                if !sample.is_finite()
-                    || !self.voice_filter_states[[voice, stage, 0]].is_finite()
-                    || !self.voice_filter_states[[voice, stage, 1]].is_finite()
-                {
+                self.voice_filter_states[[voice, stage, 0]] = step.state[0];
+                self.voice_filter_states[[voice, stage, 1]] = step.state[1];
+                if !sample.is_finite() || step.state.iter().any(|value| !value.is_finite()) {
                     return Err(NativeError::Message(
                         "Non-finite persistent synth filter output or state",
                     ));

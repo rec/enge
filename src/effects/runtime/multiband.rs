@@ -2,12 +2,12 @@
 
 use crate::compressor;
 use crate::error::{NativeError, NativeResult};
-use crate::filters::Coefficients;
 use numpy::ndarray::{Array3, ArrayView1};
+use ufor::effects::state_variable::Coefficients;
 
 #[derive(Clone)]
 pub(super) struct Multiband {
-    coefficients: [[f64; 5]; 2],
+    coefficients: [Coefficients; 2],
     floor: f64,
     bands: [Vec<f64>; 3],
     smoothing: [compressor::Coefficients; 3],
@@ -36,18 +36,16 @@ impl Multiband {
             return Err(NativeError::Message("Invalid multiband crossover profile"));
         }
         let q = 1.0 / 2_f64.sqrt();
-        let coefficients = [
-            Coefficients::default().get(lower, q, rate),
-            Coefficients::default().get(upper, q, rate),
-        ];
-        if coefficients
-            .iter()
-            .any(|v| !(0.0 < v[2] && v[2] < 1.0 && v[3] > 0.0 && 0.0 < v[4] && v[4] < 1.0))
-        {
-            return Err(NativeError::Message(
-                "Unrepresentable multiband crossover coefficients",
-            ));
-        }
+        let prepare = |cutoff| {
+            let error = NativeError::Message("Unrepresentable multiband crossover coefficients");
+            let coefficients = Coefficients::new(cutoff, q, rate).map_err(|_| error)?;
+            let [a1, a2, a3] = coefficients.weights();
+            if !(0.0 < a1 && a1 < 1.0 && a2 > 0.0 && 0.0 < a3 && a3 < 1.0) {
+                return Err(error);
+            }
+            Ok(coefficients)
+        };
+        let coefficients = [prepare(lower)?, prepare(upper)?];
         Ok(Self {
             coefficients,
             floor,
@@ -114,14 +112,14 @@ impl Multiband {
         crossover: usize,
         response: u8,
     ) -> NativeResult<f64> {
-        let [g, d, a1, a2, a3] = self.coefficients[crossover];
-        let s1 = self.integrators[[index, channel, 0]];
-        let s2 = self.integrators[[index, channel, 1]];
-        let v3 = input - s2;
-        let v1 = a1 * s1 + a2 * v3;
-        let v2 = s2 + a2 * s1 + a3 * v3;
-        let band = s1 / d + (g / d) * v3;
-        for (state, value) in [2.0 * v1 - s1, 2.0 * v2 - s2].into_iter().enumerate() {
+        let step = self.coefficients[crossover].step(
+            input,
+            [
+                self.integrators[[index, channel, 0]],
+                self.integrators[[index, channel, 1]],
+            ],
+        );
+        for (state, value) in step.state.into_iter().enumerate() {
             if !value.is_finite() {
                 return Err(NativeError::Message("Non-finite multiband filter state"));
             }
@@ -129,9 +127,9 @@ impl Multiband {
                 if value.abs() < self.floor { 0.0 } else { value };
         }
         Ok(match response {
-            0 => v2,
-            1 => input - band - v2,
-            _ => input - 2.0 * band,
+            0 => step.low,
+            1 => input - step.band - step.low,
+            _ => input - 2.0 * step.band,
         })
     }
 }

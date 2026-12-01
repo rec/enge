@@ -8,8 +8,8 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 use ufor::codec::{self, Format};
+use ufor::effects::state_variable::Coefficients as StateVariable;
 use ufor::samples::processing::{
     BiquadCoefficients, EqualizerBand, FilterResponse, ResonantFilter,
 };
@@ -334,25 +334,23 @@ pub struct FilterBank {
 
 #[derive(Clone, Default)]
 pub(crate) struct Coefficients {
-    inputs: Option<[f64; 3]>,
-    values: [f64; 5],
+    cached: Option<([f64; 3], StateVariable)>,
 }
 
 impl Coefficients {
-    pub(crate) fn get(&mut self, cutoff: f64, q: f64, rate: f64) -> [f64; 5] {
+    pub(crate) fn get(
+        &mut self,
+        cutoff: f64,
+        q: f64,
+        rate: f64,
+    ) -> Result<StateVariable, ufor::error::Error> {
         let inputs = [cutoff, q, rate];
-        if self.inputs != Some(inputs) {
-            let g = (PI * cutoff / rate).tan();
-            let d = q * (1.0 + g * g) + g;
-            let a1 = if q < 1.0 {
-                q / d
-            } else {
-                1.0 / (1.0 + g * (g + 1.0 / q))
-            };
-            self.values = [g, d, a1, g * a1, g * (g * a1)];
-            self.inputs = Some(inputs);
+        if let Some((_, coefficients)) = self.cached.filter(|(cached, _)| *cached == inputs) {
+            return Ok(coefficients);
         }
-        self.values
+        let coefficients = StateVariable::new(cutoff, q, rate)?;
+        self.cached = Some((inputs, coefficients));
+        Ok(coefficients)
     }
 }
 
@@ -505,29 +503,20 @@ impl FilterBank {
         sources: &mut [f64],
     ) -> NativeResult<()> {
         let response = self.responses[j];
-        let [g, d, a1, a2, a3] = self.coefficients[j].get(cutoff, q, self.rate);
+        let coefficients = self.coefficients[j]
+            .get(cutoff, q, self.rate)
+            .map_err(|_| NativeError::FilterOutput(frame))?;
         for (c, input) in sources.iter_mut().enumerate() {
-            let (s1, s2) = (self.states[[j, c, 0]], self.states[[j, c, 1]]);
-            let v3 = *input - s2;
-            let v1 = a1 * s1 + a2 * v3;
-            let v2 = s2 + a2 * s1 + a3 * v3;
-            let band = if q < 1.0 {
-                s1 / d + (g / d) * v3
-            } else {
-                v1 / q
-            };
+            let step = coefficients.step(*input, [self.states[[j, c, 0]], self.states[[j, c, 1]]]);
             *input = match response {
-                0 => v2,
-                1 => *input - band - v2,
-                2 => band,
-                _ => *input - band,
+                0 => step.low,
+                1 => *input - step.band - step.low,
+                2 => step.band,
+                _ => *input - step.band,
             };
-            self.states[[j, c, 0]] = 2.0 * v1 - s1;
-            self.states[[j, c, 1]] = 2.0 * v2 - s2;
-            if !input.is_finite()
-                || !self.states[[j, c, 0]].is_finite()
-                || !self.states[[j, c, 1]].is_finite()
-            {
+            self.states[[j, c, 0]] = step.state[0];
+            self.states[[j, c, 1]] = step.state[1];
+            if !input.is_finite() || step.state.iter().any(|value| !value.is_finite()) {
                 return Err(NativeError::FilterOutput(frame));
             }
         }

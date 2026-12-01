@@ -2102,39 +2102,32 @@ impl EffectRuntime {
                 .boundary
                 .resolve(cutoff, filter.minimum, filter.maximum)
                 .ok_or(NativeError::Message("Invalid live filter cutoff/Q"))?;
-            let [g, d, a1, a2, a3] = self.filter_coefficients[stage].get(cutoff, q, rate);
+            let coefficients = self.filter_coefficients[stage]
+                .get(cutoff, q, rate)
+                .map_err(|_| NativeError::Message("Invalid live filter cutoff/Q"))?;
             for (channel, input) in self.wet[..channels].iter_mut().enumerate() {
-                let (s1, s2) = (
-                    self.filter_states[[stage, channel, 0]],
-                    self.filter_states[[stage, channel, 1]],
+                let step = coefficients.step(
+                    *input,
+                    [
+                        self.filter_states[[stage, channel, 0]],
+                        self.filter_states[[stage, channel, 1]],
+                    ],
                 );
-                let v3 = *input - s2;
-                let v1 = a1 * s1 + a2 * v3;
-                let v2 = s2 + a2 * s1 + a3 * v3;
-                let band = if q < 1.0 {
-                    s1 / d + (g / d) * v3
-                } else {
-                    v1 / q
-                };
                 *input = match filter.response {
-                    0 => v2,
-                    1 => *input - band - v2,
-                    2 => band,
-                    _ => *input - band,
+                    0 => step.low,
+                    1 => *input - step.band - step.low,
+                    2 => step.band,
+                    _ => *input - step.band,
                 };
-                self.filter_states[[stage, channel, 0]] = 2.0 * v1 - s1;
-                self.filter_states[[stage, channel, 1]] = 2.0 * v2 - s2;
-                if filter.state_floor > 0.0 {
-                    for state in 0..2 {
-                        if self.filter_states[[stage, channel, state]].abs() < filter.state_floor {
-                            self.filter_states[[stage, channel, state]] = 0.0;
-                        }
-                    }
+                for (state, value) in step.state.into_iter().enumerate() {
+                    self.filter_states[[stage, channel, state]] =
+                        if value.abs() < filter.state_floor {
+                            0.0
+                        } else {
+                            value
+                        };
                 }
-                if !input.is_finite()
-                    || !self.filter_states[[stage, channel, 0]].is_finite()
-                    || !self.filter_states[[stage, channel, 1]].is_finite()
-                {
+                if !input.is_finite() || step.state.iter().any(|value| !value.is_finite()) {
                     return Err(NativeError::Message("Non-finite live filter state"));
                 }
             }

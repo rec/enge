@@ -531,6 +531,10 @@ for the native audio regressions.
 Native waveshapers prepare their half-band FIR taps and evaluate their transfer
 curves with uFor. The Python graph preparation supplies only the authored
 controls and curve selector for this processor.
+Enge also shares uFor's trapezoidal state-variable filter calculations across
+voice filters, the synth output filter, live filter nodes, and the multiband
+crossover. Coefficient caches, state floors, and serialized integrator state
+are managed by enge.
 
 The verification scope included:
 
@@ -573,3 +577,7 @@ rebuilt wheel, again with zero callback heap operations.
 The waveshaper follow-up passed 51 focused cases, including all five curves,
 portable state replay, and sampler effect buses. The macOS audit recorded zero
 heap operations in 2,858 successful and six deliberately failed callbacks.
+The state-variable filter follow-up passed 173 focused macOS cases covering
+voice filters, block continuation, live effects, and the multiband crossover.
+The audit recorded zero heap operations in 4,254 successful and 11
+deliberately failed callbacks.
