@@ -6,6 +6,7 @@ from typing import Literal
 import numpy as np
 import pytest
 from middy import messages, smf
+from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor import performance_binding, synth_trace
 from ufor.control import TempoMap
@@ -244,6 +245,63 @@ def test_mixed_engine_render_preserves_notes_tails_and_block_boundaries(
     assert report.peak == pytest.approx(other.peak)
     assert 0 < report.peak < 1
     assert np.all(actual[44000:] == 0)
+
+
+@pytest.mark.parametrize("windowed", [False, True])
+def test_midi_sampler_starts_on_grid_after_exact_tempo_change(
+    tmp_path: Path, backend: Literal["numpy", "native"], windowed: bool
+) -> None:
+    raw = sample_score(frames=16).model_dump(mode="json")
+    raw["body"]["slots"][0].update(
+        onset_grid={"period_beats": "2"}, playback={"mode": "one_shot"}
+    )
+    score = instrument.SampleInstrumentScore.model_validate(raw)
+    binding = performance_binding.PerformanceBindingScore.model_validate(
+        {
+            "name": "main",
+            "title": "Main",
+            "body": {
+                "instrument": {"selector": "test:main"},
+                "midi": [
+                    {"channels": [1], "part": "main", "repeated_key_release": "oldest"}
+                ],
+            },
+        }
+    )
+    path = tmp_path / "grid.mid"
+    writer = smf.Writer(path, header=smf.Header(format=0, tracks=1, division=7))
+    for tick, record in [
+        (0, smf.Meta(kind=0x51, data=(500009).to_bytes(3, "big"))),
+        (7, smf.Meta(kind=0x51, data=(750013).to_bytes(3, "big"))),
+        (8, messages.NoteOn(channel=1, note=69, velocity=127)),
+        (16, messages.NoteOff(channel=1, note=69, velocity=0)),
+        (16, smf.Meta(kind=0x2F, data=b"")),
+    ]:
+        writer.write(smf.Event(track=0, tick=tick, record=record))
+    writer.finish()
+    converter = MidiConverter(source="main", binding=binding, instrument=score)
+    performance = read_midi(path, converters=[converter])
+    if windowed:
+        first = performance.parts["main"][0]
+        performance = MidiPerformance(
+            sample_rate=performance.sample_rate,
+            frames=first.tick + 1,
+            parts={"main": [first]},
+            tempo_map=performance.tempo_map,
+        )
+    output = tmp_path / "grid.flac"
+    report = render_midi(
+        performance,
+        {"main": (score, {"asset": np.tile([0.2, 0.1], (16, 1))})},
+        output,
+        block_size=997,
+        backend=backend,
+    )
+    assert report.frames == (72003 if windowed else 82288)
+    expected = np.zeros((report.frames, 2))
+    # Beat two is at 60,001.056 frames. Both backends start on the next frame.
+    expected[60002:60018] = np.rint(np.array([0.2, 0.15]) * (2**23 - 1)) / (2**23 - 1)
+    check_audio(tmp_path / "grid.wav", decode(output), expected)
 
 
 @pytest.mark.parametrize("filename", ["audio.flac", "output with spaces/café.flac"])

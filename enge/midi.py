@@ -1,9 +1,11 @@
 """File and caller-polled live MIDI dispatch to uFor performance converters."""
 
+from fractions import Fraction
 from pathlib import Path
 
 from middy import events, file_io, messages, midi, smf
 from pydantic import BaseModel
+from ufor.control import TempoMap, TempoPoint
 from ufor.events import ControlChange, KeyPressure, PerformanceEvent, Release, Trigger
 from ufor.number import MAX_INTEGER
 
@@ -15,6 +17,7 @@ class MidiPerformance(BaseModel, frozen=True):
     sample_rate: int
     frames: int
     parts: dict[str, list[PerformanceEvent]]
+    tempo_map: TempoMap | None = None
 
 
 class LiveInput:
@@ -100,9 +103,10 @@ def read_midi(
 ) -> MidiPerformance:
     """Read synchronous PPQN MIDI through fresh, explicitly configured converters.
 
-    Absolute rational file times round to output frames, ties to even. Binding
-    names determine parts. All participants stop on success or become invalid
-    on a failed read; the caller must explicitly restart them before reuse.
+    Absolute rational file times round to output frames, ties to even. The
+    tempo map retains exact quarter-note positions and times. Binding names
+    determine parts. All participants stop on success or become invalid on a
+    failed read; the caller must explicitly restart them before reuse.
     """
     if type(sample_rate) is not int or not 0 < sample_rate <= MAX_INTEGER:
         raise ValueError(
@@ -113,6 +117,9 @@ def read_midi(
     }
     frame = 0
     ordinal = -1
+    tempo_points = [
+        TempoPoint(at_seconds=Fraction(0), beat=Fraction(0), bpm=Fraction(120))
+    ]
     completed = False
     try:
         with file_io.Reader(path) as reader:
@@ -128,6 +135,19 @@ def read_midi(
                     else None
                 )
                 frame = clock.advance(event.tick, tempo)
+                if tempo is not None:
+                    previous = tempo_points[-1]
+                    beat = Fraction(event.tick, merged.header.division)
+                    point = TempoPoint(
+                        at_seconds=previous.at_seconds
+                        + (beat - previous.beat) * 60 / previous.bpm,
+                        beat=beat,
+                        bpm=Fraction(60_000_000, tempo),
+                    )
+                    if beat == previous.beat:
+                        tempo_points[-1] = point
+                    else:
+                        tempo_points.append(point)
                 # Track ends contribute silence, not merged performance ordinals.
                 if isinstance(message, smf.Meta) and message.kind == 0x2F:
                     continue
@@ -148,7 +168,10 @@ def read_midi(
         for converter in converters:
             converter.finish()
         performance = MidiPerformance(
-            sample_rate=sample_rate, frames=frame + 1, parts=parts
+            sample_rate=sample_rate,
+            frames=frame + 1,
+            parts=parts,
+            tempo_map=TempoMap(points=tempo_points),
         )
         completed = True
         return performance

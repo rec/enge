@@ -50,7 +50,7 @@ def render_midi(
     progress: bool = False,
     control_interval: int = 1,
 ) -> RenderReport:
-    """Render resolved named parts with a fixed 250ms tail budget.
+    """Render resolved named parts with 250ms after the file or last sampler start.
 
     Native selection applies to oscillator, sampler, and FM engines.
     Runtime includes preparation, rendering, and FLAC encoding. No normalization
@@ -61,6 +61,7 @@ def render_midi(
             "Positive block size and one instrument per named part required"
         )
     started = perf_counter()
+    end_frame = performance.frames
     streams: list[
         tuple[
             fm.OfflineFM
@@ -82,15 +83,31 @@ def render_midi(
         )
         if isinstance(score, instrument.SampleInstrumentScore):
             prepared = sample_instrument.prepare(score, assets)
+            tempo_map = performance.tempo_map
             renderer = sample_instrument.OfflineSampler(
-                prepared, backend, control_interval
+                prepared, backend, control_interval, tempo_map=tempo_map
             )
             sampled_trace = (
-                sample_instrument.prepare_trace(prepared, events, seed=0)
+                sample_instrument.prepare_trace(
+                    prepared, events, seed=0, tempo_map=tempo_map
+                )
                 if backend == "native"
-                else trace.prepare(score.body, events, seed=0)
+                else trace.prepare(
+                    score.body,
+                    events,
+                    seed=0,
+                    tempo_map=tempo_map,
+                    sample_rate=prepared.sample_rate,
+                )
             )
             actions = sampled_trace.actions
+            end_frame = max(
+                end_frame,
+                max(
+                    (a.tick + 1 for a in actions if isinstance(a, trace.VoiceStart)),
+                    default=0,
+                ),
+            )
         else:
             first_voice = score.body.voices[0]
             yamaha = isinstance(first_voice, YamahaVoiceTemplate)
@@ -131,7 +148,7 @@ def render_midi(
                 "Instruments must match the performance rate and stereo layout"
             )
         streams.append((renderer, list(actions)))
-    frames = performance.frames + round(performance.sample_rate / 4)
+    frames = end_frame + round(performance.sample_rate / 4)
 
     def blocks() -> Iterable[np.ndarray]:
         cursors = [0] * len(streams)

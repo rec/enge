@@ -1,3 +1,4 @@
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,12 @@ def test_midi_rounds_half_frames_after_ordered_tempo_changes(
         (3, 6),
     ]
     assert performance.frames == 5
+    assert performance.tempo_map is not None
+    assert [(p.at_seconds, p.beat, p.bpm) for p in performance.tempo_map.points] == [
+        (0, 0, 120),
+        (Fraction(3, 2000), Fraction(3, 1000), 60),
+        (Fraction(1, 400), Fraction(1, 250), 240),
+    ]
 
 
 @pytest.mark.parametrize(
