@@ -535,6 +535,9 @@ Enge also shares uFor's trapezoidal state-variable filter calculations across
 voice filters, the synth output filter, live filter nodes, and the multiband
 crossover. Coefficient caches, state floors, and serialized integrator state
 are managed by enge.
+Tap and matrix delays and reverb predelay share uFor's fractional reads and
+fixed-tap retiming. Modulated delays use uFor for the per-channel read distance
+and shared phase advance. Enge owns the delay rings and snapshot transport.
 
 The verification scope included:
 
@@ -580,4 +583,8 @@ heap operations in 2,858 successful and six deliberately failed callbacks.
 The state-variable filter follow-up passed 173 focused macOS cases covering
 voice filters, block continuation, live effects, and the multiband crossover.
 The audit recorded zero heap operations in 4,254 successful and 11
+deliberately failed callbacks.
+Shared delay reads and retiming passed 66 focused macOS cases covering
+tap and matrix delays, reverb, modulated delay, and stereo multitap profiles.
+The audit recorded zero heap operations in 2,600 successful and seven
 deliberately failed callbacks.

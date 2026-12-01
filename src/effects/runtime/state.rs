@@ -1,10 +1,11 @@
 //! Canonical DSP state at the portable offline snapshot boundary.
 
-use super::{DelayHead, EffectRuntime};
+use super::EffectRuntime;
 use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use ufor::effects::delay::ReadHead;
 
 impl EffectRuntime {
     pub(super) fn export_processors<'py>(
@@ -893,7 +894,7 @@ impl EffectRuntime {
                         return Err(PyValueError::new_err("Invalid native tap snapshot"));
                     }
                     for (head, value) in delay.heads.iter_mut().zip(&heads) {
-                        *head = DelayHead {
+                        *head = ReadHead {
                             delay: field(value, "delay_frames")?.extract()?,
                             gain: field(value, "gain")?.extract()?,
                             step: field(value, "step")?.extract()?,

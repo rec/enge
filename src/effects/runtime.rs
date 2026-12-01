@@ -40,9 +40,11 @@ use pyo3::types::PyDict;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::PI;
+use ufor::effects::delay::{self as delay_math, LinearTap, ReadHead};
 use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
 use ufor::effects::waveshaper::Curve;
+use ufor::envelfo::Waveform;
 use ufor::modulation::math::{Mapping, add_partial, sum_partials};
 use ufor::samples::processing::FilterBoundary;
 use waveshaper::Waveshaper;
@@ -215,7 +217,7 @@ struct LiveTapDelay {
     feedback_matrix: Option<RoutingMatrix>,
     history: Array2<f64>,
     write: usize,
-    heads: Vec<DelayHead>,
+    heads: Vec<ReadHead>,
     current: usize,
     fade_frames: usize,
     state_floor: f64,
@@ -223,20 +225,11 @@ struct LiveTapDelay {
 }
 
 #[derive(Clone)]
-struct DelayHead {
-    delay: f64,
-    gain: f64,
-    step: f64,
-    remaining: usize,
-    active: bool,
-}
-
-#[derive(Clone)]
 struct LiveModulatedDelay {
     history: Array2<f64>,
     write: usize,
     phase: f64,
-    waveform: u8,
+    waveform: Waveform,
     phase_offsets: Vec<f64>,
     state_floor: f64,
     non_silent: usize,
@@ -1116,7 +1109,7 @@ impl EffectRuntime {
                 history: Array2::zeros((history_frames, widths[node + inputs])),
                 write: 0,
                 heads: (0..fade_frames + 1)
-                    .map(|i| DelayHead {
+                    .map(|i| ReadHead {
                         delay: (parameters[[node, 0]] * rate).max(if kinds[node] == 8 {
                             0.0
                         } else {
@@ -1165,7 +1158,11 @@ impl EffectRuntime {
                 history: Array2::zeros((history_frames, widths[node + inputs])),
                 write: 0,
                 phase: 0.0,
-                waveform,
+                waveform: match waveform {
+                    0 => Waveform::Sine,
+                    1 => Waveform::Square,
+                    _ => Waveform::Triangle,
+                },
                 phase_offsets: row.iter().skip(3).copied().collect(),
                 state_floor: parameters[[node, 6]],
                 non_silent: 0,
@@ -2157,8 +2154,11 @@ impl EffectRuntime {
                 .heads
                 .iter()
                 .filter(|h| h.active)
-                .map(|h| h.gain * delay_read(&delay.history, delay.write, h.delay, channel))
-                .sum::<f64>();
+                .map(|head| {
+                    delay_read(&delay.history, delay.write, head.delay, channel)
+                        .map(|sample| head.gain * sample)
+                })
+                .sum::<NativeResult<f64>>()?;
             self.filtered[channel] = wet;
             self.wet[channel] = wet;
         }
@@ -2199,7 +2199,7 @@ impl EffectRuntime {
             delay.history[[delay.write, channel]] = stored;
         }
         delay.write = (delay.write + 1) % frames;
-        delay.advance_heads();
+        delay_math::advance_heads(&mut delay.heads, delay.current);
         Ok(())
     }
 
@@ -2229,12 +2229,13 @@ impl EffectRuntime {
                 .iter()
                 .filter(|head| head.active)
                 .map(|head| {
-                    head.gain * delay_read(&delay.history, delay.write, head.delay, channel)
+                    delay_read(&delay.history, delay.write, head.delay, channel)
+                        .map(|sample| head.gain * sample)
                 })
-                .sum();
+                .sum::<NativeResult<f64>>()?;
         }
         delay.write = (delay.write + 1) % delay.history.nrows();
-        delay.advance_heads();
+        delay_math::advance_heads(&mut delay.heads, delay.current);
         let output = self.reverbs[node]
             .as_mut()
             .expect("prepared reverb")
@@ -2264,43 +2265,25 @@ impl EffectRuntime {
             .as_mut()
             .expect("validated live modulated delay");
         let frames = delay.history.nrows();
-        if !base.is_finite()
-            || !depth.is_finite()
-            || !rate_hz.is_finite()
-            || base <= depth
-            || depth < 0.0
-            || rate_hz < 0.0
-            || !feedback.is_finite()
-            || !(0.0..1.0).contains(&feedback)
-        {
+        if !(0.0..1.0).contains(&feedback) {
             return Err(NativeError::Message(
                 "Invalid live modulated delay parameters",
             ));
         }
+        let next_phase = delay_math::advance_phase(delay.phase, rate_hz, rate)
+            .map_err(|_| NativeError::Message("Invalid live modulated delay parameters"))?;
         for channel in 0..channels {
-            let phase = (delay.phase + delay.phase_offsets[channel]) % 1.0;
-            let lfo = match delay.waveform {
-                0 => (2.0 * PI * phase).sin(),
-                1 => {
-                    if phase < 0.5 {
-                        1.0
-                    } else {
-                        -1.0
-                    }
-                }
-                _ => {
-                    if phase < 0.5 {
-                        4.0 * phase - 1.0
-                    } else {
-                        3.0 - 4.0 * phase
-                    }
-                }
-            };
-            let delay_frames = ((base + depth * lfo) * rate).max(1.0);
-            if delay_frames > frames as f64 {
-                return Err(NativeError::Message("Invalid live modulated delay read"));
-            }
-            let wet = delay_read(&delay.history, delay.write, delay_frames, channel);
+            let delay_frames = delay_math::modulated_frames(
+                delay.waveform,
+                delay.phase,
+                delay.phase_offsets[channel],
+                base,
+                depth,
+                rate,
+            )
+            .map_err(|_| NativeError::Message("Invalid live modulated delay parameters"))?;
+            let wet = delay_read(&delay.history, delay.write, delay_frames, channel)
+                .map_err(|_| NativeError::Message("Invalid live modulated delay read"))?;
             let stored = self.wet[channel] + feedback * wet;
             let stored = if stored.abs() < delay.state_floor {
                 0.0
@@ -2315,7 +2298,7 @@ impl EffectRuntime {
             self.wet[channel] = wet;
         }
         delay.write = (delay.write + 1) % frames;
-        delay.phase = (delay.phase + rate_hz / rate) % 1.0;
+        delay.phase = next_phase;
         Ok(())
     }
 
@@ -2593,51 +2576,8 @@ impl EffectRuntime {
 
 impl LiveTapDelay {
     fn retime(&mut self, frames: f64) -> NativeResult<()> {
-        self.heads[self.current].gain = (1.0
-            - self
-                .heads
-                .iter()
-                .enumerate()
-                .filter(|(i, head)| head.active && *i != self.current)
-                .map(|(_, head)| head.gain)
-                .sum::<f64>())
-        .max(0.0);
-        if self.heads[self.current].delay != frames {
-            let index =
-                self.heads
-                    .iter()
-                    .position(|head| !head.active)
-                    .ok_or(NativeError::Message(
-                        "Tap retiming exceeds prepared read-head capacity",
-                    ))?;
-            let current = &mut self.heads[self.current];
-            current.remaining = self.fade_frames;
-            current.step = current.gain / self.fade_frames as f64;
-            self.heads[index] = DelayHead {
-                delay: frames,
-                gain: 0.0,
-                step: 0.0,
-                remaining: 0,
-                active: true,
-            };
-            self.current = index;
-        }
-        Ok(())
-    }
-
-    fn advance_heads(&mut self) {
-        for (index, head) in self.heads.iter_mut().enumerate() {
-            if !head.active || index == self.current {
-                continue;
-            }
-            head.remaining -= 1;
-            if head.remaining == 0 {
-                head.active = false;
-                head.gain = 0.0;
-            } else {
-                head.gain = (head.gain - head.step).max(0.0);
-            }
-        }
+        delay_math::retime(&mut self.heads, &mut self.current, frames, self.fade_frames)
+            .map_err(|_| NativeError::Message("Tap retiming exceeds prepared read-head capacity"))
     }
 }
 
@@ -2651,12 +2591,15 @@ fn intrinsic_latency(kind: u8, parameters: numpy::ndarray::ArrayView1<'_, f64>) 
     }
 }
 
-fn delay_read(history: &Array2<f64>, write: usize, delay: f64, channel: usize) -> f64 {
-    let whole = delay.floor() as usize;
-    let fraction = delay - whole as f64;
-    let index = (write + history.nrows() - whole) % history.nrows();
-    let older = (index + history.nrows() - 1) % history.nrows();
-    (1.0 - fraction) * history[[index, channel]] + fraction * history[[older, channel]]
+fn delay_read(
+    history: &Array2<f64>,
+    write: usize,
+    delay: f64,
+    channel: usize,
+) -> NativeResult<f64> {
+    let tap = LinearTap::new(write, history.nrows(), delay)
+        .map_err(|_| NativeError::Message("Invalid live delay read"))?;
+    Ok(tap.read(|frame| history[[frame, channel]]))
 }
 
 impl LiveGranulator {
