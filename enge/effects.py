@@ -2046,9 +2046,6 @@ def native_live_graph(
                 processor.damping_hz,
                 processor.maximum_predelay_seconds,
             ]
-            parameters[node, 8:16] = audio_effects.reverb_delay_frames(
-                definition.sample_rate
-            )
             tap_delay_rows.append(
                 [
                     node,

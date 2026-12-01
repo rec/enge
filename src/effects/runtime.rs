@@ -1028,7 +1028,7 @@ impl EffectRuntime {
             if kinds[node] != 8 {
                 continue;
             }
-            if parameters.ncols() < 16
+            if parameters.ncols() < 7
                 || parameters[[node, 0]] < 0.0
                 || parameters[[node, 0]] > parameters[[node, 6]]
                 || parameters[[node, 6]] < 0.0
@@ -1036,12 +1036,11 @@ impl EffectRuntime {
                 return Err(PyValueError::new_err("Invalid reverb predelay bounds"));
             }
             let mut lengths = [0; 8];
-            for (i, length) in lengths.iter_mut().enumerate() {
-                let value = parameters[[node, i + 8]];
-                if value < 1.0 || value >= usize::MAX as f64 || value.fract() != 0.0 {
-                    return Err(PyValueError::new_err("Invalid reverb delay line"));
-                }
-                *length = value as usize;
+            let frames = ufor::effects::reverb::delay_frames(rate)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            for (length, frames) in lengths.iter_mut().zip(frames) {
+                *length = usize::try_from(frames)
+                    .map_err(|_| PyValueError::new_err("Invalid reverb delay line"))?;
             }
             let reverb = Reverb::new(lengths);
             reverb.coefficients(parameters[[node, 3]], parameters[[node, 5]], rate)?;
