@@ -35,6 +35,38 @@ from enge import live, sample_instrument, sampler, synth
 from enge.synth import EngineError
 
 
+def test_native_sampler_grid_matches_prepared_and_raw_paths() -> None:
+    rate = 48000
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["body"]["slots"][0]["onset_grid"] = {"period_beats": "1/4"}
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    prepared = sample_instrument.prepare(document, {"asset": np.zeros((rate, 2))})
+    tempo_map = TempoMap(points=[TempoPoint(at_seconds=0, beat=0, bpm=120)])
+    events: list[PerformanceEvent] = [
+        onset(300, "grid", pitch=440).model_copy(update={"controls": {}})
+    ]
+    expected = trace.prepare(
+        document.body, events, seed=0, tempo_map=tempo_map, sample_rate=rate
+    )
+    assert [a.tick for a in expected.actions] == [300, 6000]
+    assert (
+        sample_instrument.prepare_trace(
+            document.body, events, seed=0, tempo_map=tempo_map, sample_rate=rate
+        )
+        == expected
+    )
+    assert (
+        sample_instrument.prepare_trace(prepared, events, seed=0, tempo_map=tempo_map)
+        == expected
+    )
+    with pytest.raises(ValueError, match="require a host tempo map"):
+        sample_instrument.prepare_trace(prepared, events, seed=0)
+    with pytest.raises(EngineError, match="match the prepared output rate"):
+        sample_instrument.prepare_trace(
+            prepared, events, seed=0, tempo_map=tempo_map, sample_rate=44100
+        )
+
+
 def test_native_trace_releases_latest_trigger_after_accumulating_history() -> None:
     events: list[PerformanceEvent] = []
     for i in range(2_048):
@@ -610,6 +642,149 @@ def test_generated_sine_shares_sample_voice_processing_with_file(
         np.concatenate([head, tail]),
         np.concatenate([expected_head, expected_tail]),
     )
+
+
+@pytest.mark.parametrize("waveform", ["triangle", "square", "saw"])
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
+def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
+    backend: Literal["numpy", "native", "live"], waveform: str, tmp_path: Path
+) -> None:
+    rate = 48000
+    phase = 0.1875
+    base = 4000
+    tones = [75, 110, 1420, 3300, 13000, 20200, 28000, 6800]
+    duration = 480
+    release = len(tones) * duration
+    tail = 64
+    raw = sample_score().model_dump(mode="json")
+    raw["assets"] = []
+    raw["body"]["slices"] = []
+    dynamic = dynamic_score().body
+    voice = dynamic.voices[0]
+    raw["body"]["settings"]["controls"] = {
+        n: c.model_dump() for n, c in dynamic.controls.items()
+    }
+    modulation = voice.modulation.model_dump(mode="json")
+    modulation["parameters"][0]["minimum"] = -1
+    modulation["parameters"][1].update(minimum=-7500, maximum=4000)
+    modulation["routes"][0]["points"][0]["amount"] = -1
+    modulation["routes"][1]["points"] = [
+        {"input": i / (len(tones) - 1), "amount": 1200 * np.log2(f / base)}
+        for i, f in enumerate(tones)
+    ]
+    bindings = [b.model_dump(mode="json") for b in voice.bindings]
+    bindings[0]["smoothing"] = "0"
+    raw["body"]["slots"] = [
+        {
+            "name": "wave",
+            "source": {
+                "kind": "band_limited",
+                "waveform": waveform,
+                "phase_cycles": phase,
+            },
+            "mapping": {
+                "lowest_key": 69,
+                "highest_key": 69,
+                "reference_pitch_hz": base,
+            },
+            "channels": [
+                {"input": "mono", "output": "left", "gain": 0.25},
+                {"input": "mono", "output": "right", "gain": -0.125},
+            ],
+            "bindings": bindings,
+            "modulation": modulation,
+            "envelope": {
+                "initial": 1.0,
+                "segments": [{"duration": 0, "to": 1.0}],
+                "release": [{"duration": "1/750 s", "to": 0.0}],
+            },
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {}
+    )
+    events: list[PerformanceEvent] = [
+        onset(pitch=base, gain=0),
+        *[
+            change(i * duration, i / (len(tones) - 1), control="bend")
+            for i in range(1, len(tones))
+        ],
+        Release(tick=release, ordinal=0, part="main", trigger_id="note"),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    if backend == "live":
+        engine = live.NativeLiveEngine(
+            {"wave": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
+        )
+        output = np.empty((rate, 2))
+        engine.advance_into({"wave": actions}, [], 0, rate, output)
+        replay = np.empty_like(output)
+        state = None
+        for start, end in pairwise((0, 3197, release + 17, rate)):
+            engine = live.NativeLiveEngine(
+                {"wave": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
+            )
+            if state is not None:
+                engine.restore(state)
+            selected = [a for a in actions if start <= a.tick < end]
+            engine.advance_into({"wave": selected}, [], start, end, replay[start:end])
+            state = engine.snapshot()
+    else:
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        output = renderer.advance(actions, 0, rate)
+        replay = np.empty_like(output)
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        for start, end in pairwise((0, 3197, release + 17, rate)):
+            selected = [a for a in actions if start <= a.tick < end]
+            replay[start:end] = renderer.advance(selected, start, end)
+            state_json = renderer.snapshot().model_dump_json()
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            renderer.restore(
+                sample_instrument.SamplerSnapshot.model_validate_json(state_json)
+            )
+    check_audio(tmp_path / f"band-limited-{waveform}-{backend}.wav", output, replay)
+
+    frequencies = np.repeat(tones, [duration] * (len(tones) - 1) + [duration + tail])
+    position = ((phase + np.r_[0, np.cumsum(frequencies[:-1])] / rate) % 1) * 2048
+    before = np.floor(position)
+    knots = (before[:, None] + np.arange(-1, 3)) % 2048
+    t = position - before
+    # Cardinal cubic weights applied to independently evaluated Fourier knots.
+    cubic = np.column_stack(
+        [
+            -0.5 * t * (1 - t) ** 2,
+            1 - 2.5 * t**2 + 1.5 * t**3,
+            0.5 * t + 2 * t**2 - 1.5 * t**3,
+            -0.5 * t**2 * (1 - t),
+        ]
+    )
+    ideal = np.zeros(len(frequencies))
+    for n in range(1, 257):
+        if waveform == "triangle":
+            coefficient = 0 if n % 2 == 0 else (-1) ** (n // 2) * 8 / (pi * n) ** 2
+        elif waveform == "square":
+            coefficient = 0 if n % 2 == 0 else 4 / (pi * n)
+        else:
+            coefficient = (-1) ** (n - 1) * 2 / (pi * n)
+        entry = 1 << (n - 1).bit_length()
+        weight = np.clip(4 * (rate / (2 * frequencies * entry) - 1), 0, 1)
+        ideal += (
+            coefficient
+            * weight
+            * np.sum(cubic * np.sin((2 * pi * n / 2048) * knots), axis=1)
+        )
+    ideal[release:] *= 1 - np.arange(tail) / tail
+    expected = np.zeros_like(output)
+    expected[: len(ideal)] = ideal[:, None] * [-0.25, 0.125]
+    np.testing.assert_allclose(output, expected, rtol=0, atol=1e-9)
+    # At high pitch, only the fundamental can remain. The next region is silent
+    # above Nyquist. The ideal comparison also verifies phase on reentry.
+    for span in (4, 5):
+        high = output[span * duration : (span + 1) * duration, 0]
+        bins = np.abs(np.fft.rfft(high)) / duration
+        bins[tones[span] * duration // rate] = 0
+        assert np.max(bins) < 1e-8
+    assert not np.any(output[6 * duration : 7 * duration])
 
 
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(

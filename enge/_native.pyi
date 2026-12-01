@@ -55,6 +55,7 @@ def prepare_modulation(
     targets: Sequence[tuple[str, str, int, float | None, float, float]],
     *,
     sound_settings: str | None = None,
+    sampler_settings: bool = False,
     fm: PreparedFm | None = None,
     effect_graph: PreparedEffectGraph | None = None,
     patch_binding_order: list[str] | None = None,
@@ -243,6 +244,7 @@ class LiveRuntime:
         *,
         max_records: int = 10000,
         direct_gain: float = 1.0,
+        stage_controls: tuple[int, list[str]] | None = None,
     ) -> int: ...
     def add_generated_sample(
         self,
@@ -257,6 +259,7 @@ class LiveRuntime:
         *,
         max_records: int = 10000,
         direct_gain: float = 1.0,
+        stage_controls: tuple[int, list[str]] | None = None,
     ) -> int: ...
     def submit(self, source: int, actions: np.ndarray) -> None: ...
     def process_into(
@@ -554,7 +557,9 @@ def prepare_sample_regions(
 ) -> list[tuple[str, str, int, int]]: ...
 
 class PreparedSampleSlots:
-    def prepare_trace(self, events: list[str], seed: int) -> str: ...
+    def prepare_trace(
+        self, events: list[str], seed: int, *, clock: tuple[str, int] | None = None
+    ) -> str: ...
     def resolved_settings(self) -> dict[str, str]: ...
     def playback(self, slot: str) -> PreparedSlotPlayback: ...
     def mix(self, slot: str) -> tuple[list[list[float]], list[list[float]]]: ...
@@ -663,6 +668,12 @@ class PreparedOscillator:
 def oscillator_phase(
     frame: int | float, frequency_hz: float, sample_rate: int
 ) -> float: ...
+def band_limited_samples(
+    waveform: str,
+    phase: tuple[float, float],
+    frequencies: np.ndarray,
+    sample_rate: int,
+) -> tuple[np.ndarray, tuple[float, float]]: ...
 
 class PreparedSynthScore:
     def __init__(self, document: str, *, max_records: int = 10000) -> None: ...
@@ -681,7 +692,12 @@ def prepare_synth_trace(
     max_records: int = 10000,
 ) -> str: ...
 def prepare_sampler_trace(
-    document: str, events: list[str], seed: int, *, max_records: int = 10000
+    document: str,
+    events: list[str],
+    seed: int,
+    *,
+    clock: tuple[str, int] | None = None,
+    max_records: int = 10000,
 ) -> str: ...
 def prepare_sampler(
     document: str,

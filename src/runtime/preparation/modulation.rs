@@ -39,7 +39,7 @@ type StageConnection = (
 /// Resolve authored defaults before applying renderer profile bounds and indices.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, fm=None, effect_graph=None, patch_binding_order=None, max_records=10000))]
+#[pyo3(signature = (sample_rate, context, generators, targets, *, sound_settings=None, sampler_settings=false, fm=None, effect_graph=None, patch_binding_order=None, max_records=10000))]
 pub(crate) fn prepare_modulation(
     py: Python<'_>,
     sample_rate: f64,
@@ -47,6 +47,7 @@ pub(crate) fn prepare_modulation(
     generators: Vec<(String, String)>,
     mut targets: Vec<TargetInput>,
     sound_settings: Option<&str>,
+    sampler_settings: bool,
     fm: Option<&PreparedFm>,
     effect_graph: Option<&PreparedEffectGraph>,
     patch_binding_order: Option<Vec<String>>,
@@ -60,6 +61,9 @@ pub(crate) fn prepare_modulation(
         return Err(invalid(
             "Effect generator targets come from the prepared effect graph",
         ));
+    }
+    if sampler_settings && (sound_settings.is_none() || fm.is_some() || effect_graph.is_some()) {
+        return Err(invalid("Sampler sound settings require sampler modulation"));
     }
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
     let engine_target = |target: &Target| fm.and_then(|graph| graph.graph.resolve_target(target));
@@ -96,9 +100,12 @@ pub(crate) fn prepare_modulation(
         if length > codec::MAX_SCORE_CHARACTERS - fm.map_or(0, |graph| graph.characters) {
             return Err(invalid("Preparation exceeds document character limit"));
         }
-        let settings =
+        let settings = if sampler_settings {
+            codec::parse_sampler_sound_settings(text, Format::Json, limits)
+        } else {
             codec::parse_sound_settings_with_targets(text, Format::Json, limits, engine_target)
-                .map_err(invalid)?;
+        }
+        .map_err(invalid)?;
         records = records
             .checked_add(
                 envelfo::preparation_records(

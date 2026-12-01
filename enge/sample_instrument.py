@@ -9,6 +9,7 @@ from typing import Literal
 import numpy as np
 from envelfo import patch
 from envelfo.audio_lfo import AudioLFO, AudioLFOState
+from envelfo.stage_capture import StageEntryEnvelope
 from pydantic import ConfigDict, Field
 from ufor import audio_effects, instrument_trace
 from ufor.base import Model
@@ -43,16 +44,16 @@ class PreparedSpatial(Model, frozen=True):
 class PreparedSampler(Model, frozen=True):
     document: instrument.SampleInstrumentScore
     native_slots: _native.PreparedSampleSlots = Field(exclude=True)
-    authored_settings: processing.SoundSettings | None = Field(
+    authored_settings: processing.SamplerSoundSettings | None = Field(
         default=None, exclude=True
     )
-    authored_slot_settings: dict[str, processing.SoundSettings] = Field(
+    authored_slot_settings: dict[str, processing.SamplerSoundSettings] = Field(
         default_factory=dict, exclude=True
     )
     sample_rate: int
     channels: list[str]
     samples: dict[str, sampler.PreparedSample]
-    settings: dict[str, processing.SoundSettings]
+    settings: dict[str, processing.SamplerSoundSettings]
     routes: dict[str, list[list[float]]]
     spatial_targets: dict[str, PreparedSpatial] = Field(default_factory=dict)
     equalizer: dict[str, list[processing.BiquadCoefficients]]
@@ -171,20 +172,40 @@ def prepare_trace(
     events: list[PerformanceEvent],
     seed: int,
     *,
+    tempo_map: TempoMap | None = None,
+    sample_rate: int | None = None,
     max_records: int = 10_000,
 ) -> trace.SampleTrace:
     """Prepare sampler actions in Rust uFor, reusing resolved slots when available.
 
-    The record limit applies when decoding an instrument body.
+    Onset grids use the prepared output rate or an explicit rate for a bare
+    instrument. The record limit applies when decoding the score and clock.
     """
     documents = [e.model_dump_json() for e in events]
+    clock = None
+    if tempo_map is not None:
+        rate = (
+            definition.sample_rate
+            if isinstance(definition, PreparedSampler)
+            else sample_rate
+        )
+        if type(rate) is not int or rate <= 0:
+            raise synth.EngineError(
+                "Sampler tempo map requires a positive integer sample rate"
+            )
+        if sample_rate is not None and sample_rate != rate:
+            raise synth.EngineError(
+                "Sampler tempo map rate must match the prepared output rate"
+            )
+        clock = (tempo_map.model_dump_json(), rate)
     if isinstance(definition, PreparedSampler):
-        prepared = definition.native_slots.prepare_trace(documents, seed)
+        prepared = definition.native_slots.prepare_trace(documents, seed, clock=clock)
     else:
         prepared = _native.prepare_sampler_trace(
             definition.model_dump_json(),
             documents,
             seed,
+            clock=clock,
             max_records=max_records,
         )
     return trace.SampleTrace.model_validate_json(prepared)
@@ -243,8 +264,8 @@ def prepare(
     _validate_settings(score.body.settings)
     samples: dict[str, sampler.PreparedSample] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
-    settings: dict[str, processing.SoundSettings] = {}
-    authored_slot_settings: dict[str, processing.SoundSettings] = {}
+    settings: dict[str, processing.SamplerSoundSettings] = {}
+    authored_slot_settings: dict[str, processing.SamplerSoundSettings] = {}
     routes: dict[str, list[list[float]]] = {}
     spatial_targets: dict[str, PreparedSpatial] = {}
     equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
@@ -417,6 +438,23 @@ class OfflineSampler:
             }
         self.common_settings = definition.document.body.settings
         self.slot_settings = definition.settings
+        self.stage_envelopes: dict[str, StageEntryEnvelope] = {}
+        self.stage_control_names: dict[str, list[str]] = {}
+        for name, settings in self.slot_settings.items():
+            amplitude = settings.envelope or self.common_settings.envelope
+            assert amplitude is not None
+            if amplitude.stage_controls:
+                self.stage_envelopes[name] = StageEntryEnvelope.prepare(
+                    amplitude, definition.sample_rate
+                )
+                self.stage_control_names[name] = sorted(
+                    {
+                        control
+                        for stage in amplitude.stage_controls
+                        for control in stage.duration_depths.keys()
+                        | stage.target_depths.keys()
+                    }
+                )
         self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
         if backend == "native":
             common_bands = self.common_settings.processing.equalizer
@@ -446,6 +484,11 @@ class OfflineSampler:
                 source
                 for sources in self.crossfade_controls.values()
                 for source in sources
+            ]
+            + [
+                ("part", name, Fraction(0))
+                for names in self.stage_control_names.values()
+                for name in names
             ],
             allow_stopped_transport=True,
         )
@@ -511,6 +554,25 @@ class OfflineSampler:
             if slot is None:
                 raise synth.EngineError("Snapshot voice has no prepared sample slot")
             renderer = voice.renderer
+            has_stages = slot.name in self.stage_envelopes
+            if has_stages != bool(renderer.definition.envelope.stage_controls):
+                raise synth.EngineError("Snapshot has incompatible sampler stage state")
+            if has_stages:
+                amplitude = (
+                    self.slot_settings[slot.name].envelope
+                    or self.common_settings.envelope
+                )
+                if (
+                    renderer.definition.envelope != amplitude
+                    or (renderer.frame_count > 0 and renderer.stage_entry is None)
+                    or (
+                        renderer.stage_entry is not None
+                        and renderer.stage_entry.at >= snapshot.frame
+                    )
+                ):
+                    raise synth.EngineError(
+                        "Snapshot has incompatible sampler stage state"
+                    )
             if isinstance(slot, instrument.GeneratedSampleSlot):
                 if (
                     not isinstance(renderer, sampler.GeneratedVoiceRenderer)
@@ -668,6 +730,11 @@ class OfflineSampler:
             )
         settings = self.slot_settings[slot.name]
         common = self.common_settings
+        if (
+            slot.name in self.stage_envelopes
+            and self.controls.context("part", action.part, None) is None
+        ):
+            self.controls.new_context("part", action.part, None, 0, {})
         crossfade_sources: list[int] = []
         for scope, _, _ in self.crossfade_controls[slot.name]:
             part = None if scope == "instrument" else action.part
@@ -834,6 +901,7 @@ class OfflineSampler:
         for voice in list(self.voices.values()):
             slot = self.slots[voice.template]
             renderer = voice.renderer
+            stages = self.stage_envelopes.get(voice.template)
             count = renderer.active_frames(frames)
             common = self.common_settings
             settings = self.slot_settings[voice.template]
@@ -863,6 +931,15 @@ class OfflineSampler:
                 if renderer.complete:
                     break
                 size = count - offset
+                position = start + offset
+                if stages is not None:
+                    self._settle_amplitude_stage(voice, stages, position)
+                    if renderer.complete:
+                        break
+                    state = renderer.stage_entry
+                    assert state is not None
+                    if state.end_frame is not None:
+                        size = min(size, state.end_frame - position)
                 if isinstance(renderer, sampler.SampleVoiceRenderer):
                     assert sample is not None
                     renderer._settle_terminal_release(sample)
@@ -871,7 +948,6 @@ class OfflineSampler:
                 if size == 0:
                     exhausted = True
                     break
-                position = start + offset
                 rate = self.definition.sample_rate
                 common_values = self.controls.values(
                     common, voice.instrument_sources, position, size
@@ -959,6 +1035,40 @@ class OfflineSampler:
         for name, bus in self.effect_buses.items():
             bus.mix_returns(sends[name], output, start)
         return output
+
+    def _settle_amplitude_stage(
+        self, voice: SampleVoiceSnapshot, stages: StageEntryEnvelope, frame: int
+    ) -> None:
+        renderer = voice.renderer
+        context = self.controls.context("part", voice.part, None)
+        if context is None:
+            raise synth.EngineError("Missing sampler stage part controls")
+        ramps = self.controls.contexts[context].ramps
+
+        def observe(name: str, entry_frame: int) -> float:
+            if entry_frame != frame:
+                raise synth.EngineError(
+                    "Sampler stage entry precedes its control frame"
+                )
+            state = next(
+                (r.state for r in ramps if r.control == name and not r.state.smoothing),
+                None,
+            )
+            if state is None:
+                raise synth.EngineError(f"Missing sampler stage control: {name}")
+            return state.target
+
+        state = renderer.stage_entry
+        if state is None:
+            state = stages.start(frame, observe)
+        if (
+            renderer.release_frame is not None
+            and renderer.release_frame <= renderer.frame_count
+        ):
+            state = stages.note_off(state, frame, observe)
+        else:
+            state = stages.settle(state, frame, observe)
+        renderer.stage_entry = state
 
     def _crossfade_gain(
         self, voice: SampleVoiceSnapshot, start: int, frames: int
@@ -1097,12 +1207,20 @@ class PersistentSampler(OfflineSampler):
                 or graph.modulation.routes
                 or graph.modulation.parameters
                 or any(
-                    not isinstance(p, (audio_effects.Gain, audio_effects.TapDelay))
+                    not isinstance(
+                        p,
+                        (
+                            audio_effects.Gain,
+                            audio_effects.TapDelay,
+                            audio_effects.ChannelMatrix,
+                        ),
+                    )
                     for p in graph.processors
                 )
             ):
                 raise synth.EngineError(
-                    f"Sampler effect bus {bus.name} requires static gain and tap delay"
+                    f"Sampler effect bus {bus.name} supports static gain, tap delay, "
+                    "and channel matrix processors"
                 )
         common = self.common_settings
         for slot in self.definition.document.body.slots:
@@ -1134,39 +1252,6 @@ class PersistentSampler(OfflineSampler):
                 if settings.processing.filters or settings.processing.equalizer
                 else common.processing.filter_order
             )
-            voice_arguments = (
-                self.voice_capacity,
-                batch_capacity,
-                filters.native_inputs(
-                    filter_definitions,
-                    filter_states,
-                    filter_values,
-                    self.definition.sample_rate,
-                    self.definition.equalizer[slot.name],
-                ),
-                filter_order == processing.FilterOrder.after_amplitude,
-            )
-            envelope_json = envelope.model_dump_json()
-            if isinstance(slot, instrument.GeneratedSampleSlot):
-                source = runtime.add_generated_sample(
-                    slot.source.model_dump_json(),
-                    slot.mapping.reference_pitch_hz,
-                    routes,
-                    envelope_json,
-                    *voice_arguments,
-                    direct_gain=slot.direct_gain,
-                )
-            else:
-                assert sample is not None
-                source = runtime.add_sample(
-                    sample.native_traversal,
-                    routes,
-                    envelope_json,
-                    0,
-                    *voice_arguments,
-                    direct_gain=slot.direct_gain,
-                )
-            self.native_sources[slot.name] = source
             rows = []
             smoothing = []
             parameters = [0.0] * 12
@@ -1309,7 +1394,6 @@ class PersistentSampler(OfflineSampler):
                 scopes.extend(prepared[4])
                 names.extend(prepared[5])
                 maps.extend(prepared[18][0])
-            source = self.native_sources[slot.name]
             fades = []
             for (
                 name,
@@ -1342,6 +1426,50 @@ class PersistentSampler(OfflineSampler):
                 names.append(name)
                 maps.append((0, [(start, 0.0), (end, 1.0)]))
                 fades.append(shape)
+            stage_names = self.stage_control_names.get(slot.name, [])
+            stage_controls = (len(names), stage_names) if stage_names else None
+            declarations = self.definition.document.body.settings.controls
+            for name in stage_names:
+                # Raw stage inputs occupy a suffix without modulation routes.
+                rows.append(np.array([[declarations[name].default, 1, 0, 0, 0, 1]]))
+                smoothing.append((0, 1))
+                scopes.append("part")
+                names.append(name)
+            voice_arguments = (
+                self.voice_capacity,
+                batch_capacity,
+                filters.native_inputs(
+                    filter_definitions,
+                    filter_states,
+                    filter_values,
+                    self.definition.sample_rate,
+                    self.definition.equalizer[slot.name],
+                ),
+                filter_order == processing.FilterOrder.after_amplitude,
+            )
+            envelope_json = envelope.model_dump_json()
+            if isinstance(slot, instrument.GeneratedSampleSlot):
+                source = runtime.add_generated_sample(
+                    slot.source.model_dump_json(),
+                    slot.mapping.reference_pitch_hz,
+                    routes,
+                    envelope_json,
+                    *voice_arguments,
+                    direct_gain=slot.direct_gain,
+                    stage_controls=stage_controls,
+                )
+            else:
+                assert sample is not None
+                source = runtime.add_sample(
+                    sample.native_traversal,
+                    routes,
+                    envelope_json,
+                    0,
+                    *voice_arguments,
+                    direct_gain=slot.direct_gain,
+                    stage_controls=stage_controls,
+                )
+            self.native_sources[slot.name] = source
             runtime.set_sample_controls(
                 source,
                 np.concatenate(rows),

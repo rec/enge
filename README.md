@@ -164,10 +164,18 @@ Decoded NumPy audio is shared across slots and instances. Each `PreparedSample`
 lazily retains one Rust-owned audio copy, reused by its voices and restored
 cursors across calls and engine instances.
 
-Both offline backends and native live render generated mono sine and silence
-slots. Supply decoded arrays for file assets only. Sine voices retain oscillator
-phase in snapshots, and generated slots use the sampler's regular envelope,
-filters, EQ, routing, and note-off and choke actions.
+Both offline backends and native live render generated mono sine, silence, and
+band-limited triangle, square, and saw slots. Supply decoded arrays for file
+assets only. Pitched generated voices retain oscillator phase in snapshots, and
+generated slots use the sampler's regular envelope, filters, EQ, routing, and
+note-off and choke actions.
+
+Band-limited sources share a native wavetable bank with cubic interpolation.
+Harmonic limits are powers of two from 1 through 256. At each sample the
+resolved frequency determines which table fits below Nyquist. Newly eligible
+contributions fade in as the harmonic allowance grows from 100% to 125% of
+that table's limit. The oscillator keeps advancing when the fundamental is
+at or above Nyquist, where its output is zero.
 
 Finite loop `repeat_count` specifies additional loop traversals, then playback
 continues toward the trimmed sample boundary. Forward, backward, mirror and
@@ -229,7 +237,7 @@ gain. One graph processes the summed sends for its bus, and named return
 routes mix its output into the instrument channels. The sampler feeds silence
 to each graph between voices so tails continue, including after snapshot
 restore. Graphs that need decoded convolution assets require separate asset
-preparation. Native live supports file slots with identity, static gain and
+preparation. Native live supports identity, static gain, channel matrix, and
 tap-delay buses when each graph's block maximum covers the callback capacity.
 Named pre-effect instrument taps carry the direct signal. Bus returns join the
 main mix before host effects. Native live effect actions address the host graph.
@@ -399,6 +407,12 @@ envelopes. Stages reuse the native envelope and LFO evaluators. Python manages
 generator commands and phase transitions. Both offline backends linearly interpolate
 sampled progress tables on finite envelope segments. Native live playback
 prepares the same immutable tables before the callback.
+
+Sampler amplitude stages may capture raw part controls at their entry.
+Both offline backends and native live file playback apply same-frame control
+changes before capture, preserve captured duration and target in snapshots,
+and begin release from the analytic amplitude at the release frame. This
+profile uses forward stages and frame-ceiled durations.
 
 Run one full suite at a time on a shared development machine, including when
 verifying uFor or safaz. Prepare the native extension once, then use

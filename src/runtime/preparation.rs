@@ -9,12 +9,14 @@ use super::{LfoDefinition, NamedEnvelopeDefinition, StagedEnvelfoDefinition, cor
 use crate::amplitude::{Amplitude, frame_time};
 use engelfo::envelope;
 use engelfo::lfo;
+use engelfo::stage_capture::{ControlDepth, Stage, StageEntryEnvelope};
 use engelfo::stages;
 use engelfo::time::Time;
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use ufor::codec::{self, Format};
 use ufor::control::{Polarity, Scope};
 use ufor::envelfo::{self, Body, Clock, Generator, PreparationLimits};
@@ -126,6 +128,7 @@ fn amplitude_definition(generator: &Generator, sample_rate: f64) -> PyResult<Amp
         || value.playback() != envelfo::PlaybackMode::Once
         || !value.markers().is_empty()
         || value.release().is_empty()
+        || !value.stage_controls().is_empty()
         || value
             .segments()
             .iter()
@@ -134,6 +137,90 @@ fn amplitude_definition(generator: &Generator, sample_rate: f64) -> PyResult<Amp
         return Err(invalid("Unsupported voice amplitude Envelope profile"));
     }
     Ok(Amplitude::new(envelope(value, false, sample_rate)?)?)
+}
+
+pub(crate) fn stage_amplitude(
+    document: &str,
+    sample_rate: i64,
+    maximum: usize,
+    first_control: usize,
+    names: &[String],
+) -> PyResult<StageEntryEnvelope> {
+    let limits = PreparationLimits::new(maximum).map_err(invalid)?;
+    let generator = codec::parse_generator(document, Format::Json, limits).map_err(invalid)?;
+    let Body::Envelope(body) = generator.body() else {
+        return Err(invalid("Stage-controlled amplitude requires an Envelope"));
+    };
+    let envelfo::Initial::Number(initial) = body.initial() else {
+        return Err(invalid(
+            "Stage-controlled amplitude requires a numeric initial level",
+        ));
+    };
+    let referenced: BTreeSet<_> = body
+        .stage_controls()
+        .iter()
+        .flat_map(|stage| {
+            stage
+                .duration_depths
+                .keys()
+                .chain(stage.target_depths.keys())
+        })
+        .map(|name| name.as_str())
+        .collect();
+    if !referenced.into_iter().eq(names.iter().map(String::as_str))
+        || first_control.checked_add(names.len()).is_none()
+    {
+        return Err(invalid(
+            "Stage-controlled amplitude requires its ordered part controls",
+        ));
+    }
+    let indices: BTreeMap<_, _> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), first_control + index))
+        .collect();
+    let stages = |parts| {
+        segments(parts, Time::ONE).map(|parts| {
+            parts
+                .into_iter()
+                .map(|segment| Stage {
+                    segment,
+                    controls: vec![],
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut on = stages(body.segments())?;
+    let mut release = stages(body.release())?;
+    for spec in body.stage_controls() {
+        let parts = match spec.phase {
+            envelfo::EnvelopePhase::On => &mut on,
+            envelfo::EnvelopePhase::Release => &mut release,
+        };
+        let names: BTreeSet<_> = spec
+            .duration_depths
+            .keys()
+            .chain(spec.target_depths.keys())
+            .collect();
+        let controls = names
+            .into_iter()
+            .map(|name| {
+                Ok(ControlDepth {
+                    source: indices[name.as_str()],
+                    duration_seconds: spec
+                        .duration_depths
+                        .get(name)
+                        .copied()
+                        .map(exact)
+                        .transpose()?
+                        .unwrap_or(Time::ZERO),
+                    target: spec.target_depths.get(name).copied().unwrap_or(0.0),
+                })
+            })
+            .collect::<PyResult<_>>()?;
+        parts[spec.segment_index].controls = controls;
+    }
+    Ok(StageEntryEnvelope::prepare(*initial, on, release, sample_rate).map_err(core_error)?)
 }
 
 pub(super) fn lfos(

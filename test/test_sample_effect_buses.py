@@ -15,12 +15,21 @@ from enge.synth import EngineError
 
 
 @pytest.mark.parametrize(
-    ("gain_db", "generated"),
-    [(0.0, False), (-6.0, False), (-6.0, True)],
-    ids=["identity", "gain", "generated-shaped"],
+    ("gain_db", "generated", "matrix"),
+    [
+        (0.0, False, False),
+        (-6.0, False, False),
+        (-6.0, True, False),
+        (0.0, False, True),
+    ],
+    ids=["identity", "gain", "generated-shaped", "matrix"],
 )
 def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
-    backend: Literal["numpy", "native"], tmp_path: Path, gain_db: float, generated: bool
+    backend: Literal["numpy", "native"],
+    tmp_path: Path,
+    gain_db: float,
+    generated: bool,
+    matrix: bool,
 ) -> None:
     rate = 48000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -66,6 +75,16 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     tap = audio_effects.TapDelay(
         name="delay", delay_seconds=0.001, maximum_delay_seconds=0.003, feedback=0.5
     )
+    trim = (
+        audio_effects.ChannelMatrix(
+            name="matrix",
+            input_channels=["left", "right"],
+            output_channels=["left", "right"],
+            coefficients=[[0.25, 0.125], [0.5, 0.75]],
+        )
+        if matrix
+        else audio_effects.Gain(name="gain", gain_db=gain_db)
+    )
     raw["body"]["effect_buses"] = [
         {
             "name": name,
@@ -87,14 +106,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
             ],
         }
         for name, processor, block, left, right, gain in [
-            (
-                "trim",
-                audio_effects.Gain(name="gain", gain_db=gain_db),
-                193,
-                "aux-right",
-                "aux-left",
-                0.5,
-            ),
+            ("trim", trim, 193, "aux-right", "aux-left", 0.5),
             ("echo", tap, 127, "left", "right", 1.0),
         ]
     ]
@@ -121,9 +133,12 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         age = np.arange(64)
         level = np.interp(age, [0, 8, 16], [0, 0.25, 1])
         second = level * np.cos(2 * pi * age * 440 / rate)
-    trim_level = 0.5 * 10 ** (gain_db / 20)
+    trim_level = 0.5 * (0.25 if matrix else 10 ** (gain_db / 20))
     expected[:file_frames, 3] += 0.25 * trim_level * 0.5
     expected[4 : 4 + len(second), 3] += second * trim_level * 0.25
+    if matrix:
+        expected[:file_frames, 2] += 0.25 * 0.5 * 0.5 * 0.5
+        expected[4 : 4 + len(second), 2] += second * 0.5 * 0.5 * 0.25
     for frame in range(48, rate, 48):
         decay = 0.5 ** (frame // 48 - 1)
         expected[frame : frame + file_frames, 0] += 0.25 * decay * 0.75

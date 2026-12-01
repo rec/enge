@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "allocation-audit"), forbid(unsafe_code))]
 
 mod amplitude;
+mod band_limited;
 mod compressor;
 mod control;
 mod effects;
@@ -244,6 +245,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(performance::oscillator_phase, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        band_limited::band_limited_samples,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_hold_frames, module)?)?;
     module.add_function(wrap_pyfunction!(performance::tuned_frequencies, module)?)?;
     module.add_function(wrap_pyfunction!(performance::integer_sample_rate, module)?)?;

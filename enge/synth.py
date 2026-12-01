@@ -185,6 +185,10 @@ class VoiceEnvelopeRenderer(BaseModel):
 
     @model_validator(mode="after")
     def initialize_amplitudes(self) -> Self:
+        self._initialize_amplitude_states()
+        return self
+
+    def _initialize_amplitude_states(self) -> None:
         if not self.amplitude_states:
             self.amplitude_states = {
                 n: envelfo_event(
@@ -194,7 +198,6 @@ class VoiceEnvelopeRenderer(BaseModel):
                 )
                 for n, e in self.definition.amplitude_definitions.items()
             }
-        return self
 
     @property
     def complete(self) -> bool:
@@ -3118,6 +3121,7 @@ def _persistent_modulation(
             if isinstance(template, SoundSettings)
             else None
         ),
+        sampler_settings=isinstance(template, processing.SamplerSoundSettings),
         fm=fm,
         effect_graph=effect_graph,
         patch_binding_order=patch_binding_order,

@@ -2,11 +2,13 @@
 
 use crate::control::PreparedTempoMap;
 use crate::error::{NativeError, NativeResult};
+use crate::runtime::controls::ControlBank;
 use engelfo::Status;
 use engelfo::envelope::{
     Envelope, EnvelopeCommand, EnvelopeCommandStorage, EnvelopeState, Phase, Retrigger,
 };
 use engelfo::lfo::{Command, Value};
+use engelfo::stage_capture::{StageEntryEnvelope, StageEntryState};
 use engelfo::time::Time;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array2};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -299,6 +301,146 @@ impl Amplitude {
             .map_err(error)?;
         state.ordinal = ordinal;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+// SampleRuntime is already boxed. Keep the existing fixed definition inline.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SampleAmplitude {
+    Fixed {
+        definition: Amplitude,
+        voices: Vec<AmplitudeState>,
+    },
+    StageEntry {
+        definition: StageEntryEnvelope,
+        voices: Vec<Option<StageEntryState>>,
+        first_control: usize,
+        control_count: usize,
+    },
+}
+
+impl SampleAmplitude {
+    pub(crate) fn fixed(definition: Amplitude, voices: usize) -> NativeResult<Self> {
+        let voices = (0..voices)
+            .map(|_| definition.start())
+            .collect::<NativeResult<_>>()?;
+        Ok(Self::Fixed { definition, voices })
+    }
+
+    pub(crate) fn stage_controls(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Fixed { .. } => None,
+            Self::StageEntry {
+                first_control,
+                control_count,
+                ..
+            } => Some((*first_control, *control_count)),
+        }
+    }
+
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed { definition: a, .. }, Self::Fixed { definition: b, .. }) => a == b,
+            (Self::StageEntry { definition: a, .. }, Self::StageEntry { definition: b, .. }) => {
+                a == b && self.stage_controls() == other.stage_controls()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, voice: usize) {
+        match self {
+            Self::Fixed { definition, voices } => definition.reset(&mut voices[voice]),
+            Self::StageEntry { voices, .. } => voices[voice] = None,
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        voice: usize,
+        frame: i64,
+        age: usize,
+        release: Option<f64>,
+        controls: &ControlBank,
+        terminal_release: Option<f64>,
+    ) -> NativeResult<(f64, bool)> {
+        match self {
+            Self::Fixed { definition, voices } => {
+                let state = &mut voices[voice];
+                definition.settle(state, release.map(frame_time).transpose()?, age)?;
+                if let Some(seconds) = terminal_release {
+                    definition.choke_release(state, age, seconds)?;
+                }
+                let value = definition.value(state, age)?;
+                Ok((value.value, definition.complete(state, &value)))
+            }
+            Self::StageEntry {
+                definition, voices, ..
+            } => {
+                if terminal_release.is_some() {
+                    return Err(NativeError::Message(
+                        "Held sample end requires a fixed sampler envelope",
+                    ));
+                }
+                let observe = |index, entry| {
+                    if frame != entry || index >= controls.control_definitions.len() {
+                        return Err(engelfo::Error::InvalidSignal);
+                    }
+                    controls
+                        .value(voice, index)
+                        .map_err(|_| engelfo::Error::InvalidSignal)
+                };
+                let state = match voices[voice] {
+                    Some(state) => state,
+                    None => definition.start(frame, observe).map_err(error)?,
+                };
+                let state = if release.is_some_and(|at| age as f64 >= at.ceil()) {
+                    definition.note_off(state, frame, observe)
+                } else {
+                    definition.settle(state, frame, observe)
+                }
+                .map_err(error)?;
+                let value = definition.value(state, frame).map_err(error)?;
+                voices[voice] = Some(state);
+                Ok((value.value, value.status == Status::Complete))
+            }
+        }
+    }
+
+    pub(crate) fn choke_release(
+        &mut self,
+        voice: usize,
+        age: usize,
+        pending: Option<f64>,
+        seconds: f64,
+    ) -> NativeResult<()> {
+        let Self::Fixed { definition, voices } = self else {
+            return Err(NativeError::Message(
+                "Timed choke release requires a fixed sampler envelope",
+            ));
+        };
+        let state = &mut voices[voice];
+        definition.settle(state, pending.map(frame_time).transpose()?, age)?;
+        definition.choke_release(state, age, seconds)
+    }
+
+    pub(crate) fn command(
+        &mut self,
+        voice: usize,
+        age: usize,
+        pending: Option<f64>,
+        kind: usize,
+        position: f64,
+    ) -> NativeResult<()> {
+        let Self::Fixed { definition, voices } = self else {
+            return Err(NativeError::Message(
+                "Envelope commands require a fixed sampler envelope",
+            ));
+        };
+        let state = &mut voices[voice];
+        definition.settle(state, pending.map(frame_time).transpose()?, age)?;
+        definition.command(state, age, kind, position)
     }
 }
 

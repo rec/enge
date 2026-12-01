@@ -8,20 +8,22 @@ from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
 from envelfo import runtime
+from envelfo.stage_capture import StageEntryState
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from ufor.base import Model
 from ufor.envelfo import EnvelopeState
+from ufor.instrument_trace import EnvelfoObservation
 from ufor.oscillator import Oscillator, Waveform
 from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackMode
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
-from ufor.samples.source import GeneratedSource, SineSource
+from ufor.samples.source import BandLimitedSource, GeneratedSource, SineSource
+from ufor.segments import Segment
 
-from . import filters, synth
+from . import _native, filters, native, synth
 from .synth import EngineError
 
 if TYPE_CHECKING:
-    from . import _native
     from ._native import SampleBuffer, SampleTraversal
 
 _SINE = Oscillator(waveform=Waveform.sine)
@@ -316,8 +318,11 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
     def generated_profile(self) -> Self:
         if len(self.routes) != 1:
             raise EngineError("Generated voices require mono routing")
-        if isinstance(self.generator, SineSource) and self.reference_pitch_hz is None:
-            raise EngineError("Generated sine requires a reference pitch")
+        if self.reference_pitch_hz is None:
+            if isinstance(self.generator, SineSource):
+                raise EngineError("Generated sine requires a reference pitch")
+            if isinstance(self.generator, BandLimitedSource):
+                raise EngineError("Band-limited sources require a reference pitch")
         return self
 
 
@@ -328,13 +333,34 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
     fade_at: int | None = Field(default=None, ge=0)
     fade_frames: float = Field(default=1, gt=0)
     fade_gain: float = Field(default=1, ge=0, le=1)
+    stage_entry: StageEntryState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
+    def _initialize_amplitude_states(self) -> None:
+        if self.definition.envelope.stage_controls:
+            if self.amplitude_states or self.definition.minimum_hold_seconds:
+                raise EngineError("Invalid stage-controlled sampler amplitude state")
+            return
+        if self.stage_entry is not None:
+            raise EngineError("Stage capture requires a controlled sampler envelope")
+        super()._initialize_amplitude_states()
 
     @property
     def complete(self) -> bool:
-        return (
+        if (
             self.fade_at is not None
             and self.frame_count - self.fade_at >= self.fade_frames
-        ) or super().complete
+        ):
+            return True
+        if self.definition.envelope.stage_controls:
+            state = self.stage_entry
+            return (
+                state is not None
+                and state.phase == "release"
+                and state.end_frame is None
+            )
+        return super().complete
 
     def release(self) -> bool:
         if self.complete:
@@ -343,6 +369,8 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
 
     def choke_release(self, time_constant_seconds: float) -> bool:
         """Enter or shorten the captured release at the choking frame."""
+        if self.definition.envelope.stage_controls:
+            raise EngineError("Timed choke release requires a fixed sampler envelope")
         if self.complete:
             return False
         frame = Fraction(self.frame_count)
@@ -362,12 +390,61 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
     def active_frames(self, frames: int) -> int:
         if self.complete:
             return 0
-        count = super().active_frames(frames)
+        count = (
+            frames
+            if self.definition.envelope.stage_controls
+            else super().active_frames(frames)
+        )
         if self.fade_at is not None:
             count = min(
                 count, ceil(self.fade_frames) - (self.frame_count - self.fade_at)
             )
         return count
+
+    def amplitude_event(self, action: EnvelfoObservation) -> None:
+        if self.definition.envelope.stage_controls:
+            raise EngineError("Envelope commands require a fixed sampler envelope")
+        super().amplitude_event(action)
+
+    def amplitude_spans(self, frames: int, op: str | None = None) -> np.ndarray:
+        body = self.definition.envelope
+        if not body.stage_controls:
+            return super().amplitude_spans(frames, op)
+        state = self.stage_entry
+        if state is None:
+            raise EngineError(
+                "Stage-controlled amplitude requires sampler part controls"
+            )
+        if state.end_frame is None:
+            return np.array(
+                [[0, frames, state.target, 0, 0, 1, 0, 0]], dtype=np.float64
+            )
+        if state.at + frames > state.end_frame:
+            raise EngineError("Sampler span exceeds the captured amplitude stage")
+        rate = self.definition.sample_rate
+        parts = body.segments if state.phase == "on" else body.release
+        segment = parts[state.segment_index]
+        assert isinstance(segment, Segment)
+        segment = segment.model_copy(
+            update={
+                "duration": Fraction(state.end_frame - state.entry_frame, rate),
+                "to": state.target,
+            }
+        )
+        spans = native.segment_spans(
+            segment,
+            state.entry_level,
+            Fraction(state.at - state.entry_frame, rate),
+            frames,
+            rate,
+        )
+        return np.asarray(
+            [
+                [a, b, level, delta, origin, duration, 0, curve]
+                for a, b, level, delta, origin, duration, curve in spans
+            ],
+            dtype=np.float64,
+        ).reshape(-1, 8)
 
     def fade(self, seconds: float) -> None:
         frames = seconds * self.definition.sample_rate
@@ -668,7 +745,7 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
             oscillator=synth.OscillatorState(
                 position=(generator.phase_cycles * definition.sample_rate)
                 % definition.sample_rate
-                if isinstance(generator, SineSource)
+                if isinstance(generator, (SineSource, BandLimitedSource))
                 else 0
             ),
             backend=backend,
@@ -689,22 +766,33 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         output = np.zeros((frames, len(self.definition.routes[0])))
         if count:
             rate = self.definition.sample_rate
-            if isinstance(self.definition.generator, SineSource):
+            generator = self.definition.generator
+            if isinstance(generator, (SineSource, BandLimitedSource)):
                 reference = self.definition.reference_pitch_hz
                 assert reference is not None
                 with np.errstate(over="ignore", under="ignore"):
                     frequencies = pitch_ratios[:count] * reference
                 if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
-                    raise EngineError(
-                        "Generated sine frequencies must be positive and finite"
+                    label = (
+                        "sine" if isinstance(generator, SineSource) else "band-limited"
                     )
-                samples, self.oscillator = synth.oscillator_samples(
-                    _SINE,
-                    self.oscillator,
-                    frequencies,
-                    rate,
-                    self.backend,
-                )
+                    raise EngineError(
+                        f"Generated {label} frequencies must be positive and finite"
+                    )
+                if isinstance(generator, SineSource):
+                    samples, self.oscillator = synth.oscillator_samples(
+                        _SINE, self.oscillator, frequencies, rate, self.backend
+                    )
+                else:
+                    samples, (position, error) = _native.band_limited_samples(
+                        generator.waveform,
+                        (self.oscillator.position, self.oscillator.error),
+                        frequencies,
+                        rate,
+                    )
+                    self.oscillator = synth.OscillatorState(
+                        position=position, error=error
+                    )
             else:
                 samples = np.zeros(count)
             values = filters.parameters(

@@ -1,6 +1,7 @@
 //! One native owner for persistent generated sources and callback scratch.
 
-use crate::amplitude::{Amplitude, AmplitudeState, frame_time};
+use crate::amplitude::{SampleAmplitude, frame_time};
+use crate::band_limited;
 use crate::effects::runtime::{EffectGenerators, EffectRuntime, EffectSnapshot};
 use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
@@ -26,7 +27,7 @@ use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains};
-use ufor::samples::source::GeneratedSource;
+use ufor::samples::source::{BandLimitedWaveform, GeneratedSource};
 use ufor::samples::window::SourceWindow;
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
@@ -71,9 +72,10 @@ struct FileSignal {
 #[derive(Clone)]
 enum SampleSignal {
     File(FileSignal),
-    Sine {
+    Oscillator {
         reference_hz: f64,
         initial_phase: f64,
+        bank: Option<&'static band_limited::Bank>,
         phases: Vec<(f64, f64)>,
     },
     Silence,
@@ -90,17 +92,23 @@ impl SampleSignal {
                     && a.buffer.audio.as_ref() == b.buffer.audio.as_ref()
             }
             (
-                Self::Sine {
+                Self::Oscillator {
                     reference_hz: a_hz,
                     initial_phase: a_phase,
+                    bank: a_bank,
                     ..
                 },
-                Self::Sine {
+                Self::Oscillator {
                     reference_hz: b_hz,
                     initial_phase: b_phase,
+                    bank: b_bank,
                     ..
                 },
-            ) => a_hz == b_hz && a_phase == b_phase,
+            ) => {
+                a_hz == b_hz
+                    && a_phase == b_phase
+                    && a_bank.map(|bank| bank.waveform) == b_bank.map(|bank| bank.waveform)
+            }
             (Self::Silence, Self::Silence) => true,
             _ => false,
         }
@@ -130,8 +138,7 @@ struct SampleRuntime {
     rate: f64,
     routes: Array2<f64>,
     spatial: Option<SampleSpatial>,
-    amplitude: Amplitude,
-    amplitude_states: Vec<AmplitudeState>,
+    amplitude: SampleAmplitude,
     minimum_hold_frames: f64,
     // Onset ratios for generated slots, scaled by the asset rate for file slots.
     steps: Vec<f64>,
@@ -335,7 +342,7 @@ impl LiveRuntime {
         if let Some((_, maximum, pair, sends, returns)) = &sampler_bus {
             if inputs != 1
                 || routes != [vec![-1]]
-                || kinds.iter().any(|kind| !matches!(kind, 0 | 5))
+                || kinds.iter().any(|kind| !matches!(kind, 0 | 5 | 11))
                 || widths.first() != Some(&2)
                 || widths.get(output_source) != Some(&2)
                 || *maximum < self.maximum_block_frames
@@ -475,7 +482,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (traversal, routes, envelope, minimum_hold_frames, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0))]
+    #[pyo3(signature = (traversal, routes, envelope, minimum_hold_frames, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None))]
     fn add_sample(
         &mut self,
         traversal: &SampleTraversal,
@@ -488,6 +495,7 @@ impl LiveRuntime {
         filter_after_amplitude: bool,
         max_records: usize,
         direct_gain: f64,
+        stage_controls: Option<(usize, Vec<String>)>,
     ) -> PyResult<usize> {
         let cursor = traversal.start();
         if cursor.rate() != self.rate {
@@ -512,11 +520,12 @@ impl LiveRuntime {
             filter_after_amplitude,
             max_records,
             direct_gain,
+            stage_controls,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0))]
+    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None))]
     fn add_generated_sample(
         &mut self,
         source: &str,
@@ -529,21 +538,33 @@ impl LiveRuntime {
         filter_after_amplitude: bool,
         max_records: usize,
         direct_gain: f64,
+        stage_controls: Option<(usize, Vec<String>)>,
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let oscillator = |phase_cycles: f64, waveform: Option<BandLimitedWaveform>| {
+            let reference_hz = reference_hz
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    PyValueError::new_err(if waveform.is_some() {
+                        "Invalid live band-limited reference pitch"
+                    } else {
+                        "Invalid live sine reference pitch"
+                    })
+                })?;
+            Ok::<_, PyErr>(SampleSignal::Oscillator {
+                reference_hz,
+                initial_phase: (phase_cycles * self.rate).rem_euclid(self.rate),
+                bank: waveform.map(band_limited::Bank::prepare),
+                phases: Vec::new(),
+            })
+        };
         let signal = match source {
-            GeneratedSource::Sine { phase_cycles } => {
-                let reference_hz = reference_hz
-                    .filter(|value| value.is_finite() && *value > 0.0)
-                    .ok_or_else(|| PyValueError::new_err("Invalid live sine reference pitch"))?;
-                let initial_phase = (phase_cycles * self.rate).rem_euclid(self.rate);
-                SampleSignal::Sine {
-                    reference_hz,
-                    initial_phase,
-                    phases: Vec::new(),
-                }
-            }
+            GeneratedSource::Sine { phase_cycles } => oscillator(phase_cycles, None)?,
+            GeneratedSource::BandLimited {
+                waveform,
+                phase_cycles,
+            } => oscillator(phase_cycles, Some(waveform))?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
         };
         self.add_sampler_slot(
@@ -557,6 +578,7 @@ impl LiveRuntime {
             filter_after_amplitude,
             max_records,
             direct_gain,
+            stage_controls,
         )
     }
 
@@ -697,7 +719,21 @@ impl LiveRuntime {
         {
             return Err(PyValueError::new_err("Invalid live sample filter routes"));
         }
-        if maps.len() != definitions.len()
+        let (first_stage, stages) = runtime
+            .amplitude
+            .stage_controls()
+            .unwrap_or((maps.len(), 0));
+        if first_stage != maps.len()
+            || first_stage.checked_add(stages) != Some(definitions.len())
+            || definitions[first_stage..]
+                .iter()
+                .zip(&smoothing[first_stage..])
+                .any(|(control, (n, _))| {
+                    control.scope != 1
+                        || control.minimum != 0.0
+                        || control.maximum != 1.0
+                        || *n != 0
+                })
             || definitions
                 .iter()
                 .any(|d| d.parameter >= parameters.len() / 3)
@@ -1032,6 +1068,7 @@ impl LiveRuntime {
         filter_after_amplitude: bool,
         max_records: usize,
         direct_gain: f64,
+        stage_controls: Option<(usize, Vec<String>)>,
     ) -> PyResult<usize> {
         let source_channels = match &signal {
             SampleSignal::File(file) => file.buffer.audio.ncols(),
@@ -1059,13 +1096,38 @@ impl LiveRuntime {
         }
         let rate = self.rate;
         let filters = FilterBank::new(Some(filters), rate, 1, source_channels)?;
-        let amplitude = preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0);
-        let amplitude_states = (0..voices)
-            .map(|_| amplitude.start())
-            .collect::<NativeResult<_>>()?;
+        let amplitude = if let Some((first_control, names)) = stage_controls {
+            if names.is_empty()
+                || minimum_hold_frames != 0.0
+                || rate.fract() != 0.0
+                || rate >= i64::MAX as f64
+                || matches!(&signal, SampleSignal::File(file) if file.end_hold_release_time_constant_seconds.is_some())
+            {
+                return Err(PyValueError::new_err(
+                    "Invalid live stage-controlled amplitude profile",
+                ));
+            }
+            SampleAmplitude::StageEntry {
+                definition: preparation::stage_amplitude(
+                    &envelope,
+                    rate as i64,
+                    max_records,
+                    first_control,
+                    &names,
+                )?,
+                voices: vec![None; voices],
+                first_control,
+                control_count: names.len(),
+            }
+        } else {
+            SampleAmplitude::fixed(
+                preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0),
+                voices,
+            )?
+        };
         match &mut signal {
             SampleSignal::File(file) => file.cursors.resize(voices, *file.initial_cursor),
-            SampleSignal::Sine {
+            SampleSignal::Oscillator {
                 initial_phase,
                 phases,
                 ..
@@ -1096,7 +1158,6 @@ impl LiveRuntime {
             routes: routes.as_array().to_owned(),
             spatial: None,
             amplitude,
-            amplitude_states,
             minimum_hold_frames,
             steps: vec![1.0; voices],
             gains: vec![0.0; voices],
@@ -1369,7 +1430,7 @@ impl SourceRuntime {
                         .iter()
                         .zip(&state.filters)
                         .all(|(a, b)| a.same_definition(b))
-                    || runtime.amplitude != state.amplitude
+                    || !runtime.amplitude.same_definition(&state.amplitude)
                     || runtime.minimum_hold_frames != state.minimum_hold_frames
                 {
                     return Err(PyValueError::new_err(
@@ -1555,38 +1616,29 @@ impl SampleRuntime {
                 } else {
                     None
                 };
-                self.amplitude.settle(
-                    &mut self.amplitude_states[voice],
-                    self.release_frames[voice].map(frame_time).transpose()?,
+                let (value, complete) = self.amplitude.observe(
+                    voice,
+                    source_frame,
                     self.ages[voice],
+                    self.release_frames[voice],
+                    &self.controls,
+                    terminal_release,
                 )?;
-                if let Some(time_constant) = terminal_release {
-                    self.amplitude.choke_release(
-                        &mut self.amplitude_states[voice],
-                        self.ages[voice],
-                        time_constant,
-                    )?;
+                if terminal_release.is_some() {
                     self.release_frames[voice] =
                         Some(self.release_frames[voice].map_or(age, |previous| previous.min(age)));
                     if let SampleSignal::File(file) = &mut self.signal {
                         file.cursors[voice].release();
                     }
                 }
-                let value = self
-                    .amplitude
-                    .value(&self.amplitude_states[voice], self.ages[voice])?;
-                if self
-                    .amplitude
-                    .complete(&self.amplitude_states[voice], &value)
-                {
+                if complete {
                     self.active[voice] = false;
                     continue;
                 }
                 self.observe_audio_lfos(voice, frame)?;
                 self.observe_route_depths(voice, frame)?;
-                let mut level = value.value
-                    * self.parameter(voice, 0, frame)?
-                    * self.parameter(voice, 2, frame)?;
+                let mut level =
+                    value * self.parameter(voice, 0, frame)? * self.parameter(voice, 2, frame)?;
                 for index in 0..self.crossfades.len() {
                     let position = self.parameter(
                         voice,
@@ -1626,21 +1678,28 @@ impl SampleRuntime {
                         }
                         end_gain
                     }
-                    SampleSignal::Sine {
+                    SampleSignal::Oscillator {
                         reference_hz,
+                        bank,
                         phases,
                         ..
                     } => {
                         let frequency = step * *reference_hz;
                         if !frequency.is_finite() || frequency <= 0.0 {
-                            return Err(NativeError::Message(
-                                "Generated sine frequencies must be positive and finite",
-                            ));
+                            return Err(NativeError::Message(if bank.is_some() {
+                                "Generated band-limited frequencies must be positive and finite"
+                            } else {
+                                "Generated sine frequencies must be positive and finite"
+                            }));
                         }
-                        let (phase, error) = phases[voice];
-                        self.source_values[0] =
-                            sample_at_angle(Waveform::Sine, TAU * (phase / self.rate), 0.5);
-                        phases[voice] = advance_phase(phase, error, frequency, self.rate);
+                        let state = &mut phases[voice];
+                        self.source_values[0] = if let Some(bank) = bank {
+                            bank.sample(state, frequency, self.rate)
+                        } else {
+                            let (phase, error) = *state;
+                            *state = advance_phase(phase, error, frequency, self.rate);
+                            sample_at_angle(Waveform::Sine, TAU * (phase / self.rate), 0.5)
+                        };
                         1.0
                     }
                     SampleSignal::Silence => {
@@ -1815,7 +1874,7 @@ impl SampleRuntime {
                     _ if offset != 0.0 => {
                         return Err(NativeError::Message("Generated sources do not use offsets"));
                     }
-                    SampleSignal::Sine {
+                    SampleSignal::Oscillator {
                         initial_phase,
                         phases,
                         ..
@@ -1828,7 +1887,7 @@ impl SampleRuntime {
                 self.controls.reset_voice(voice);
                 self.filters[voice].reset_voice();
                 self.delays[voice] = 0;
-                self.amplitude.reset(&mut self.amplitude_states[voice]);
+                self.amplitude.reset(voice);
                 self.release_frames[voice] = None;
                 self.fade_starts[voice] = None;
                 self.fade_gains[voice] = 1.0;
@@ -1890,16 +1949,8 @@ impl SampleRuntime {
                 }
                 let age = self.ages[voice];
                 if let Some(seconds) = time_constant {
-                    self.amplitude.settle(
-                        &mut self.amplitude_states[voice],
-                        previous.map(frame_time).transpose()?,
-                        age,
-                    )?;
-                    self.amplitude.choke_release(
-                        &mut self.amplitude_states[voice],
-                        age,
-                        seconds,
-                    )?;
+                    self.amplitude
+                        .choke_release(voice, age, previous, seconds)?;
                 }
                 let release_frame = (age as f64).max(hold);
                 self.release_frames[voice] =
@@ -1928,14 +1979,10 @@ impl SampleRuntime {
                 if !self.active[voice] {
                     return Ok(());
                 }
-                self.amplitude.settle(
-                    &mut self.amplitude_states[voice],
-                    self.release_frames[voice].map(frame_time).transpose()?,
-                    self.ages[voice],
-                )?;
                 self.amplitude.command(
-                    &mut self.amplitude_states[voice],
+                    voice,
                     self.ages[voice],
+                    self.release_frames[voice],
                     command,
                     action[4],
                 )?;

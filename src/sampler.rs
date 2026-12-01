@@ -85,6 +85,7 @@ pub(crate) fn prepare_sampler(
         rates,
         PreparedSampleSlots {
             slots: score.into_slots(),
+            limits,
             mixes: mixes
                 .into_iter()
                 .map(|(name, mix)| (name.into(), mix))
@@ -94,27 +95,40 @@ pub(crate) fn prepare_sampler(
 }
 
 #[pyfunction]
-#[pyo3(signature = (document, events, seed, *, max_records=10_000))]
+#[pyo3(signature = (document, events, seed, *, clock=None, max_records=10_000))]
 pub(crate) fn prepare_sampler_trace(
     document: &str,
     events: Vec<String>,
     seed: u64,
+    clock: Option<(&str, i64)>,
     max_records: usize,
 ) -> PyResult<String> {
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let limits = PreparationLimits::new(max_records).map_err(invalid)?;
     let slots = PreparedSlots::from_json(document, limits).map_err(invalid)?;
-    prepare_trace(&slots, &events, seed)
+    prepare_trace(&slots, &events, seed, clock, limits)
 }
 
-fn prepare_trace(slots: &PreparedSlots, events: &[String], seed: u64) -> PyResult<String> {
+fn prepare_trace(
+    slots: &PreparedSlots,
+    events: &[String],
+    seed: u64,
+    clock: Option<(&str, i64)>,
+    limits: PreparationLimits,
+) -> PyResult<String> {
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
     let events = events
         .iter()
         .map(|event| codec::parse_performance_event(event, Format::Json))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid)?;
-    let trace = trace::prepare(slots, &events, seed).map_err(invalid)?;
+    let trace = if let Some((tempo, rate)) = clock {
+        let tempo = codec::parse_tempo_map(tempo, Format::Json, limits).map_err(invalid)?;
+        trace::prepare_with_clock(slots, &events, seed, &tempo, rate)
+    } else {
+        trace::prepare(slots, &events, seed)
+    }
+    .map_err(invalid)?;
     serde_json::to_string(&trace).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -211,6 +225,7 @@ impl SampleBuffer {
 #[pyclass(frozen)]
 pub(crate) struct PreparedSampleSlots {
     slots: Arc<PreparedSlots>,
+    limits: PreparationLimits,
     mixes: BTreeMap<String, SlotMix>,
 }
 
@@ -218,8 +233,14 @@ type PreparedMix = (Vec<Vec<f64>>, Vec<[f64; 5]>);
 
 #[pymethods]
 impl PreparedSampleSlots {
-    fn prepare_trace(&self, events: Vec<String>, seed: u64) -> PyResult<String> {
-        prepare_trace(&self.slots, &events, seed)
+    #[pyo3(signature = (events, seed, *, clock=None))]
+    fn prepare_trace(
+        &self,
+        events: Vec<String>,
+        seed: u64,
+        clock: Option<(&str, i64)>,
+    ) -> PyResult<String> {
+        prepare_trace(&self.slots, &events, seed, clock, self.limits)
     }
 
     fn resolved_settings(&self) -> PyResult<BTreeMap<&str, String>> {
