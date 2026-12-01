@@ -2,7 +2,7 @@
 
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::{Array2, ArrayView1};
-use ufor::modulation::math::{add_partial, sum_partials};
+use ufor::effects::mix::{MixError, weighted_sum};
 
 #[derive(Clone)]
 pub(super) struct RoutingMatrix {
@@ -39,17 +39,16 @@ impl RoutingMatrix {
         output: &mut [f64],
     ) -> NativeResult<()> {
         for (row, target) in self.coefficients.rows().into_iter().zip(output) {
-            let mut count = 0;
-            for (coefficient, value) in row.iter().zip(input.iter()) {
-                let product = coefficient * value;
-                if !product.is_finite() {
-                    return Err(NativeError::Message("Non-finite routing matrix product"));
-                }
-                add_partial(&mut self.partials, &mut count, product)
-                    .map_err(|_| NativeError::Message("Non-finite routing matrix sum"))?;
-            }
-            *target = sum_partials(&self.partials[..count])
-                .map_err(|_| NativeError::Message("Non-finite routing matrix sum"))?;
+            *target = weighted_sum(
+                row.iter().copied().zip(input.iter().copied()),
+                &mut self.partials,
+            )
+            .map_err(|error| {
+                NativeError::Message(match error {
+                    MixError::Product => "Non-finite routing matrix product",
+                    MixError::Sum(_) => "Non-finite routing matrix sum",
+                })
+            })?;
         }
         Ok(())
     }

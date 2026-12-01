@@ -42,10 +42,11 @@ use std::f64::consts::PI;
 use ufor::effects::delay::{self as delay_math, LinearTap, ReadHead};
 use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
+use ufor::effects::mix::absolute_row_sum;
 use ufor::effects::peak::Follower;
 use ufor::effects::waveshaper::Curve;
 use ufor::envelfo::Waveform;
-use ufor::modulation::math::{Mapping, add_partial, sum_partials};
+use ufor::modulation::math::Mapping;
 use ufor::samples::processing::FilterBoundary;
 use waveshaper::Waveshaper;
 
@@ -1081,18 +1082,12 @@ impl EffectRuntime {
                 let coefficients = Array2::from_shape_fn((channels, channels), |(r, c)| {
                     parameters[[node, 6 + r * channels + c]]
                 });
-                // A nonnegative compensated sum enforces the authored row bound.
                 let mut partials = vec![0.0; channels];
                 for row in coefficients.rows() {
-                    let mut count = 0;
-                    for value in row {
-                        add_partial(&mut partials, &mut count, value.abs()).map_err(|_| {
+                    let total =
+                        absolute_row_sum(row.iter().copied(), &mut partials).map_err(|_| {
                             PyValueError::new_err("Delay feedback matrix row exceeds one")
                         })?;
-                    }
-                    let total = sum_partials(&partials[..count]).map_err(|_| {
-                        PyValueError::new_err("Delay feedback matrix row exceeds one")
-                    })?;
                     if total > 1.0 {
                         return Err(PyValueError::new_err(
                             "Delay feedback matrix row exceeds one",

@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use ufor::effects::delay::ReadHead;
 use ufor::effects::frequency_shifter::TAIL_FRAMES;
+use ufor::effects::mix::SelectorFade;
 use ufor::effects::peak::OctaveState;
 
 impl EffectRuntime {
@@ -1075,11 +1076,11 @@ impl EffectRuntime {
                         if !(0.0..=1.0).contains(&current)
                             || !matches!(target, 0.0 | 1.0)
                             || !step.is_finite()
-                            || remaining > mixer.fade_frames
+                            || remaining > mixer.fade_frames.get()
                         {
                             return Err(PyValueError::new_err("Invalid mixer fade state"));
                         }
-                        *fade = super::mixer::InputFade {
+                        *fade = SelectorFade {
                             value: current,
                             target,
                             step,

@@ -543,6 +543,8 @@ Enge owns the channel histories and dry-path alignment.
 Followers, octave dividers, and transient shapers use uFor's peak detector
 updates. Enge supplies the input peak or channel sample and retains the
 portable snapshot fields for each detector.
+Channel matrices, matrix delays, and mixers use uFor's compensated sums.
+Mixer selector changes also use the shared linear fade from the current gain.
 
 The verification scope included:
 
@@ -601,3 +603,6 @@ Shared peak processing passed 60 macOS cases covering followers, octave
 division, transient shaping, dynamics, and latency through the waveshaper.
 The audit recorded zero heap operations in 2,702 successful and 16
 deliberately failed callbacks.
+Shared mixing passed 44 macOS cases covering channel routing, mixer selector
+retiming, matrix feedback, and sampler effect buses. The audit recorded zero
+heap operations in 3,158 successful and seven deliberately failed callbacks.
