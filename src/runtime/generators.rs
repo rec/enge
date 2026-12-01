@@ -1,6 +1,6 @@
 //! Shared prepared generator state and modulation for native source engines.
 use super::controls::ControlBank;
-use super::patch_host::{PatchHost, clock_at};
+use super::patch_host::{PatchHost, StoppedClock, beat_point_at, clock_at};
 use super::preparation::patch::{
     Detectors, GeneratorSlots, PatchDeclarations, PreparedPatch, TransformMaps,
 };
@@ -22,7 +22,7 @@ use engelfo::{lfo, time::Time};
 use numpy::PyReadonlyArray2;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use ufor::codec::{self, Format};
-use ufor::envelfo::PreparationLimits;
+use ufor::envelfo::{PreparationLimits, Rate, lfo_block};
 use ufor::modulation::math::Mapping;
 use ufor::number::Rational;
 
@@ -69,6 +69,7 @@ pub(crate) struct GeneratorBank {
     pub(super) patch_stage_starts: Vec<PatchStageStartConnection>,
     pub(super) envelfo_keys: Vec<u64>,
     pub(super) beat_points: Vec<BeatPoint>,
+    pub(super) stopped_clock: Option<StoppedClock>,
     pub(super) staged_envelfos: Vec<StagedEnvelfoDefinition>,
     pub(super) staged_owners: Vec<usize>,
     pub(super) staged_connections: Vec<StagedConnection>,
@@ -98,6 +99,7 @@ impl GeneratorBank {
             let definition = &self.lfo_definitions[owner];
             if definition.scope != 3
                 || definition.has_markers
+                || definition.stopped_transport.is_some()
                 || prepared[owner].is_some()
                 || (rate.is_none() && depth.is_none())
                 || rate
@@ -392,6 +394,38 @@ impl GeneratorBank {
         controls: &ControlBank,
     ) -> NativeResult<(f64, f64)> {
         let definition = &self.lfo_definitions[source];
+        if let Some(transport) = &definition.stopped_transport {
+            let frame = frame_position(frame)?;
+            let point = beat_point_at(&self.beat_points, frame).map_err(core_error)?;
+            let (position, rate) = if point.clock_rate == Time::ZERO {
+                let sample_rate = frame_time(self.rate)?;
+                let elapsed = self
+                    .stopped_clock
+                    .as_ref()
+                    .expect("prepared stopped clock")
+                    .elapsed(voice, frame)
+                    .and_then(|frames| frames.checked_div(sample_rate))
+                    .map_err(core_error)?;
+                (
+                    elapsed,
+                    transport.stopped_rate_hz().expect("prepared stopped rate"),
+                )
+            } else {
+                let Rate::Literal(rate) = transport.rate() else {
+                    unreachable!("prepared fixed beat rate");
+                };
+                (
+                    point.beat_at(point.song_beat, frame).map_err(core_error)?,
+                    *rate,
+                )
+            };
+            let invalid_phase = |_| NativeError::Message("Invalid transport LFO phase");
+            let position = Rational::new(position.numerator(), position.denominator())
+                .map_err(invalid_phase)?;
+            let value =
+                lfo_block::shape_at_position(transport, position, rate).map_err(invalid_phase)?;
+            return Ok((value, 1.0));
+        }
         if definition.scope == 1 {
             controls.context_kind(controls.voice_part_contexts[voice], 1)?;
         }
@@ -610,6 +644,7 @@ impl GeneratorBank {
             patch_stage_starts: Vec::new(),
             envelfo_keys: vec![0; slots],
             beat_points: Vec::new(),
+            stopped_clock: None,
             staged_envelfos: Vec::new(),
             staged_owners: Vec::new(),
             staged_connections: Vec::new(),

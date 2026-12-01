@@ -34,6 +34,70 @@ pub(super) struct Clocks<'a> {
     kinds: &'a BTreeMap<String, u8>,
 }
 
+#[derive(Clone)]
+pub(super) struct StoppedClock {
+    spans: Vec<StoppedSpan>,
+    onsets: Vec<Time>,
+}
+
+#[derive(Clone)]
+struct StoppedSpan {
+    start: Time,
+    end: Option<Time>,
+    before: Time,
+}
+
+impl StoppedClock {
+    fn prepare(points: &[BeatPoint], voices: usize) -> Result<Self, engelfo::Error> {
+        beat_point_at(points, Time::ZERO)?;
+        let mut spans = Vec::new();
+        let mut start = None;
+        let mut before = Time::ZERO;
+        for point in points {
+            if point.clock_rate == Time::ZERO {
+                start.get_or_insert(point.clock_frame);
+            } else if let Some(start) = start.take() {
+                let end = point.clock_frame;
+                spans.push(StoppedSpan {
+                    start,
+                    end: Some(end),
+                    before,
+                });
+                before = before.checked_add(end.checked_sub(start)?)?;
+            }
+        }
+        if let Some(start) = start {
+            spans.push(StoppedSpan {
+                start,
+                end: None,
+                before,
+            });
+        }
+        Ok(Self {
+            spans,
+            onsets: vec![Time::ZERO; voices],
+        })
+    }
+
+    fn at(&self, frame: Time) -> Result<Time, engelfo::Error> {
+        let index = self.spans.partition_point(|span| span.start <= frame);
+        let Some(span) = self.spans.get(index.wrapping_sub(1)) else {
+            return Ok(Time::ZERO);
+        };
+        let at = frame.min(span.end.unwrap_or(frame));
+        span.before.checked_add(at.checked_sub(span.start)?)
+    }
+
+    fn capture_onset(&mut self, voice: usize, frame: Time) -> Result<(), engelfo::Error> {
+        self.onsets[voice] = self.at(frame)?;
+        Ok(())
+    }
+
+    pub(super) fn elapsed(&self, voice: usize, frame: Time) -> Result<Time, engelfo::Error> {
+        self.at(frame)?.checked_sub(self.onsets[voice])
+    }
+}
+
 impl engelfo::patch::ClockMapping for Clocks<'_> {
     fn local_time(&self, child: &str, at: Time) -> Result<Time, engelfo::Error> {
         clock_at(self.points, self.kinds.get(child).copied().unwrap_or(0), at)
@@ -115,7 +179,7 @@ impl PatchHost {
             clocks.insert(lfos[i].clone(), kind);
             body.children.push(Child {
                 name: lfos[i].clone(),
-                node: if definition.scope == 3 {
+                node: if definition.scope == 3 && definition.stopped_transport.is_none() {
                     Node::LFO {
                         body: lfo,
                         markers: vec![],
@@ -317,6 +381,16 @@ impl PatchHost {
 impl GeneratorBank {
     pub(crate) fn prepare_patch(&mut self, frame: usize) -> NativeResult<()> {
         if self.patch_host.is_none() {
+            if self
+                .lfo_definitions
+                .iter()
+                .any(|d| d.stopped_transport.is_some())
+            {
+                self.stopped_clock = Some(
+                    StoppedClock::prepare(&self.beat_points, self.patch_states.len())
+                        .map_err(core_error)?,
+                );
+            }
             self.patch_host = PatchHost::prepare(self)?;
         }
         if let Some(host) = &self.patch_host {
@@ -361,6 +435,9 @@ impl GeneratorBank {
             kinds: &host.clocks,
         };
         let at = frame_position(frame)?;
+        if let Some(clock) = &mut self.stopped_clock {
+            clock.capture_onset(voice, at).map_err(core_error)?;
+        }
         let state = self.patch_states[voice]
             .as_mut()
             .expect("prepared Patch state");
@@ -509,7 +586,9 @@ impl GeneratorBank {
         };
         let at = frame_position(frame)?;
         for (i, definition) in self.lfo_definitions.iter().enumerate() {
-            if definition.scope != 3 && self.lfo_owners[i] == i {
+            if (definition.scope != 3 || definition.stopped_transport.is_some())
+                && self.lfo_owners[i] == i
+            {
                 let (value, weight) = self.lfo_signal(voice, i, frame, controls)?;
                 let (center, depth) = host.shapes[i];
                 host.body
@@ -595,21 +674,31 @@ pub(super) fn clock_at(points: &[BeatPoint], kind: u8, at: Time) -> Result<Time,
     if kind == 0 {
         return Ok(at);
     }
-    let index = points.partition_point(|p| p.clock_frame <= at);
-    let point = points
-        .get(index.wrapping_sub(1))
-        .ok_or(engelfo::Error::InvalidDefinition(
-            "beat clock requires a tempo map",
-        ))?;
+    let point = beat_point_at(points, at)?;
     let origin = if kind == 2 {
         point.song_beat
     } else {
         point.clock_beat
     };
-    origin.checked_add(
-        at.checked_sub(point.clock_frame)?
-            .checked_mul(point.clock_rate)?,
-    )
+    point.beat_at(origin, at)
+}
+
+pub(super) fn beat_point_at(points: &[BeatPoint], at: Time) -> Result<&BeatPoint, engelfo::Error> {
+    let index = points.partition_point(|p| p.clock_frame <= at);
+    points
+        .get(index.wrapping_sub(1))
+        .ok_or(engelfo::Error::InvalidDefinition(
+            "beat clock requires a tempo map",
+        ))
+}
+
+impl BeatPoint {
+    pub(super) fn beat_at(&self, origin: Time, at: Time) -> Result<Time, engelfo::Error> {
+        origin.checked_add(
+            at.checked_sub(self.clock_frame)?
+                .checked_mul(self.clock_rate)?,
+        )
+    }
 }
 
 fn destination(

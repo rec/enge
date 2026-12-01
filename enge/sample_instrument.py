@@ -990,7 +990,7 @@ class OfflineSampler:
 
 
 class PersistentSampler(OfflineSampler):
-    """Bounded block adapter for the native persistent sample renderer."""
+    """Bounded adapter for native sampler playback with an optional fixed host map."""
 
     def __init__(
         self,
@@ -998,6 +998,8 @@ class PersistentSampler(OfflineSampler):
         voices: int = 16,
         action_capacity: int = 64,
         context_capacity: int = 64,
+        *,
+        tempo_map: TempoMap | None = None,
     ) -> None:
         if type(voices) is not int or voices <= 0:
             raise synth.EngineError(
@@ -1007,21 +1009,7 @@ class PersistentSampler(OfflineSampler):
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"
             )
-        if any(
-            synth.has_stopped_transport(s)
-            for s in [definition.document.body.settings, *definition.settings.values()]
-        ):
-            raise synth.EngineError(
-                "Stopped-rate transport LFOs require the offline sampler"
-            )
-        if any(
-            isinstance(s, instrument.GeneratedSampleSlot)
-            for s in definition.document.body.slots
-        ):
-            raise synth.EngineError(
-                "Generated sampler sources require the offline sampler"
-            )
-        super().__init__(definition, backend="native")
+        super().__init__(definition, backend="native", tempo_map=tempo_map)
         if type(context_capacity) is not int or context_capacity <= 0:
             raise synth.EngineError(
                 "Persistent sampler context capacity must be positive"
@@ -1118,7 +1106,7 @@ class PersistentSampler(OfflineSampler):
                 )
         common = self.common_settings
         for slot in self.definition.document.body.slots:
-            sample = self.definition.samples[slot.name]
+            sample = self.definition.samples.get(slot.name)
             settings = self.slot_settings[slot.name]
             envelope = settings.envelope or common.envelope
             assert envelope is not None
@@ -1138,7 +1126,7 @@ class PersistentSampler(OfflineSampler):
             )
             filter_states = filters.initial_states(
                 filter_definitions,
-                sample.samples.shape[1],
+                1 if sample is None else sample.samples.shape[1],
                 len(self.definition.equalizer[slot.name]),
             )
             filter_order = (
@@ -1146,11 +1134,7 @@ class PersistentSampler(OfflineSampler):
                 if settings.processing.filters or settings.processing.equalizer
                 else common.processing.filter_order
             )
-            self.native_sources[slot.name] = runtime.add_sample(
-                sample.native_traversal,
-                routes,
-                envelope.model_dump_json(),
-                0,
+            voice_arguments = (
                 self.voice_capacity,
                 batch_capacity,
                 filters.native_inputs(
@@ -1161,8 +1145,28 @@ class PersistentSampler(OfflineSampler):
                     self.definition.equalizer[slot.name],
                 ),
                 filter_order == processing.FilterOrder.after_amplitude,
-                direct_gain=slot.direct_gain,
             )
+            envelope_json = envelope.model_dump_json()
+            if isinstance(slot, instrument.GeneratedSampleSlot):
+                source = runtime.add_generated_sample(
+                    slot.source.model_dump_json(),
+                    slot.mapping.reference_pitch_hz,
+                    routes,
+                    envelope_json,
+                    *voice_arguments,
+                    direct_gain=slot.direct_gain,
+                )
+            else:
+                assert sample is not None
+                source = runtime.add_sample(
+                    sample.native_traversal,
+                    routes,
+                    envelope_json,
+                    0,
+                    *voice_arguments,
+                    direct_gain=slot.direct_gain,
+                )
+            self.native_sources[slot.name] = source
             rows = []
             smoothing = []
             parameters = [0.0] * 12
@@ -1400,6 +1404,7 @@ class PersistentSampler(OfflineSampler):
                         self.voice_capacity,
                         template,
                         prepared,
+                        self.controls.tempo_map,
                     )
                     lfo, envelope, stage, _ = bank.append(generators, parameter_map)
                     route_depth_parameters.extend(
@@ -1710,11 +1715,6 @@ class PersistentSampler(OfflineSampler):
                         f"Duplicate active voice: {action.voice_id}"
                     )
                 slot, sample, definition = self._voice_definition(action)
-                assert (
-                    sample is not None
-                    and isinstance(definition, sampler.PreparedSampleVoice)
-                    and isinstance(slot, instrument.SampleSlot)
-                )
                 source = self.native_sources[slot.name]
                 voice = next(
                     (i for i, value in enumerate(active[source]) if not value), None
@@ -1731,9 +1731,14 @@ class PersistentSampler(OfflineSampler):
                     raise synth.EngineError(
                         "Native sample delay is not exactly representable"
                     )
-                position_offset = sample.native_traversal.start_offset(
-                    slot.alignment_frames, action.variation.offset_frames
-                )
+                step = definition.pitch_ratio
+                position_offset = 0
+                if isinstance(slot, instrument.SampleSlot):
+                    assert sample is not None
+                    step *= sample.native_rate
+                    position_offset = sample.native_traversal.start_offset(
+                        slot.alignment_frames, action.variation.offset_frames
+                    )
                 if abs(position_offset) > 2**53:
                     raise synth.EngineError(
                         "Native sample offset is not exactly representable"
@@ -1767,7 +1772,7 @@ class PersistentSampler(OfflineSampler):
                         offset,
                         0,
                         voice,
-                        definition.pitch_ratio * sample.native_rate,
+                        step,
                         definition.gain,
                         position_offset,
                     ]

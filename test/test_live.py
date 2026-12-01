@@ -1,3 +1,4 @@
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,7 @@ from test_noise import trigger as noise_trigger
 from test_synth import check_audio
 from test_synth import score as synth_score
 from ufor import audio_effects
+from ufor.control import Clock, TempoMap, TempoPoint
 from ufor.envelfo import LFO, Envelope, SampleHold
 from ufor.samples import processing
 from ufor.segments import Segment
@@ -74,6 +76,29 @@ def native_noise_runtime() -> _native.SynthRuntime:
         [1, 0, 1e300, 0, -120000, 120000],
         1,
     )
+
+
+def test_native_synth_accepts_close_stopped_beat_anchors() -> None:
+    generators = _native.GeneratorBank(
+        48000,
+        1,
+        2,
+        np.array([[0, 1, 0.5, 0.5]]),
+        [LFO(rate=1, clock=Clock.beats).model_dump_json()],
+        [],
+        [],
+    )
+    tempo_map = TempoMap(
+        points=[
+            TempoPoint(at_seconds=seconds, beat=index, bpm=120, running=False)
+            for index, seconds in enumerate(
+                [Fraction(0), Fraction(1, 4_000_000_007), Fraction(1, 4_000_000_003)]
+            )
+        ]
+    )
+    generators.set_beat_clock(tempo_map.model_dump_json())
+    engine = _native.LiveRuntime([native_oscillator_runtime(generators)], 1, 64, 1)
+    assert engine.active_slots(0) == [False]
 
 
 def test_native_live_runtime_owns_sources_queue_scratch_and_snapshot(

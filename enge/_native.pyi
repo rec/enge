@@ -244,6 +244,20 @@ class LiveRuntime:
         max_records: int = 10000,
         direct_gain: float = 1.0,
     ) -> int: ...
+    def add_generated_sample(
+        self,
+        source: str,
+        reference_hz: float | None,
+        routes: np.ndarray,
+        envelope: str,
+        voices: int,
+        batch_capacity: int,
+        filters: tuple[list[int], np.ndarray, np.ndarray],
+        filter_after_amplitude: bool,
+        *,
+        max_records: int = 10000,
+        direct_gain: float = 1.0,
+    ) -> int: ...
     def submit(self, source: int, actions: np.ndarray) -> None: ...
     def process_into(
         self, output: np.ndarray, inputs: Sequence[np.ndarray] | None = ...

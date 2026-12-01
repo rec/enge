@@ -1619,7 +1619,7 @@ def prepare(
     if sample_rate <= 0:
         raise EngineError("Effect sample rate must be positive")
     if synth.has_stopped_transport(definition):
-        raise EngineError("Stopped-rate transport LFOs require the offline sampler")
+        raise EngineError("Stopped-rate transport LFOs require a sampler")
     authored = definition
     native_graph = _native.PreparedEffectGraph(authored.model_dump_json())
     definition = synth.expand_patch_outputs(authored)

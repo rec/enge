@@ -829,9 +829,7 @@ class ControlRenderer:
             raise EngineError("Control interval must be a positive integer")
         if any(has_stopped_transport(s) for s in settings):
             if not allow_stopped_transport:
-                raise EngineError(
-                    "Stopped-rate transport LFOs require the offline sampler"
-                )
+                raise EngineError("Stopped-rate transport LFOs require a sampler")
             if tempo_map is None:
                 raise EngineError(
                     "Stopped-rate transport LFOs require a host tempo map"
@@ -2847,7 +2845,7 @@ def validate_generators(
     if any(isinstance(g, EnveLFOReference) for g in settings.envelfos.values()):
         raise EngineError("Library Envelfo uses must be materialized before rendering")
     if has_stopped_transport(settings) and not allow_stopped_transport:
-        raise EngineError("Stopped-rate transport LFOs require the offline sampler")
+        raise EngineError("Stopped-rate transport LFOs require a sampler")
     if any(
         g.scope != "voice"
         for g in settings.envelfos.values()

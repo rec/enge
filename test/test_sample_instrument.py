@@ -227,23 +227,28 @@ def test_continuous_source_window_keeps_the_authored_loop(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.parametrize(
+    ("shape", "fallback"), [("triangle", 3), ("square", 0), ("square", (1 << 63) - 1)]
+)
 def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
-    backend: Literal["numpy", "native"], tmp_path: Path
+    backend: Literal["numpy", "native"], tmp_path: Path, shape: str, fallback: int
 ) -> None:
     rate = 48000
-    onset_frame = 3000
+    onsets = [(0, "first"), (3000, "second"), (8000, "playing")]
+    delay = 600
     raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["body"]["slots"][0]["playback"]["start_delay_seconds"] = delay / rate
     raw["body"]["slots"][0].update(
         envelfos={
             "tremolo": {
                 "kind": "lfo",
-                "shape": "triangle",
+                "shape": shape,
                 "clock": "beats",
                 "position_driver": "transport",
                 "reset": "transport",
                 "rate": "1/2",
                 "phase": "1/8",
-                "stopped_rate_hz": 3,
+                "stopped_rate_hz": fallback,
             }
         },
         bindings=[{"kind": "envelfo", "name": "tremolo", "reference": "tremolo"}],
@@ -281,7 +286,7 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         document.body,
         [
             onset(frame, name, pitch=440).model_copy(update={"controls": {}})
-            for frame, name in [(0, "first"), (onset_frame, "second")]
+            for frame, name in onsets
         ],
         seed=0,
     ).actions
@@ -294,12 +299,13 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
             ),
             TempoPoint(at_seconds=Fraction(3, 8), beat=8, bpm=120, running=False),
             TempoPoint(at_seconds=Fraction(1, 2), beat=8, bpm=120),
-            TempoPoint(at_seconds=Fraction(5, 8), beat=Fraction(1, 4), bpm=120),
+            TempoPoint(at_seconds=Fraction(5, 8), beat=Fraction(1, 4), bpm=90),
+            TempoPoint(at_seconds=Fraction(3, 4), beat=Fraction(7, 16), bpm=150),
         ]
     )
     with pytest.raises(EngineError, match="require a host tempo map"):
         sample_instrument.OfflineSampler(prepared, backend)
-    with pytest.raises(EngineError, match="require the offline sampler"):
+    with pytest.raises(EngineError, match="require a host tempo map"):
         sample_instrument.PersistentSampler(prepared)
 
     split = 21000
@@ -320,39 +326,78 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         wrong_host.restore(snapshot)
     assert wrong_host.frame == 0
 
-    seconds = np.arange(rate) / rate
-    beat = np.where(
-        seconds < 1 / 4,
-        5 / 4 + 2 * (seconds - 1 / 8),
-        np.where(
-            seconds < 5 / 8, 8 + 2 * (seconds - 1 / 2), 1 / 4 + 2 * (seconds - 5 / 8)
-        ),
+    frames = np.arange(rate)
+    # Integer phase numerators keep square transitions exact at the duty boundary.
+    phase_scale = 4 * rate
+    song_phase = np.select(
+        [frames < rate // 4, frames < 5 * rate // 8, frames < 3 * rate // 4],
+        [
+            5 * rate // 2 + 4 * (frames - rate // 8),
+            16 * rate + 4 * (frames - rate // 2),
+            rate // 2 + 3 * (frames - 5 * rate // 8),
+        ],
+        7 * rate // 8 + 5 * (frames - 3 * rate // 4),
     )
-    playing = ((seconds >= 1 / 8) & (seconds < 1 / 4)) | (seconds >= 1 / 2)
-    stopped = np.minimum(seconds, 1 / 8) + np.clip(seconds - 1 / 4, 0, 1 / 4)
-    phases = [
-        (1 / 8 + np.where(playing, beat / 2, 3 * (stopped - frame / rate))) % 1
-        for frame in (0, onset_frame)
-    ]
-    gain = (
-        1
-        - 2 * abs(phases[0] - 0.5)
-        + np.where(np.arange(rate) >= onset_frame, 1 - 2 * abs(phases[1] - 0.5), 0)
-    )
+    playing = ((frames >= rate // 8) & (frames < rate // 4)) | (frames >= rate // 2)
+    stopped = np.minimum(frames, rate // 8) + np.clip(frames - rate // 4, 0, rate // 4)
+    gain = np.zeros(rate)
+    stopped_increment = 4 * (fallback % rate)
+    for onset_frame, _ in onsets:
+        frame = onset_frame + delay
+        phase = (
+            rate // 2
+            + np.where(
+                playing, song_phase, stopped_increment * (stopped - stopped[frame])
+            )
+        ) % phase_scale
+        wave = (
+            phase < phase_scale // 2
+            if shape == "square"
+            else 1 - 2 * abs(phase / phase_scale - 0.5)
+        )
+        gain += np.where(frames >= frame, wave, 0)
+    expected = gain[:, None] * np.array([0.125, 0.09375])
     check_audio(
         tmp_path / "stopped-rate-transport.wav",
         np.concatenate([first, second]),
-        gain[:, None] * np.array([0.125, 0.09375]),
+        expected,
     )
+
+    if backend == "native":
+        engine = live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared, tempo_map=tempo)},
+            rate,
+        )
+        audio = np.empty_like(expected)
+        engine.advance_into({"sample": actions}, [], 0, split, audio[:split])
+        live_snapshot = engine.snapshot()
+        engine.advance_into({"sample": []}, [], split, rate, audio[split:])
+        check_audio(tmp_path / "live-stopped-rate-transport.wav", audio, expected)
+        wrong_live_host = live.NativeLiveEngine(
+            {
+                "sample": sample_instrument.PersistentSampler(
+                    prepared, tempo_map=different
+                )
+            },
+            rate,
+        )
+        with pytest.raises(ValueError, match="different live sample source"):
+            wrong_live_host.restore(live_snapshot)
+        assert wrong_live_host.frame == 0
+        engine.restore(live_snapshot)
+        replay = np.empty_like(audio[split:])
+        engine.advance_into({"sample": []}, [], split, split + 773, replay[:773])
+        engine.advance_into({"sample": []}, [], split + 773, rate, replay[773:])
+        np.testing.assert_array_equal(replay, audio[split:])
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
 @pytest.mark.parametrize("has_file", [False, True])
-def test_offline_sampler_renders_delayed_sine_and_silent_choke(
+def test_sampler_renders_delayed_sine_and_silent_choke(
     backend: Literal["numpy", "native"], has_file: bool, tmp_path: Path
 ) -> None:
     rate = 48000
-    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw = sample_score(frames=rate, native_rate=rate // 2).model_dump(mode="json")
     file_slot = raw["body"]["slots"][0]
     file_slot.update(
         mapping={"lowest_key": 60, "highest_key": 60, "pitch_tracking": False},
@@ -401,10 +446,6 @@ def test_offline_sampler_renders_delayed_sine_and_silent_choke(
     definition = sample_instrument.prepare(
         document, {"asset": decoded} if has_file else {}
     )
-    with pytest.raises(
-        EngineError, match="Generated sampler sources require the offline sampler"
-    ):
-        sample_instrument.PersistentSampler(definition)
     events: list[PerformanceEvent] = [
         Trigger(tick=0, ordinal=0, part="main", trigger_id="file", key=60),
         Trigger(
@@ -413,7 +454,7 @@ def test_offline_sampler_renders_delayed_sine_and_silent_choke(
         Trigger(tick=512, ordinal=0, part="main", trigger_id="mute", key=62),
         Release(tick=600, ordinal=0, part="main", trigger_id="mute"),
         Trigger(
-            tick=700, ordinal=0, part="main", trigger_id="second", key=69, pitch_hz=550
+            tick=700, ordinal=0, part="main", trigger_id="second", key=69, pitch_hz=330
         ),
         Release(tick=900, ordinal=0, part="main", trigger_id="second"),
     ]
@@ -442,15 +483,62 @@ def test_offline_sampler_renders_delayed_sine_and_silent_choke(
     expected = np.zeros((rate, 2))
     if has_file:
         expected[:, 0] = 0.125
-    for onset_frame, release_frame in [(104, 512), (704, 900)]:
+    for onset_frame, release_frame, pitch in [(104, 512, 1100), (704, 900, 660)]:
         frames = np.arange(onset_frame, release_frame + 10)
         level = np.minimum(1, (release_frame + 10 - frames) / 10)
         expected[frames, 1] = (
-            0.25 * level * np.cos(2 * pi * (frames - onset_frame) * 1100 / rate)
+            0.25 * level * np.cos(2 * pi * (frames - onset_frame) * pitch / rate)
         )
     check_audio(
         tmp_path / "generated-and-file.wav", np.concatenate([first, replay]), expected
     )
+    if backend == "native":
+        persistent = sample_instrument.PersistentSampler(definition, voices=2)
+        np.testing.assert_array_equal(
+            persistent.advance([a for a in actions if a.tick < split], 0, split), first
+        )
+        output = np.empty_like(expected)
+        # Restore once during the onset delay and again mid-oscillation.
+        state = None
+        for start, end in pairwise((0, 102, split, 801, rate)):
+            engine = live.NativeLiveEngine(
+                {"sample": sample_instrument.PersistentSampler(definition, voices=2)},
+                rate,
+            )
+            if state is not None:
+                engine.restore(state)
+            engine.advance_into(
+                {"sample": [a for a in actions if start <= a.tick < end]},
+                [],
+                start,
+                end,
+                output[start:end],
+            )
+            state = engine.snapshot()
+            if end == split and has_file:
+                changed = document.model_dump(mode="json")
+                changed["body"]["slots"][1]["source"]["phase_cycles"] = 0.125
+                other = live.NativeLiveEngine(
+                    {
+                        "sample": sample_instrument.PersistentSampler(
+                            sample_instrument.prepare(
+                                instrument.SampleInstrumentScore.model_validate(
+                                    changed
+                                ),
+                                {"asset": decoded},
+                            ),
+                            voices=2,
+                        ),
+                    },
+                    rate,
+                )
+                with pytest.raises(ValueError, match="different live sample source"):
+                    other.restore(state)
+                assert other.frame == 0
+        np.testing.assert_allclose(
+            output, np.concatenate([first, tail]), rtol=0, atol=2e-12
+        )
+        check_audio(tmp_path / "live-generated-and-file.wav", output, expected)
 
 
 def test_generated_sine_shares_sample_voice_processing_with_file(

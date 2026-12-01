@@ -151,12 +151,9 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         np.concatenate([first, *later]), whole, rtol=0, atol=2e-12
     )
 
-    if generated:
-        with pytest.raises(EngineError, match="Generated sampler sources require"):
-            sample_instrument.PersistentSampler(prepared)
-    elif backend == "native":
+    if backend == "native":
         dry = np.zeros_like(expected)
-        dry[:8, 2] = 0.125
+        dry[:file_frames, 2] = 0.125
         check_native_bus_returns(prepared, trace.actions, expected, dry, tmp_path)
 
 
@@ -256,7 +253,9 @@ def check_native_bus_returns(
 
     engine = owner(master)
     output = np.empty_like(expected)
-    engine.advance_into({"sample": actions}, [], 0, 32, output[:32])
+    engine.advance_into(
+        {"sample": [a for a in actions if a.tick < 32]}, [], 0, 32, output[:32]
+    )
     snapshot = engine.snapshot()
     metadata = snapshot.source_states["sample"]
     assert isinstance(metadata, sample_instrument.PersistentSamplerSnapshot)
@@ -279,5 +278,11 @@ def check_native_bus_returns(
     engine.restore(snapshot)
     for start in range(32, len(output), 127):
         end = min(start + 127, len(output))
-        engine.advance_into({"sample": []}, [], start, end, output[start:end])
+        engine.advance_into(
+            {"sample": [a for a in actions if start <= a.tick < end]},
+            [],
+            start,
+            end,
+            output[start:end],
+        )
     check_audio(tmp_path / "native-live-sample-buses.wav", output, expected)

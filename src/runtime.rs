@@ -24,7 +24,7 @@ use ufor::samples::processing::FilterBoundary;
 use ufor::synth_pitch;
 
 use generators::GeneratorBank;
-use patch_host::PatchHost;
+use patch_host::{PatchHost, StoppedClock};
 
 pub(crate) mod controls;
 pub(crate) mod generators;
@@ -60,6 +60,7 @@ struct LfoDefinition {
     authored_center: f64,
     authored_depth: f64,
     has_markers: bool,
+    stopped_transport: Option<ufor::envelfo::Lfo>,
 }
 
 #[derive(Clone)]
@@ -228,6 +229,7 @@ pub struct SynthRuntimeSnapshot {
     patch_stage_starts: Vec<PatchStageStartConnection>,
     envelfo_keys: Vec<u64>,
     beat_points: Vec<BeatPoint>,
+    stopped_clock: Option<StoppedClock>,
     staged_envelfos: Vec<StagedEnvelfoDefinition>,
     staged_owners: Vec<usize>,
     staged_connections: Vec<StagedConnection>,
@@ -759,6 +761,7 @@ impl SynthRuntime {
             patch_stage_starts: self.generators.patch_stage_starts.clone(),
             envelfo_keys: self.generators.envelfo_keys.clone(),
             beat_points: self.generators.beat_points.clone(),
+            stopped_clock: self.generators.stopped_clock.clone(),
             staged_envelfos: self.generators.staged_envelfos.clone(),
             staged_owners: self.generators.staged_owners.clone(),
             staged_connections: self.generators.staged_connections.clone(),
@@ -814,6 +817,9 @@ impl SynthRuntime {
         self.generators
             .envelfo_keys
             .clone_from(&snapshot.envelfo_keys);
+        self.generators
+            .stopped_clock
+            .clone_from(&snapshot.stopped_clock);
         self.graph_phases.clone_from(&snapshot.graph_phases);
         self.graph_errors.clone_from(&snapshot.graph_errors);
         self.graph_outputs.clone_from(&snapshot.graph_outputs);

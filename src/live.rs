@@ -17,12 +17,16 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::f64::consts::TAU;
+use ufor::envelfo::Waveform;
 use ufor::modulation::math::Mapping;
+use ufor::oscillator::{advance_phase, sample_at_angle};
 use ufor::samples::crossfade::weight_at_position;
 use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains};
+use ufor::samples::source::GeneratedSource;
 use ufor::samples::window::SourceWindow;
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
@@ -56,6 +60,54 @@ enum SourceRuntime {
 }
 
 #[derive(Clone)]
+struct FileSignal {
+    buffer: SampleBuffer,
+    initial_cursor: Box<Cursor>,
+    end_hold_release_time_constant_seconds: Option<f64>,
+    repeat_span_frames: Option<i64>,
+    cursors: Vec<Cursor>,
+}
+
+#[derive(Clone)]
+enum SampleSignal {
+    File(FileSignal),
+    Sine {
+        reference_hz: f64,
+        initial_phase: f64,
+        phases: Vec<(f64, f64)>,
+    },
+    Silence,
+}
+
+impl SampleSignal {
+    fn same_definition(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => {
+                a.initial_cursor == b.initial_cursor
+                    && a.end_hold_release_time_constant_seconds
+                        == b.end_hold_release_time_constant_seconds
+                    && a.repeat_span_frames == b.repeat_span_frames
+                    && a.buffer.audio.as_ref() == b.buffer.audio.as_ref()
+            }
+            (
+                Self::Sine {
+                    reference_hz: a_hz,
+                    initial_phase: a_phase,
+                    ..
+                },
+                Self::Sine {
+                    reference_hz: b_hz,
+                    initial_phase: b_phase,
+                    ..
+                },
+            ) => a_hz == b_hz && a_phase == b_phase,
+            (Self::Silence, Self::Silence) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct SampleRuntime {
     direct_gain: f64,
     controls: ControlBank,
@@ -74,16 +126,14 @@ struct SampleRuntime {
     parameter_partials: Vec<f64>,
     filters: Vec<FilterBank>,
     filter_after_amplitude: bool,
-    buffer: SampleBuffer,
-    initial_cursor: Cursor,
+    signal: SampleSignal,
+    rate: f64,
     routes: Array2<f64>,
     spatial: Option<SampleSpatial>,
     amplitude: Amplitude,
     amplitude_states: Vec<AmplitudeState>,
     minimum_hold_frames: f64,
-    end_hold_release_time_constant_seconds: Option<f64>,
-    repeat_span_frames: Option<i64>,
-    cursors: Vec<Cursor>,
+    // Onset ratios for generated slots, scaled by the asset rate for file slots.
     steps: Vec<f64>,
     gains: Vec<f64>,
     active: Vec<bool>,
@@ -439,86 +489,75 @@ impl LiveRuntime {
         max_records: usize,
         direct_gain: f64,
     ) -> PyResult<usize> {
-        let mut cursor = traversal.start();
-        let rate = cursor.rate();
-        if self.frame != 0
-            || voices == 0
-            || batch_capacity == 0
-            || rate != self.rate
-            || routes.shape() != [traversal.buffer.audio.ncols(), self.channels]
-            || routes.as_array().iter().any(|v| !v.is_finite())
-            || !minimum_hold_frames.is_finite()
-            || minimum_hold_frames < 0.0
-            || !direct_gain.is_finite()
-            || direct_gain < 0.0
-        {
+        let cursor = traversal.start();
+        if cursor.rate() != self.rate {
             return Err(PyValueError::new_err("Invalid live sample source"));
         }
-        let buffer = traversal.buffer.clone();
-        if traversal.end_hold_release_time_constant_seconds.is_none() {
-            cursor.settle(0);
-        }
-        if cursor.state().exhausted.is_some() {
-            return Err(PyValueError::new_err("Live sample starts exhausted"));
-        }
-        let source_channels = buffer.audio.ncols();
-        let filters = FilterBank::new(Some(filters), rate, 1, source_channels)?;
-        let amplitude = preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0);
-        let amplitude_states = (0..voices)
-            .map(|_| amplitude.start())
-            .collect::<NativeResult<_>>()?;
-        let runtime = SampleRuntime {
-            direct_gain,
-            controls: ControlBank::new(Vec::new(), Vec::new(), voices, 0),
-            route_maps: vec![Vec::new(); 5],
-            route_plan: RoutePlan::default(),
-            generators: None,
-            route_depth_parameters: Vec::new(),
-            route_depth_scales: Vec::new(),
-            generator_active: vec![false; voices],
-            crossfades: Vec::new(),
-            filter_routes: Vec::new(),
-            equalizer_routes: Vec::new(),
-            parameters: vec![
-                1.0, 0.0, 1e300, 0.0, -120000.0, 120000.0, 1.0, 0.0, 1e300, 0.0, -120000.0,
-                120000.0,
-            ],
-            parameter_partials: Vec::new(),
-            filters: vec![filters; voices],
-            filter_after_amplitude,
-            buffer,
-            initial_cursor: cursor,
-            routes: routes.as_array().to_owned(),
-            spatial: None,
-            amplitude,
-            amplitude_states,
-            minimum_hold_frames,
+        let signal = SampleSignal::File(FileSignal {
+            buffer: traversal.buffer.clone(),
+            initial_cursor: Box::new(cursor),
             end_hold_release_time_constant_seconds: traversal
                 .end_hold_release_time_constant_seconds,
             repeat_span_frames: traversal.repeat_span_frames,
-            cursors: vec![cursor; voices],
-            steps: vec![1.0; voices],
-            gains: vec![0.0; voices],
-            active: vec![false; voices],
-            ages: vec![0; voices],
-            delays: vec![0; voices],
-            release_frames: vec![None; voices],
-            fade_starts: vec![None; voices],
-            fade_frames: vec![1.0; voices],
-            fade_gains: vec![1.0; voices],
-            source_values: vec![0.0; source_channels],
-            frame: 0,
-        };
-        let (producer, consumer) = RingBuffer::new(batch_capacity);
-        self.sources.push(Source {
-            runtime: SourceRuntime::Sample(Box::new(runtime)),
-            producer,
-            consumer,
-            action_scratch: vec![0.0; self.action_capacity * 6],
-            action_count: 0,
-            sends: Vec::new(),
+            cursors: Vec::new(),
         });
-        Ok(self.sources.len() - 1)
+        self.add_sampler_slot(
+            signal,
+            routes,
+            envelope,
+            minimum_hold_frames,
+            voices,
+            batch_capacity,
+            filters,
+            filter_after_amplitude,
+            max_records,
+            direct_gain,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0))]
+    fn add_generated_sample(
+        &mut self,
+        source: &str,
+        reference_hz: Option<f64>,
+        routes: PyReadonlyArray2<'_, f64>,
+        envelope: String,
+        voices: usize,
+        batch_capacity: usize,
+        filters: Inputs<'_>,
+        filter_after_amplitude: bool,
+        max_records: usize,
+        direct_gain: f64,
+    ) -> PyResult<usize> {
+        let source = serde_json::from_str(source)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let signal = match source {
+            GeneratedSource::Sine { phase_cycles } => {
+                let reference_hz = reference_hz
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .ok_or_else(|| PyValueError::new_err("Invalid live sine reference pitch"))?;
+                let initial_phase = (phase_cycles * self.rate).rem_euclid(self.rate);
+                SampleSignal::Sine {
+                    reference_hz,
+                    initial_phase,
+                    phases: Vec::new(),
+                }
+            }
+            GeneratedSource::Silence {} => SampleSignal::Silence,
+        };
+        self.add_sampler_slot(
+            signal,
+            routes,
+            envelope,
+            0.0,
+            voices,
+            batch_capacity,
+            filters,
+            filter_after_amplitude,
+            max_records,
+            direct_gain,
+        )
     }
 
     fn submit(&mut self, source: usize, actions: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
@@ -980,6 +1019,109 @@ impl LiveRuntime {
 }
 
 impl LiveRuntime {
+    #[allow(clippy::too_many_arguments)]
+    fn add_sampler_slot(
+        &mut self,
+        mut signal: SampleSignal,
+        routes: PyReadonlyArray2<'_, f64>,
+        envelope: String,
+        minimum_hold_frames: f64,
+        voices: usize,
+        batch_capacity: usize,
+        filters: Inputs<'_>,
+        filter_after_amplitude: bool,
+        max_records: usize,
+        direct_gain: f64,
+    ) -> PyResult<usize> {
+        let source_channels = match &signal {
+            SampleSignal::File(file) => file.buffer.audio.ncols(),
+            _ => 1,
+        };
+        if self.frame != 0
+            || voices == 0
+            || batch_capacity == 0
+            || routes.shape() != [source_channels, self.channels]
+            || routes.as_array().iter().any(|v| !v.is_finite())
+            || !minimum_hold_frames.is_finite()
+            || minimum_hold_frames < 0.0
+            || !direct_gain.is_finite()
+            || direct_gain < 0.0
+        {
+            return Err(PyValueError::new_err("Invalid live sample source"));
+        }
+        if let SampleSignal::File(file) = &mut signal {
+            if file.end_hold_release_time_constant_seconds.is_none() {
+                file.initial_cursor.settle(0);
+            }
+            if file.initial_cursor.state().exhausted.is_some() {
+                return Err(PyValueError::new_err("Live sample starts exhausted"));
+            }
+        }
+        let rate = self.rate;
+        let filters = FilterBank::new(Some(filters), rate, 1, source_channels)?;
+        let amplitude = preparation::amplitudes(vec![envelope], rate, max_records)?.remove(0);
+        let amplitude_states = (0..voices)
+            .map(|_| amplitude.start())
+            .collect::<NativeResult<_>>()?;
+        match &mut signal {
+            SampleSignal::File(file) => file.cursors.resize(voices, *file.initial_cursor),
+            SampleSignal::Sine {
+                initial_phase,
+                phases,
+                ..
+            } => phases.resize(voices, (*initial_phase, 0.0)),
+            SampleSignal::Silence => {}
+        }
+        let runtime = SampleRuntime {
+            direct_gain,
+            controls: ControlBank::new(Vec::new(), Vec::new(), voices, 0),
+            route_maps: vec![Vec::new(); 5],
+            route_plan: RoutePlan::default(),
+            generators: None,
+            route_depth_parameters: Vec::new(),
+            route_depth_scales: Vec::new(),
+            generator_active: vec![false; voices],
+            crossfades: Vec::new(),
+            filter_routes: Vec::new(),
+            equalizer_routes: Vec::new(),
+            parameters: vec![
+                1.0, 0.0, 1e300, 0.0, -120000.0, 120000.0, 1.0, 0.0, 1e300, 0.0, -120000.0,
+                120000.0,
+            ],
+            parameter_partials: Vec::new(),
+            filters: vec![filters; voices],
+            filter_after_amplitude,
+            signal,
+            rate,
+            routes: routes.as_array().to_owned(),
+            spatial: None,
+            amplitude,
+            amplitude_states,
+            minimum_hold_frames,
+            steps: vec![1.0; voices],
+            gains: vec![0.0; voices],
+            active: vec![false; voices],
+            ages: vec![0; voices],
+            delays: vec![0; voices],
+            release_frames: vec![None; voices],
+            fade_starts: vec![None; voices],
+            fade_frames: vec![1.0; voices],
+            fade_gains: vec![1.0; voices],
+            source_values: vec![0.0; source_channels],
+            frame: 0,
+        };
+        let (producer, consumer) = RingBuffer::new(batch_capacity);
+        self.sources.push(Source {
+            runtime: SourceRuntime::Sample(Box::new(runtime)),
+            producer,
+            consumer,
+            action_scratch: vec![0.0; self.action_capacity * 6],
+            action_count: 0,
+            sends: Vec::new(),
+        });
+        Ok(self.sources.len() - 1)
+    }
+
     fn process(&mut self, frames: usize) -> NativeResult<()> {
         let output_channels = self.output_scratch.ncols();
         for value in self
@@ -1204,7 +1346,9 @@ impl SourceRuntime {
                 if runtime.routes != state.routes
                     || runtime.direct_gain != state.direct_gain
                     || runtime.spatial != state.spatial
-                    || runtime.initial_cursor != state.initial_cursor
+                    || runtime.rate != state.rate
+                    || runtime.active.len() != state.active.len()
+                    || !runtime.signal.same_definition(&state.signal)
                     || runtime.controls.control_definitions != state.controls.control_definitions
                     || runtime.controls.context_kinds.len() != state.controls.context_kinds.len()
                     || runtime.route_maps != state.route_maps
@@ -1227,10 +1371,6 @@ impl SourceRuntime {
                         .all(|(a, b)| a.same_definition(b))
                     || runtime.amplitude != state.amplitude
                     || runtime.minimum_hold_frames != state.minimum_hold_frames
-                    || runtime.end_hold_release_time_constant_seconds
-                        != state.end_hold_release_time_constant_seconds
-                    || runtime.cursors.len() != state.cursors.len()
-                    || runtime.buffer.audio.as_ref() != state.buffer.audio.as_ref()
                 {
                     return Err(PyValueError::new_err(
                         "Snapshot belongs to a different live sample source",
@@ -1390,27 +1530,37 @@ impl SampleRuntime {
                     self.active[voice] = false;
                     continue;
                 }
-                if let Some(release_frame) = self.release_frames[voice] {
-                    if age >= release_frame.ceil() && !self.cursors[voice].state().released {
-                        self.cursors[voice].release();
-                    }
-                }
                 let source_frame = i64::try_from(frame)
                     .map_err(|_| NativeError::Message("Live sample frame overflow"))?;
-                self.cursors[voice].settle(source_frame);
-                if self.cursors[voice].state().exhausted.is_some() {
-                    self.active[voice] = false;
-                    continue;
-                }
+                let terminal_release = if let SampleSignal::File(file) = &mut self.signal {
+                    let cursor = &mut file.cursors[voice];
+                    if let Some(release_frame) = self.release_frames[voice] {
+                        if age >= release_frame.ceil() && !cursor.state().released {
+                            cursor.release();
+                        }
+                    }
+                    cursor.settle(source_frame);
+                    if cursor.state().exhausted.is_some() {
+                        self.active[voice] = false;
+                        continue;
+                    }
+                    if cursor.state().terminal_at == Some(source_frame) {
+                        Some(
+                            file.end_hold_release_time_constant_seconds
+                                .expect("held-end cursor has a prepared release time constant"),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.amplitude.settle(
                     &mut self.amplitude_states[voice],
                     self.release_frames[voice].map(frame_time).transpose()?,
                     self.ages[voice],
                 )?;
-                if self.cursors[voice].state().terminal_at == Some(source_frame) {
-                    let time_constant = self
-                        .end_hold_release_time_constant_seconds
-                        .expect("held-end cursor has a prepared release time constant");
+                if let Some(time_constant) = terminal_release {
                     self.amplitude.choke_release(
                         &mut self.amplitude_states[voice],
                         self.ages[voice],
@@ -1418,7 +1568,9 @@ impl SampleRuntime {
                     )?;
                     self.release_frames[voice] =
                         Some(self.release_frames[voice].map_or(age, |previous| previous.min(age)));
-                    self.cursors[voice].release();
+                    if let SampleSignal::File(file) = &mut self.signal {
+                        file.cursors[voice].release();
+                    }
                 }
                 let value = self
                     .amplitude
@@ -1450,25 +1602,52 @@ impl SampleRuntime {
                     self.parameter(voice, 3, frame)?,
                 )
                 .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
-                let cursor = &mut self.cursors[voice];
-                // Reject unsupported steps without constructing a cursor error on the heap.
-                if cursor.state().plays_remaining > 0
-                    && self
-                        .repeat_span_frames
-                        .is_some_and(|span| step / cursor.rate() > span as f64)
-                {
-                    return Err(NativeError::Message(
-                        "One output tick cannot advance farther than the explicit repeat span",
-                    ));
-                }
-                let end_gain = cursor.end_gain(source_frame, step);
-                let Some(read) = cursor.read_plan(source_frame) else {
-                    self.active[voice] = false;
-                    continue;
+                let end_gain = match &mut self.signal {
+                    SampleSignal::File(file) => {
+                        let cursor = &mut file.cursors[voice];
+                        // Reject unsupported steps without constructing a cursor error on the heap.
+                        if cursor.state().plays_remaining > 0
+                            && file
+                                .repeat_span_frames
+                                .is_some_and(|span| step / cursor.rate() > span as f64)
+                        {
+                            return Err(NativeError::Message(
+                                "One output tick cannot advance farther than the explicit repeat span",
+                            ));
+                        }
+                        let end_gain = cursor.end_gain(source_frame, step);
+                        let Some(read) = cursor.read_plan(source_frame) else {
+                            self.active[voice] = false;
+                            continue;
+                        };
+                        for (channel, value) in self.source_values.iter_mut().enumerate() {
+                            *value =
+                                read.sample(|index| file.buffer.audio[[index as usize, channel]]);
+                        }
+                        end_gain
+                    }
+                    SampleSignal::Sine {
+                        reference_hz,
+                        phases,
+                        ..
+                    } => {
+                        let frequency = step * *reference_hz;
+                        if !frequency.is_finite() || frequency <= 0.0 {
+                            return Err(NativeError::Message(
+                                "Generated sine frequencies must be positive and finite",
+                            ));
+                        }
+                        let (phase, error) = phases[voice];
+                        self.source_values[0] =
+                            sample_at_angle(Waveform::Sine, TAU * (phase / self.rate), 0.5);
+                        phases[voice] = advance_phase(phase, error, frequency, self.rate);
+                        1.0
+                    }
+                    SampleSignal::Silence => {
+                        self.source_values[0] = 0.0;
+                        1.0
+                    }
                 };
-                for (channel, value) in self.source_values.iter_mut().enumerate() {
-                    *value = read.sample(|index| self.buffer.audio[[index as usize, channel]]);
-                }
                 let amplitude = level * self.gains[voice];
                 if self.filter_after_amplitude {
                     for value in &mut self.source_values {
@@ -1548,9 +1727,11 @@ impl SampleRuntime {
                     let pan_gain = spatial_gains.map_or(1.0, |gains| gains[channel - first]);
                     output[[offset, channel]] += (mixed * output_gain) * pan_gain;
                 }
-                self.cursors[voice]
-                    .advance(step, source_frame + 1)
-                    .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
+                if let SampleSignal::File(file) = &mut self.signal {
+                    file.cursors[voice]
+                        .advance(step, source_frame + 1)
+                        .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
+                }
                 self.ages[voice] += 1;
             }
             for (running, active) in self.generator_active.iter_mut().zip(&self.active) {
@@ -1613,21 +1794,34 @@ impl SampleRuntime {
                 }
                 self.active[voice] = true;
                 self.generator_active[voice] = false;
-                self.cursors[voice] = self.initial_cursor;
                 let offset = action[5];
                 if !offset.is_finite() || offset.fract() != 0.0 || offset.abs() > 9007199254740992.0
                 {
                     return Err(NativeError::Message("Invalid live sample offset"));
                 }
-                if self.repeat_span_frames.is_some() && offset != 0.0 {
-                    return Err(NativeError::Message(
-                        "An explicit repeat span requires no onset offsets",
-                    ));
+                match &mut self.signal {
+                    SampleSignal::File(file) => {
+                        if file.repeat_span_frames.is_some() && offset != 0.0 {
+                            return Err(NativeError::Message(
+                                "An explicit repeat span requires no onset offsets",
+                            ));
+                        }
+                        let cursor = &mut file.cursors[voice];
+                        *cursor = *file.initial_cursor;
+                        self.active[voice] = cursor
+                            .offset_start(offset as i64, frame as i64)
+                            .map_err(|_| NativeError::Message("Live sample offset overflow"))?;
+                    }
+                    _ if offset != 0.0 => {
+                        return Err(NativeError::Message("Generated sources do not use offsets"));
+                    }
+                    SampleSignal::Sine {
+                        initial_phase,
+                        phases,
+                        ..
+                    } => phases[voice] = (*initial_phase, 0.0),
+                    SampleSignal::Silence => {}
                 }
-                let cursor = &mut self.cursors[voice];
-                self.active[voice] = cursor
-                    .offset_start(offset as i64, frame as i64)
-                    .map_err(|_| NativeError::Message("Live sample offset overflow"))?;
                 self.steps[voice] = action[3];
                 self.gains[voice] = action[4];
                 self.ages[voice] = 0;
@@ -1640,6 +1834,11 @@ impl SampleRuntime {
                 self.fade_gains[voice] = 1.0;
             }
             18 => {
+                let SampleSignal::File(file) = &mut self.signal else {
+                    return Err(NativeError::Message(
+                        "Generated sources do not use source windows",
+                    ));
+                };
                 let [start, end] = [action[3], action[4]];
                 if !self.active[voice]
                     || self.ages[voice] != 0
@@ -1650,7 +1849,7 @@ impl SampleRuntime {
                 {
                     return Err(NativeError::Message("Invalid live sample source window"));
                 }
-                self.cursors[voice] = self.cursors[voice]
+                file.cursors[voice] = file.cursors[voice]
                     .with_source_window(SourceWindow {
                         start_frame: start as i64,
                         end_frame: end as i64,

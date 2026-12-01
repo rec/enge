@@ -164,11 +164,10 @@ Decoded NumPy audio is shared across slots and instances. Each `PreparedSample`
 lazily retains one Rust-owned audio copy, reused by its voices and restored
 cursors across calls and engine instances.
 
-Both offline backends also render generated mono sine and silence slots.
-Supply decoded arrays for file assets only. Sine voices retain oscillator
+Both offline backends and native live render generated mono sine and silence
+slots. Supply decoded arrays for file assets only. Sine voices retain oscillator
 phase in snapshots, and generated slots use the sampler's regular envelope,
-filters, EQ, routing, and note-off and choke actions. Persistent and live
-samplers currently require file slots.
+filters, EQ, routing, and note-off and choke actions.
 
 Finite loop `repeat_count` specifies additional loop traversals, then playback
 continues toward the trimmed sample boundary. Forward, backward, mirror and

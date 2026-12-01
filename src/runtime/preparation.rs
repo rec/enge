@@ -195,6 +195,7 @@ pub(super) fn lfos(
                 authored_center: value.center(),
                 authored_depth: value.depth(),
                 has_markers: !value.markers().is_empty(),
+                stopped_transport: value.stopped_rate_hz().map(|_| value.clone()),
             })
         })
         .collect()
@@ -332,6 +333,11 @@ pub(super) fn staged(
                             (stages::Body::Envelope(body), Vec::new())
                         }
                         Body::Lfo(value) => {
+                            if value.stopped_rate_hz().is_some() {
+                                return Err(invalid(
+                                    "Stages cannot contain stopped-rate transport LFOs",
+                                ));
+                            }
                             let mut body = lfo(value, beat_clock, sample_rate)?;
                             body.center = value.center();
                             body.depth = value.depth();
@@ -378,11 +384,6 @@ pub(super) fn staged(
 }
 
 fn lfo(value: &envelfo::Lfo, beat: bool, sample_rate: f64) -> PyResult<lfo::LFO> {
-    if value.stopped_rate_hz().is_some() {
-        return Err(invalid(
-            "Stopped-rate transport LFOs require the offline sampler",
-        ));
-    }
     let envelfo::Rate::Literal(rate) = value.rate() else {
         return Err(invalid("LFO public parameters must be materialized"));
     };
