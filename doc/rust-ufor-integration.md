@@ -538,6 +538,8 @@ are managed by enge.
 Tap and matrix delays and reverb predelay share uFor's fractional reads and
 fixed-tap retiming. Modulated delays use uFor for the per-channel read distance
 and shared phase advance. Enge owns the delay rings and snapshot transport.
+The frequency shifter uses uFor's paired Hilbert taps and signed phase advance.
+Enge owns the channel histories and dry-path alignment.
 
 The verification scope included:
 
@@ -588,3 +590,7 @@ Shared delay reads and retiming passed 66 focused macOS cases covering
 tap and matrix delays, reverb, modulated delay, and stereo multitap profiles.
 The audit recorded zero heap operations in 2,600 successful and seven
 deliberately failed callbacks.
+The frequency shifter follow-up passed 27 macOS cases, including sideband
+rejection, signed shifts, snapshot replay, and graph latency alignment. The
+audit recorded zero heap operations in 667 successful callbacks and one
+deliberately failed callback.

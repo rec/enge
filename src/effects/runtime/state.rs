@@ -6,6 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use ufor::effects::delay::ReadHead;
+use ufor::effects::frequency_shifter::TAIL_FRAMES;
 
 impl EffectRuntime {
     pub(super) fn export_processors<'py>(
@@ -805,9 +806,9 @@ impl EffectRuntime {
                     shifter.write = field(state, "write")?.extract()?;
                     shifter.phase = field(state, "phase")?.extract()?;
                     shifter.remaining = field(state, "remaining")?.extract()?;
-                    if shifter.write >= 1025
+                    if shifter.write >= shifter.history.nrows()
                         || !(0.0..1.0).contains(&shifter.phase)
-                        || shifter.remaining > 1024
+                        || shifter.remaining > TAIL_FRAMES
                     {
                         return Err(PyValueError::new_err("Invalid frequency shifter clock"));
                     }

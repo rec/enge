@@ -2584,7 +2584,7 @@ impl LiveTapDelay {
 fn intrinsic_latency(kind: u8, parameters: numpy::ndarray::ArrayView1<'_, f64>) -> usize {
     match kind {
         4 => 48,
-        26 => 512,
+        26 => ufor::effects::frequency_shifter::LATENCY,
         19 => parameters[0] as usize,
         22 => parameters[4] as usize,
         _ => 0,
