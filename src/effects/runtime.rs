@@ -4,7 +4,6 @@ mod bitcrusher;
 mod captured_buffer;
 pub(crate) mod controls;
 pub(crate) mod convolution;
-mod dynamics;
 mod follower;
 mod frequency_shifter;
 mod highpass;
@@ -41,6 +40,7 @@ use pyo3::types::PyDict;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::PI;
+use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
 use ufor::modulation::math::{Mapping, add_partial, sum_partials};
 use ufor::samples::processing::FilterBoundary;
@@ -93,7 +93,7 @@ pub(crate) struct EffectRuntime {
     matrices: Vec<Option<RoutingMatrix>>,
     mixers: Vec<Option<Mixer>>,
     crossfader_laws: Vec<Option<bool>>,
-    gates: Vec<Option<dynamics::Gate>>,
+    gates: Vec<Option<GateState>>,
     expansion_gains: Vec<f64>,
     alignment: Vec<Vec<Option<Alignment>>>,
     port_values: Array3<f64>,
@@ -161,7 +161,7 @@ pub(crate) struct EffectSnapshot {
     transients: Vec<Option<transient::Transient>>,
     multibands: Vec<Option<multiband::Multiband>>,
     mixers: Vec<Option<Mixer>>,
-    gates: Vec<Option<dynamics::Gate>>,
+    gates: Vec<Option<GateState>>,
     expansion_gains: Vec<f64>,
     alignment: Vec<Vec<Option<Alignment>>>,
     control_delays: Vec<Vec<Option<ControlDelay>>>,
@@ -831,8 +831,8 @@ impl EffectRuntime {
                 if parameters.ncols() < 7 {
                     return Err(PyValueError::new_err("Missing gate parameters"));
                 }
-                let mut gate = dynamics::Gate::default();
-                gate.process(
+                let mut gate = GateState::default();
+                gate.advance(
                     0.0,
                     [
                         parameters[[node, 0]],
@@ -842,13 +842,16 @@ impl EffectRuntime {
                         parameters[[node, 6]],
                     ],
                     rate,
-                )?;
+                )
+                .map_err(|_| {
+                    NativeError::Message("Invalid gate parameters or hold frame format")
+                })?;
                 gates[node] = Some(gate);
             } else if kinds[node] == 16 {
                 if parameters.ncols() < 6 {
                     return Err(PyValueError::new_err("Missing expander parameters"));
                 }
-                dynamics::expand(
+                dynamics::expand_gain(
                     1.0,
                     0.0,
                     [
@@ -858,12 +861,15 @@ impl EffectRuntime {
                         parameters[[node, 5]],
                     ],
                     rate,
-                )?;
+                )
+                .map_err(|_| NativeError::Message("Invalid expander parameters"))?;
             }
         }
         for (node, parameter, _, maximum) in &controls.definitions.0 {
             if kinds[*node] == 15 && *parameter == 4 {
-                dynamics::hold_frames(*maximum, rate)?;
+                dynamics::gate_hold_frames(*maximum, rate).map_err(|_| {
+                    NativeError::Message("Gate hold cannot use the native frame format")
+                })?;
             }
         }
         for node in 0..nodes {
@@ -1719,19 +1725,25 @@ impl EffectRuntime {
                         .map(|c| self.port_values[[node, 1, c]].abs())
                         .fold(0.0, f64::max);
                     let gain = if self.kinds[node] == 15 {
-                        self.gates[node].as_mut().expect("prepared gate").process(
-                            peak,
-                            [
-                                self.resolved[[node, 0]],
-                                self.resolved[[node, 3]],
-                                self.resolved[[node, 4]],
-                                self.resolved[[node, 5]],
-                                self.resolved[[node, 6]],
-                            ],
-                            rate,
-                        )?
+                        self.gates[node]
+                            .as_mut()
+                            .expect("prepared gate")
+                            .advance(
+                                peak,
+                                [
+                                    self.resolved[[node, 0]],
+                                    self.resolved[[node, 3]],
+                                    self.resolved[[node, 4]],
+                                    self.resolved[[node, 5]],
+                                    self.resolved[[node, 6]],
+                                ],
+                                rate,
+                            )
+                            .map_err(|_| {
+                                NativeError::Message("Invalid gate parameters or hold frame format")
+                            })?
                     } else {
-                        let gain = dynamics::expand(
+                        let gain = dynamics::expand_gain(
                             self.expansion_gains[node],
                             peak,
                             [
@@ -1741,7 +1753,8 @@ impl EffectRuntime {
                                 self.resolved[[node, 5]],
                             ],
                             rate,
-                        )?;
+                        )
+                        .map_err(|_| NativeError::Message("Invalid expander parameters"))?;
                         self.expansion_gains[node] = gain;
                         gain
                     };

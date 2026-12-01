@@ -84,18 +84,10 @@ impl Limiter {
         self.push(self.write, peak);
         self.write = (self.write + 1) % self.history.nrows();
         let peak = self.peaks[self.queue[self.head]];
-        let ceiling = 10_f64.powf(ceiling_db / 20.0);
-        let target = if peak == 0.0 {
-            1.0
-        } else {
-            (ceiling / peak).min(1.0)
-        };
-        let released = if release == 0.0 {
-            1.0
-        } else {
-            self.gain + (1.0 - self.gain) * -(-1.0 / (rate * release)).exp_m1()
-        };
-        self.gain = target.min(released);
+        let (gain, ceiling) =
+            ufor::effects::dynamics::limit_gain(self.gain, peak, ceiling_db, release, rate)
+                .map_err(|_| NativeError::Message("Invalid limiter controls or gain"))?;
+        self.gain = gain;
         for (channel, value) in wet.iter_mut().enumerate() {
             dry[channel] = self.history[[self.write, channel]];
             *value = (dry[channel] * self.gain).clamp(-ceiling, ceiling);

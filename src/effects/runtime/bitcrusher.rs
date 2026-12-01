@@ -42,10 +42,8 @@ impl Bitcrusher {
                 audio.fill(0.0);
                 return Ok(true);
             }
-            let step = 2.0_f64.powi(1 - bits as i32);
-            for (held, value) in self.held.iter_mut().zip(audio.iter()) {
-                *held = ((value.clamp(-1.0, 1.0) / step).round() * step).clamp(-1.0, 1.0 - step);
-            }
+            ufor::effects::bitcrusher::quantize_frame(audio, &mut self.held, bits as i64)
+                .map_err(|_| NativeError::Message("Invalid bitcrusher capture"))?;
             self.remaining = hold as usize;
         }
         audio.copy_from_slice(&self.held);

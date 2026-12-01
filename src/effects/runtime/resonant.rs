@@ -1,9 +1,9 @@
 //! Fixed-tuning input-excited resonance with passive scalar feedback.
 
-use super::highpass::{self, Highpass};
+use super::highpass::Highpass;
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::Array2;
-use std::f64::consts::PI;
+use ufor::effects::resonant_delay;
 
 #[derive(Clone)]
 pub(super) struct ResonantDelay {
@@ -26,34 +26,11 @@ impl ResonantDelay {
         channels: usize,
         state_floor: f64,
     ) -> NativeResult<Self> {
-        if !frequency.is_finite() || frequency <= 0.0 || frequency > rate / 4.0 {
-            return Err(NativeError::Message(
-                "Resonant frequency must be positive and at most quarter-rate",
-            ));
-        }
-        highpass::coefficient(cutoff, rate)?;
-        let omega = 2.0 * PI * frequency / rate;
-        let phase = (omega / 2.0).tan().atan2((PI * cutoff / rate).tan());
-        let period = (2.0 * PI - phase) / omega;
-        if !period.is_finite() || period >= isize::MAX as f64 {
-            return Err(NativeError::Message(
-                "Unrepresentable resonant delay capacity",
-            ));
-        }
-        let frames = (period - 0.5).floor() as usize;
-        let residual = (2.0 * PI - phase) - frames as f64 * omega;
-        let q = (residual / 2.0).tan() / (omega / 2.0).tan();
-        let coefficient = (1.0 - q) / (1.0 + q);
-        if frames == 0
-            || !(0.0..PI).contains(&residual)
-            || residual == 0.0
-            || !(-1.0..1.0).contains(&coefficient)
-            || coefficient == -1.0
-        {
-            return Err(NativeError::Message(
-                "Unrepresentable resonant tuning coefficient",
-            ));
-        }
+        let (frames, coefficient) = resonant_delay::tuning(frequency, cutoff, rate)
+            .map_err(|_| NativeError::Message("Invalid or unrepresentable resonant tuning"))?;
+        let frames = isize::try_from(frames)
+            .map_err(|_| NativeError::Message("Unrepresentable resonant delay capacity"))?
+            as usize;
         Ok(Self {
             history: Array2::zeros((frames, channels)),
             write: 0,
@@ -121,14 +98,11 @@ impl ResonantDelay {
 }
 
 pub(super) fn loss(frequency: f64, decay: f64) -> NativeResult<f64> {
-    if !decay.is_finite() || decay <= 0.0 {
-        return Err(NativeError::Message(
-            "Resonant decay must be finite and positive",
-        ));
-    }
-    let gain = ((-3.0 * 10.0_f64.ln() / frequency) / decay).exp();
-    if !(0.0..1.0).contains(&gain) {
-        return Err(NativeError::Message("Unrepresentable resonant decay"));
-    }
-    Ok(gain)
+    resonant_delay::loss(frequency, decay).map_err(|_| {
+        NativeError::Message(if decay.is_finite() && decay > 0.0 {
+            "Unrepresentable resonant decay"
+        } else {
+            "Resonant decay must be finite and positive"
+        })
+    })
 }

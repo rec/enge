@@ -522,6 +522,12 @@ and periodic Hann window. Enge owns grain capture, buffers, and snapshot state.
 Rust uFor also derives native reverb delay lengths from the sample rate when
 enge prepares the effect graph. Native preparation and playback use uFor's
 damping and feedback coefficient calculation.
+Native effects also use uFor for high-pass and phaser coefficients, resonant
+delay tuning and decay, bitcrusher quantization, compressor knee reduction,
+follower smoothing, and gate, expander, and limiter updates. Enge supplies
+the detector peaks and owns the audio buffers, delay and look-ahead queues,
+and snapshot serialization. The NumPy backend provides a separate reference
+for the native audio regressions.
 
 The verification scope included:
 
@@ -555,3 +561,9 @@ persistent effects. The follow-up restores compilation and strict Clippy with
 the workflow's Rust 1.87 compiler. After rebuilding with the updated uFor pin,
 426 tuning, modulation, Patch, sampler generator, and persistent effect tests
 passed on macOS. Hosted verification of these revisions remains open.
+
+The shared effect kernel migration used the installed macOS allocation-audit
+build across 209 focused cases. The run measured zero callback heap operations
+on successful and failed calls. It exposed a changed resonant decay diagnostic.
+After restoring that diagnostic, all 21 resonant delay cases passed on the
+rebuilt wheel, again with zero callback heap operations.

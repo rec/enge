@@ -2,7 +2,6 @@
 
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::Array2;
-use std::f64::consts::PI;
 
 #[derive(Clone)]
 pub(super) struct Phaser {
@@ -67,26 +66,7 @@ impl Phaser {
 }
 
 pub(super) fn coefficient(center: f64, depth: f64, sweep: f64, rate: f64) -> NativeResult<f64> {
-    if !center.is_finite()
-        || center <= 0.0
-        || !depth.is_finite()
-        || depth < 0.0
-        || !(-1.0..=1.0).contains(&sweep)
-    {
-        return Err(NativeError::Message(
-            "Invalid phaser center, depth or sweep",
-        ));
-    }
-    let exponent = center.log2() + depth * sweep / 1200.0;
-    if !exponent.is_finite() || exponent >= (rate / 2.0).log2() {
-        return Err(NativeError::Message(
-            "Phaser frequency must remain below Nyquist",
-        ));
-    }
-    let g = (PI * exponent.exp2() / rate).tan();
-    let value = (g - 1.0) / (g + 1.0);
-    if !(-1.0..1.0).contains(&value) || value == -1.0 {
-        return Err(NativeError::Message("Unrepresentable phaser coefficient"));
-    }
-    Ok(value)
+    ufor::effects::phaser::coefficient(center, depth, sweep, rate).map_err(|_| {
+        NativeError::Message("Invalid phaser controls or unrepresentable coefficient below Nyquist")
+    })
 }

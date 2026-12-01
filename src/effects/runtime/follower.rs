@@ -31,7 +31,9 @@ pub(super) fn process(
     } else {
         let entry = &mut coefficients.smoothing[usize::from(!increasing)];
         if !entry.is_some_and(|(s, r, _)| s == seconds && r == rate) {
-            *entry = Some((seconds, rate, -(-1.0 / (rate * seconds)).exp_m1()));
+            let weight = ufor::effects::smoothing::coefficient(seconds, rate)
+                .map_err(|_| NativeError::Message("Invalid follower time or sample rate"))?;
+            *entry = Some((seconds, rate, weight));
         }
         *level + (peak - *level) * entry.unwrap().2
     };

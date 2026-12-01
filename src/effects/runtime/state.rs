@@ -1020,11 +1020,11 @@ impl EffectRuntime {
                     let value = value.cast::<PyDict>()?;
                     let gain: f64 = field(value, "gain")?.extract()?;
                     let opened: bool = field(value, "opened")?.extract()?;
-                    let elapsed: usize = field(value, "elapsed")?.extract()?;
-                    if !(0.0..=1.0).contains(&gain) || elapsed > isize::MAX as usize {
+                    let elapsed: i64 = field(value, "elapsed")?.extract()?;
+                    if !(0.0..=1.0).contains(&gain) || elapsed < 0 {
                         return Err(PyValueError::new_err("Invalid gate snapshot"));
                     }
-                    snapshot.gates[node] = Some(super::dynamics::Gate {
+                    snapshot.gates[node] = Some(super::GateState {
                         gain,
                         opened,
                         elapsed,

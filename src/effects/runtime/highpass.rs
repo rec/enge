@@ -1,7 +1,6 @@
 //! One-pole highpass using one normalized all-pass memory per channel.
 
 use crate::error::{NativeError, NativeResult};
-use std::f64::consts::PI;
 
 #[derive(Clone)]
 pub(super) struct Highpass {
@@ -64,17 +63,9 @@ impl Highpass {
 }
 
 pub(super) fn coefficient(cutoff: f64, rate: f64) -> NativeResult<f64> {
-    if !cutoff.is_finite() || cutoff <= 0.0 || cutoff >= rate / 2.0 {
-        return Err(NativeError::Message(
-            "Highpass cutoff must be positive and below Nyquist",
-        ));
-    }
-    let g = (PI * (cutoff / rate)).tan();
-    let a = (g - 1.0) / (g + 1.0);
-    if !(-1.0..1.0).contains(&a) || a == -1.0 {
-        return Err(NativeError::Message("Unrepresentable highpass coefficient"));
-    }
-    Ok(a)
+    ufor::effects::highpass::coefficient(cutoff, rate).map_err(|_| {
+        NativeError::Message("Invalid highpass cutoff or unrepresentable coefficient below Nyquist")
+    })
 }
 
 fn step(input: f64, memory: f64, a: f64, b: f64) -> (f64, f64) {

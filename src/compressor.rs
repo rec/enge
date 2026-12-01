@@ -34,21 +34,8 @@ pub(crate) fn gain(
             "Invalid compressor parameters or state",
         ));
     }
-    let target = if peak == 0.0 {
-        0.0
-    } else {
-        let x = 20.0 * peak.log10() - threshold;
-        if x <= -knee / 2.0 {
-            0.0
-        } else if x >= knee / 2.0 {
-            (1.0 / ratio - 1.0) * x
-        } else {
-            (0.5 * (1.0 / ratio - 1.0) * knee) * (x / knee + 0.5).powi(2)
-        }
-    };
-    if !target.is_finite() {
-        return Err(NativeError::Message("Non-finite compressor target"));
-    }
+    let target = ufor::effects::compressor::target_reduction(peak, threshold, ratio, knee)
+        .map_err(|_| NativeError::Message("Non-finite compressor target"))?;
     let target = target.max(minimum_reduction);
     let increasing = target < reduction;
     let time = if increasing { attack } else { release };
