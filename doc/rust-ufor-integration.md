@@ -520,7 +520,8 @@ signed 64-bit rational range before passing them to enveLFO.
 Native granular playback uses uFor's launch scheduler, jitter, overlap gain,
 and periodic Hann window. Enge owns grain capture, buffers, and snapshot state.
 Rust uFor also derives native reverb delay lengths from the sample rate when
-enge prepares the effect graph.
+enge prepares the effect graph. Native preparation and playback use uFor's
+damping and feedback coefficient calculation.
 
 The verification scope included:
 

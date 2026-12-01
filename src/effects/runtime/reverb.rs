@@ -1,7 +1,8 @@
 //! Eight-line Householder feedback network; predelay is owned by the graph.
 
 use crate::error::{NativeError, NativeResult};
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::SQRT_2;
+use ufor::effects::reverb;
 
 #[derive(Clone)]
 pub(super) struct Reverb {
@@ -82,20 +83,9 @@ impl Reverb {
         damping_hz: f64,
         rate: f64,
     ) -> NativeResult<(f64, [f64; 8])> {
-        if !decay.is_finite() || decay <= 0.0 || !damping_hz.is_finite() || damping_hz <= 0.0 {
-            return Err(NativeError::Message("Invalid reverb decay or damping"));
-        }
-        let a = (-2.0 * PI * damping_hz / rate).exp();
-        if !(0.0..1.0).contains(&a) {
-            return Err(NativeError::Message("Unrepresentable reverb damping"));
-        }
-        let mut gains = [0.0; 8];
-        for (gain, line) in gains.iter_mut().zip(&self.lines) {
-            *gain = 10.0_f64.powf(-3.0 * line.len() as f64 / (rate * decay));
-            if !(0.0..1.0).contains(gain) {
-                return Err(NativeError::Message("Unrepresentable reverb decay"));
-            }
-        }
-        Ok((a, gains))
+        // The line lengths came from uFor's signed 64-bit delay geometry.
+        let lengths = std::array::from_fn(|index| self.lines[index].len() as i64);
+        reverb::coefficients(lengths, decay, damping_hz, rate)
+            .map_err(|_| NativeError::Message("Unrepresentable reverb decay or damping"))
     }
 }
