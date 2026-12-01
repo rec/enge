@@ -528,6 +528,9 @@ follower smoothing, and gate, expander, and limiter updates. Enge supplies
 the detector peaks and owns the audio buffers, delay and look-ahead queues,
 and snapshot serialization. The NumPy backend provides a separate reference
 for the native audio regressions.
+Native waveshapers prepare their half-band FIR taps and evaluate their transfer
+curves with uFor. The Python graph preparation supplies only the authored
+controls and curve selector for this processor.
 
 The verification scope included:
 
@@ -567,3 +570,6 @@ build across 209 focused cases. The run measured zero callback heap operations
 on successful and failed calls. It exposed a changed resonant decay diagnostic.
 After restoring that diagnostic, all 21 resonant delay cases passed on the
 rebuilt wheel, again with zero callback heap operations.
+The waveshaper follow-up passed 51 focused cases, including all five curves,
+portable state replay, and sampler effect buses. The macOS audit recorded zero
+heap operations in 2,858 successful and six deliberately failed callbacks.

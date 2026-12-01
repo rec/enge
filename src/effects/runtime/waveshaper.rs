@@ -2,27 +2,7 @@
 
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::Array2;
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Curve {
-    Soft,
-    Hard,
-    Fold,
-    HalfWave,
-    FullWave,
-}
-
-impl Curve {
-    fn apply(self, value: f64) -> f64 {
-        match self {
-            Self::Soft => value.tanh(),
-            Self::Hard => value.clamp(-1.0, 1.0),
-            Self::Fold => 1.0 - ((value + 1.0).rem_euclid(4.0) - 2.0).abs(),
-            Self::HalfWave => value.max(0.0),
-            Self::FullWave => value.abs(),
-        }
-    }
-}
+use ufor::effects::waveshaper::{Curve, HALF_BAND_TAPS, halfband_coefficients};
 
 #[derive(Clone)]
 pub(super) struct Waveshaper {
@@ -32,26 +12,24 @@ pub(super) struct Waveshaper {
     pub(super) dry_write: usize,
     pub(super) remaining: usize,
     pub(super) curve: Curve,
-    coefficients: [f64; 65],
+    coefficients: [f64; HALF_BAND_TAPS],
 }
 
 impl Waveshaper {
-    pub(super) fn new(channels: usize, curve: Curve, coefficients: [f64; 65]) -> Self {
+    pub(super) fn new(channels: usize, curve: Curve) -> Self {
         Self {
-            histories: std::array::from_fn(|_| Array2::zeros((65, channels))),
+            histories: std::array::from_fn(|_| Array2::zeros((HALF_BAND_TAPS, channels))),
             writes: [0; 4],
             dry_history: Array2::zeros((48, channels)),
             dry_write: 0,
             remaining: 96,
             curve,
-            coefficients,
+            coefficients: halfband_coefficients(),
         }
     }
 
     pub(super) fn same_capacity(&self, other: &Self) -> bool {
-        self.histories[0].raw_dim() == other.histories[0].raw_dim()
-            && self.curve == other.curve
-            && self.coefficients == other.coefficients
+        self.histories[0].raw_dim() == other.histories[0].raw_dim() && self.curve == other.curve
     }
 
     pub(super) fn process(
@@ -98,7 +76,7 @@ impl Waveshaper {
             }
         }
         for (write, amount) in self.writes.iter_mut().zip([2, 4, 4, 2]) {
-            *write = (*write + amount) % 65;
+            *write = (*write + amount) % HALF_BAND_TAPS;
         }
         self.dry_write = (self.dry_write + 1) % 48;
         let drained = ended && self.remaining == 0;
@@ -120,7 +98,7 @@ impl Waveshaper {
         if !input.is_finite() {
             return Err(NativeError::Message("Non-finite waveshaper FIR input"));
         }
-        let write = (self.writes[stage] + offset) % 65;
+        let write = (self.writes[stage] + offset) % HALF_BAND_TAPS;
         self.histories[stage][[write, channel]] = input;
         let output: f64 = self
             .coefficients
@@ -128,7 +106,9 @@ impl Waveshaper {
             .enumerate()
             .filter(|(_, coefficient)| **coefficient != 0.0)
             .map(|(i, coefficient)| {
-                coefficient * self.histories[stage][[(write + 65 - i) % 65, channel]]
+                coefficient
+                    * self.histories[stage]
+                        [[(write + HALF_BAND_TAPS - i) % HALF_BAND_TAPS, channel]]
             })
             .sum();
         if !output.is_finite() {

@@ -42,6 +42,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::PI;
 use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
+use ufor::effects::waveshaper::Curve;
 use ufor::modulation::math::{Mapping, add_partial, sum_partials};
 use ufor::samples::processing::FilterBoundary;
 use waveshaper::Waveshaper;
@@ -726,23 +727,21 @@ impl EffectRuntime {
                 .ok_or_else(|| PyValueError::new_err("Effect latency overflow"))?;
             if kinds[node] == 4 {
                 let values = parameters.as_array();
-                if parameters.shape()[1] < 71
+                if parameters.shape()[1] < 6
                     || values[[node, 0]] <= 0.0
                     || !matches!(values[[node, 5]], 0.0 | 1.0 | 2.0 | 3.0 | 4.0)
                 {
                     return Err(PyValueError::new_err("Invalid waveshaper profile"));
                 }
-                let coefficients = std::array::from_fn(|i| values[[node, 6 + i]]);
                 waveshapers[node] = Some(Waveshaper::new(
                     widths[node + inputs],
                     match values[[node, 5]] {
-                        0.0 => waveshaper::Curve::Soft,
-                        1.0 => waveshaper::Curve::Hard,
-                        2.0 => waveshaper::Curve::Fold,
-                        3.0 => waveshaper::Curve::HalfWave,
-                        _ => waveshaper::Curve::FullWave,
+                        0.0 => Curve::Soft,
+                        1.0 => Curve::Hard,
+                        2.0 => Curve::Fold,
+                        3.0 => Curve::HalfWave,
+                        _ => Curve::FullWave,
                     },
-                    coefficients,
                 ));
             }
         }

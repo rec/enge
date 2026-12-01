@@ -1788,7 +1788,7 @@ def native_live_graph(
         if isinstance(p, audio_effects.Granulator)
         else 16
         if isinstance(p, audio_effects.Reverb)
-        else 71
+        else 6
         if isinstance(p, audio_effects.Waveshaper)
         else 8
         if isinstance(p, audio_effects.Compressor)
@@ -2014,7 +2014,6 @@ def native_live_graph(
                     processor.curve
                 ],
             ]
-            parameters[node, 6:71] = waveshaper.halfband_coefficients()
         elif isinstance(processor, audio_effects.Phaser):
             kinds.append(9)
             parameters[node, [0, 3, 4, 5, 6]] = [

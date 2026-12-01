@@ -831,8 +831,11 @@ impl EffectRuntime {
                     shaper.writes = field(state, "writes")?.extract()?;
                     shaper.dry_write = field(state, "dry_write")?.extract()?;
                     shaper.remaining = field(state, "remaining")?.extract()?;
-                    if shaper.writes.iter().any(|write| *write >= 65)
-                        || shaper.dry_write >= 48
+                    if shaper
+                        .writes
+                        .iter()
+                        .any(|write| *write >= shaper.histories[0].nrows())
+                        || shaper.dry_write >= shaper.dry_history.nrows()
                         || shaper.remaining > 96
                     {
                         return Err(PyValueError::new_err("Invalid waveshaper clock"));
