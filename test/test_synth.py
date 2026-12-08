@@ -316,7 +316,9 @@ def test_waveform_samples_uses_tuneys_start_length_and_period_convention(
     check_audio(tmp_path / "waveform-buffer.wav", actual, expected)
 
 
-def check_audio(path: Path, actual: np.ndarray, expected: np.ndarray) -> None:
+def check_audio(
+    path: Path, actual: np.ndarray, expected: np.ndarray, *, atol: float = 1e-10
+) -> None:
     """Keep one-second WAV regressions and compare before PCM quantization."""
     assert actual.shape == expected.shape
     assert actual.shape[0] >= 48000
@@ -329,4 +331,4 @@ def check_audio(path: Path, actual: np.ndarray, expected: np.ndarray) -> None:
             output.setsampwidth(4)
             output.setframerate(48000)
             output.writeframes((values / peak * (2**31 - 1)).astype("<i4").tobytes())
-    np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-9)
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=1e-9)

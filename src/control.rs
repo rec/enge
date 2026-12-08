@@ -7,6 +7,62 @@ use ufor::envelfo::PreparationLimits;
 use ufor::number::Rational;
 use ufor::samples::controls::{ControlDeclaration, ControlState};
 
+pub(crate) mod callback;
+use callback::{CallbackControlState, fill_callback_control, map_control};
+
+#[pyfunction]
+#[pyo3(signature = (points, step, smooth_seconds, rate, initial, events, previous, frames))]
+pub(crate) fn sample_callback_control<'py>(
+    py: Python<'py>,
+    points: Vec<f64>,
+    step: f32,
+    smooth_seconds: f32,
+    rate: u32,
+    initial: f32,
+    events: Vec<(usize, f32)>,
+    previous: Option<(f32, f32, f32)>,
+    frames: usize,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, (f32, f32, f32))> {
+    if !(2..=128).contains(&points.len())
+        || points.iter().any(|&v| v.abs() > f64::from(f32::MAX / 4.0))
+        || !step.is_finite()
+        || step < 0.0
+        || !(0.0..=1.0).contains(&initial)
+        || !smooth_seconds.is_finite()
+        || smooth_seconds < 0.0
+        || rate == 0
+    {
+        return Err(value_error("Invalid callback control definition"));
+    }
+    let smooth_frames = (smooth_seconds * rate as f32) as usize;
+    let mut state = if let Some((current, target, increment)) = previous {
+        if !current.is_finite() || !target.is_finite() || !increment.is_finite() {
+            return Err(value_error("Invalid callback control state"));
+        }
+        CallbackControlState {
+            current,
+            target,
+            increment,
+        }
+    } else {
+        CallbackControlState::new(map_control(&points, initial))
+    };
+    let mut output = vec![0.0; frames];
+    fill_callback_control(
+        &points,
+        step,
+        smooth_frames,
+        initial,
+        events,
+        &mut state,
+        &mut output,
+    )?;
+    Ok((
+        output.into_pyarray(py),
+        (state.current, state.target, state.increment),
+    ))
+}
+
 #[pyclass(frozen)]
 pub(crate) struct PreparedTempoMap(pub(crate) TempoMap);
 

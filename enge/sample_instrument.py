@@ -111,6 +111,9 @@ class SamplerSnapshot(Model, frozen=True):
     envelope_callback: EnvelopeCallback | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    callback_depth_states: dict[str, list[control.CallbackControlState]] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     envelope_controller_numbers: dict[str, int] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -514,6 +517,21 @@ class OfflineSampler:
         self.envelope_controller_numbers = dict(envelope_controller_numbers or {})
         self.envelope_callback: EnvelopeCallback | None = None
         self._callback_tracks: dict[str, dict[str, CallbackControl]] = {}
+        self._callback_depth_lanes = {
+            key: index
+            for index, key in enumerate(
+                dict.fromkeys(
+                    control.callback_control_key(b)
+                    for settings in (self.common_settings, *self.slot_settings.values())
+                    for b in settings.bindings
+                    if isinstance(b, processing.ControlBinding)
+                    and b.callback is not None
+                )
+            )
+        }
+        self._callback_depth_states: dict[str, list[control.CallbackControlState]] = {}
+        self._callback_depth_samples: dict[str, list[np.ndarray]] = {}
+        self._callback_depth_next: dict[str, list[control.CallbackControlState]] = {}
         self.stage_control_names: dict[str, list[str]] = {}
         for name, settings in self.slot_settings.items():
             amplitude = settings.envelope or self.common_settings.envelope
@@ -552,6 +570,7 @@ class OfflineSampler:
                 for stage in body.stage_controls
                 for name in stage.duration_depths.keys() | stage.target_depths.keys()
             }
+            | {key[0] for key in self._callback_depth_lanes}
         )
         self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
         if backend == "native":
@@ -644,10 +663,15 @@ class OfflineSampler:
         elif callback_end is not None:
             raise synth.EngineError("Callback bounds require a callback-timed envelope")
         if self.envelope_callback is not None:
+            if self._callback_depth_lanes and not self._callback_depth_samples:
+                self._prepare_callback_depths(self.envelope_callback)
+                self.controls.clear_cache()
             self.controls.envelope_callback = (
                 self.envelope_callback.start,
                 self._part_callback_tracks,
             )
+            if self._callback_depth_lanes:
+                self.controls.callback_control_signal = self._callback_depth_signal
         try:
             output = synth.render_actions(
                 actions,
@@ -660,10 +684,14 @@ class OfflineSampler:
             )
         finally:
             self.controls.envelope_callback = None
+            self.controls.callback_control_signal = None
         self.frame = end
         if self.envelope_callback is not None and end == self.envelope_callback.end:
             self.envelope_callback = None
             self._callback_tracks.clear()
+            self._callback_depth_states = self._callback_depth_next
+            self._callback_depth_next = {}
+            self._callback_depth_samples.clear()
         return output
 
     def snapshot(self) -> SamplerSnapshot:
@@ -685,6 +713,7 @@ class OfflineSampler:
             },
             backend=self.backend,
             envelope_callback=self.envelope_callback,
+            callback_depth_states=self._callback_depth_states,
             envelope_controller_numbers=self.envelope_controller_numbers,
             tempo_map=self.controls.tempo_map,
             effect_buses={
@@ -694,6 +723,13 @@ class OfflineSampler:
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
         callback = snapshot.envelope_callback
+        if any(
+            not self._callback_depth_lanes
+            or len(states) != len(self._callback_depth_lanes)
+            or any(not isfinite(v) for state in states for v in state)
+            for states in snapshot.callback_depth_states.values()
+        ):
+            raise synth.EngineError("Snapshot has incompatible callback depth state")
         if snapshot.envelope_controller_numbers != self.envelope_controller_numbers or (
             callback is not None
             and (
@@ -847,6 +883,9 @@ class OfflineSampler:
         self.controls.audio_lfos = audio_lfos
         self.envelope_callback = callback
         self._callback_tracks.clear()
+        self._callback_depth_states = snapshot.callback_depth_states
+        self._callback_depth_next = {}
+        self._callback_depth_samples.clear()
         for name, renderer in restored_buses.items():
             self.effect_buses[name].renderer = renderer
 
@@ -1290,6 +1329,59 @@ class OfflineSampler:
             bus.mix_returns(sends[name], output, start)
         return output
 
+    def _prepare_callback_depths(self, callback: EnvelopeCallback) -> None:
+        parts = (
+            callback.carried.keys()
+            | self._callback_depth_states.keys()
+            | {
+                part
+                for a in callback.actions
+                if isinstance(
+                    a,
+                    (instrument_trace.VoiceStart, instrument_trace.ControlObservation),
+                )
+                and (part := a.part) is not None
+                and (isinstance(a, instrument_trace.VoiceStart) or a.scope == "part")
+            }
+        )
+        samples: dict[str, list[np.ndarray]] = {}
+        states: dict[str, list[control.CallbackControlState]] = {}
+        frames = callback.end - callback.start
+        for part in parts:
+            tracks = self._part_callback_tracks(part)
+            previous = self._callback_depth_states.get(part)
+            part_samples = []
+            part_states = []
+            for index, (name, points, step, smoothing) in enumerate(
+                self._callback_depth_lanes
+            ):
+                track = tracks[name]
+                signal, state = _native.sample_callback_control(
+                    list(points),
+                    step,
+                    float(smoothing),
+                    self.definition.sample_rate,
+                    track.initial,
+                    list(track.events),
+                    previous[index] if previous is not None else None,
+                    frames,
+                )
+                part_samples.append(np.column_stack((signal, np.ones(frames))))
+                part_states.append(state)
+            samples[part] = part_samples
+            states[part] = part_states
+        self._callback_depth_samples = samples
+        self._callback_depth_next = states
+
+    def _callback_depth_signal(
+        self, binding: processing.ControlBinding, part: str, start: int, frames: int
+    ) -> np.ndarray:
+        callback = self.envelope_callback
+        assert callback is not None
+        offset = start - callback.start
+        lane = self._callback_depth_lanes[control.callback_control_key(binding)]
+        return self._callback_depth_samples[part][lane][offset : offset + frames]
+
     def _part_callback_tracks(self, part: str) -> dict[str, CallbackControl]:
         if part in self._callback_tracks:
             return self._callback_tracks[part]
@@ -1474,6 +1566,10 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
+        if self._callback_depth_lanes:
+            raise synth.EngineError(
+                "Callback depth controls require offline sampler playback"
+            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")

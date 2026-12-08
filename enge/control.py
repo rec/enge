@@ -11,8 +11,18 @@ import numpy as np
 from ufor import modulation
 from ufor.control import TempoMap
 from ufor.samples import controls
+from ufor.samples.processing import ControlBinding
 
 from . import _native
+
+type CallbackControlKey = tuple[str, tuple[float, ...], float, Fraction]
+type CallbackControlState = tuple[float, float, float]
+
+
+def callback_control_key(binding: ControlBinding) -> CallbackControlKey:
+    response = binding.callback
+    assert response is not None
+    return binding.control, tuple(response.points), response.step, binding.smoothing
 
 
 class NativeTempoMap(TempoMap):

@@ -424,6 +424,16 @@ class SynthRuntime:
     def snapshot(self) -> SynthRuntimeSnapshot: ...
     def restore(self, snapshot: SynthRuntimeSnapshot) -> None: ...
 
+def sample_callback_control(
+    points: list[float],
+    step: float,
+    smooth_seconds: float,
+    rate: int,
+    initial: float,
+    events: list[tuple[int, float]],
+    previous: tuple[float, float, float] | None,
+    frames: int,
+) -> tuple[np.ndarray, tuple[float, float, float]]: ...
 def sample_control_ramp(
     state: str, start: int, frames: int, rate: int
 ) -> np.ndarray: ...

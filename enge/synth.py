@@ -928,6 +928,9 @@ class ControlRenderer:
         self.envelope_callback: (
             tuple[int, Callable[[str], dict[str, CallbackControl]]] | None
         ) = None
+        self.callback_control_signal: (
+            Callable[[ControlBinding, str, int, int], np.ndarray] | None
+        ) = None
         self.stage_envelopes = [
             {
                 name: CallbackEnvelope.prepare(
@@ -959,7 +962,11 @@ class ControlRenderer:
                     )
             scopes = {s.name: s.scope for s in setting.modulation.sources}
             self.control_sources.extend(
-                (scopes[b.name], b.control, b.smoothing)
+                (
+                    scopes[b.name],
+                    b.control,
+                    b.smoothing if b.callback is None else Fraction(0),
+                )
                 for b in setting.bindings
                 if isinstance(b, ControlBinding)
             )
@@ -1525,6 +1532,14 @@ class ControlRenderer:
                 continue
             assert isinstance(binding, ControlBinding)
             context_id = sources[binding.name]
+            if binding.callback is not None:
+                part = self.contexts[context_id].part
+                if part is None or self.callback_control_signal is None:
+                    raise EngineError("Missing callback-timed sampler control")
+                signals[binding.name] = self.callback_control_signal(
+                    binding, part, start, frames
+                )
+                continue
             source_key = (context_id, binding.control, binding.smoothing)
             if source_key not in self.cached_controls:
                 state = next(

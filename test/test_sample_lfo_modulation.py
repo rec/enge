@@ -374,8 +374,12 @@ def test_shared_lfo_applies_independent_pitch_and_volume_depths(
 @pytest.mark.parametrize(
     ("depth_operation", "default_depth"), [("add", 0.0), ("multiply", 0.5)]
 )
+@pytest.mark.parametrize("timing", ["event", "continuous", "stepped"])
 def test_envelope_route_depth_tracks_controls_through_release(
-    tmp_path: Path, depth_operation: Literal["add", "multiply"], default_depth: float
+    tmp_path: Path,
+    depth_operation: Literal["add", "multiply"],
+    default_depth: float,
+    timing: Literal["event", "continuous", "stepped"],
 ) -> None:
     rate = 48_000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -445,13 +449,23 @@ def test_envelope_route_depth_tracks_controls_through_release(
             ],
         },
     )
+    callback = timing != "event"
+    if callback:
+        slot["bindings"][1].update(
+            smoothing="1/1000 s",
+            callback={
+                "points": [0, 0.25, 1],
+                "step": 0.25 if timing == "stepped" else 0,
+            },
+        )
     document = instrument.SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, {"asset": np.full((rate, 2), 0.125)})
+    note_on = 1038 if callback else 0
     release, change_in_release = 2000, 3001
     actions = sample_instrument.prepare_trace(
         prepared,
         [
-            onset(pitch=440).model_copy(update={"controls": {}}),
+            onset(pitch=440).model_copy(update={"tick": note_on, "controls": {}}),
             change(1000, 0.5, "amount", scope="part"),
             Release(tick=release, ordinal=0, part="main", trigger_id="note"),
             change(change_in_release, 1, "amount", scope="part"),
@@ -461,17 +475,81 @@ def test_envelope_route_depth_tracks_controls_through_release(
     frames = np.arange(rate)
     elapsed_release = np.maximum(0, frames - release)
     shape = 0.75 * np.maximum(0, 1 - elapsed_release / (rate // 10))
-    main = np.maximum(0, 1 - elapsed_release / (rate // 5))
+    main = np.where(
+        frames >= note_on, np.maximum(0, 1 - elapsed_release / (rate // 5)), 0
+    )
     amount = np.where(frames >= change_in_release, 1, np.where(frames >= 1000, 0.5, 0))
+    if callback:
+        targets = np.zeros(rate)
+        first = 1000 // 257 * 257
+        second = change_in_release // 257 * 257
+        if timing == "stepped":
+            step_frames = (change_in_release - second) // 3
+            targets[1000:] = 0.25
+            targets[second + step_frames :] = 0.5
+            targets[second + 2 * step_frames :] = 0.75
+            targets[second + 3 * step_frames :] = 1
+        else:
+            targets = np.interp(
+                frames, [first, 1000, second, change_in_release], [0, 0.25, 0.25, 1]
+            )
+        current = endpoint = speed = 0.0
+        for start in range(0, rate, 257):
+            end = min(start + 257, rate)
+            for group in range(start, end, 16):
+                last = min(group + 16, end)
+                target = targets[last - 1]
+                if target != endpoint:
+                    speed = (target - current) / max(48, last - group)
+                    endpoint = target
+                for index in range(group, last):
+                    current = (
+                        min(endpoint, current + speed)
+                        if speed > 0
+                        else max(endpoint, current + speed)
+                    )
+                    amount[index] = current
     if depth_operation == "multiply":
         amount *= default_depth
     expected = (shape * main * amount)[:, None] * np.array([0.125, 0.15625])
     for backend in ("numpy", "native"):
-        actual = sample_instrument.OfflineSampler(prepared, backend).advance(
-            actions, 0, rate
+        player = sample_instrument.OfflineSampler(prepared, backend)
+        if callback:
+            actual = np.empty_like(expected)
+            for start in range(0, rate, 257):
+                end = min(start + 257, rate)
+                batch = [a for a in actions if start <= a.tick < end]
+                if start <= change_in_release < end:
+                    split = start + 35
+                    actual[start:split] = player.advance(
+                        batch, start, split, callback_end=end
+                    )
+                    snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
+                        player.snapshot().model_dump_json()
+                    )
+                    actual[split:end] = player.advance([], split, end)
+                    player = sample_instrument.OfflineSampler(prepared, backend)
+                    player.restore(snapshot)
+                    np.testing.assert_array_equal(
+                        player.advance([], split, end), actual[split:end]
+                    )
+                else:
+                    actual[start:end] = player.advance(
+                        batch, start, end, callback_end=end
+                    )
+        else:
+            actual = player.advance(actions, 0, rate)
+        # The reference trajectory uses float64 arithmetic; the controller
+        # profile accumulates in float32.
+        check_audio(
+            tmp_path / f"envelope-depth-{backend}.wav",
+            actual,
+            expected,
+            atol=2e-7 if callback else 1e-10,
         )
-        check_audio(tmp_path / f"envelope-depth-{backend}.wav", actual, expected)
 
+    if callback:
+        return
     engine = live.NativeLiveEngine(
         {"sample": sample_instrument.PersistentSampler(prepared)}, rate
     )

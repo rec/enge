@@ -163,6 +163,12 @@ submit each callback's actions together through `NativeLiveEngine.advance_into`.
 Native live snapshots preserve the envelope and carried controls at callback
 boundaries.
 
+Sampler route-depth control bindings with `callback` use the same complete
+action batches and `callback_end` in both offline backends. Their curves
+are stored in the score and need no MIDI controller map. A snapshot retains
+the smoother state and enough information to rebuild the remainder of an
+in-progress callback. Native live support for these bindings is pending.
+
 For incremental preparation, call
 `sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`
 with that window's events. It returns actions and a JSON continuation at the

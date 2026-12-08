@@ -193,6 +193,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<modulation::PreparedModulation>()?;
     module.add_class::<control::PreparedTempoMap>()?;
     module.add_function(wrap_pyfunction!(control::sample_control_ramp, module)?)?;
+    module.add_function(wrap_pyfunction!(control::sample_callback_control, module)?)?;
     module.add_function(wrap_pyfunction!(control::initial_control_ramp, module)?)?;
     module.add_function(wrap_pyfunction!(control::apply_control_ramp, module)?)?;
     module.add_function(wrap_pyfunction!(filters::render_filters, module)?)?;
