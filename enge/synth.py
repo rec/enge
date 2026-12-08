@@ -1536,9 +1536,23 @@ class ControlRenderer:
                 context = self.contexts[context_id]
                 if context.part is None or self.callback_control_signal is None:
                     raise EngineError("Missing callback-timed sampler control")
-                signals[binding.name] = self.callback_control_signal(
+                signal = self.callback_control_signal(
                     binding, context.part, start, frames
                 )
+                domain = next(
+                    s for s in settings.modulation.sources if s.name == binding.name
+                )
+                # The binary32 ramp retains its accumulated endpoint for
+                # smoothing. Map a tiny overshoot to the declared endpoint.
+                if (
+                    signal[:, 0].min() < domain.minimum
+                    or signal[:, 0].max() > domain.maximum
+                ):
+                    signal = signal.copy()
+                    np.clip(
+                        signal[:, 0], domain.minimum, domain.maximum, out=signal[:, 0]
+                    )
+                signals[binding.name] = signal
                 continue
             source_key = (context_id, binding.control, binding.smoothing)
             if source_key not in self.cached_controls:
