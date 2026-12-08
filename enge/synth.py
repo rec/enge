@@ -929,7 +929,7 @@ class ControlRenderer:
             tuple[int, Callable[[str], dict[str, CallbackControl]]] | None
         ) = None
         self.callback_control_signal: (
-            Callable[[ControlBinding, str, int, int], np.ndarray] | None
+            Callable[[ControlBinding, str, int | None, int, int], np.ndarray] | None
         ) = None
         self.stage_envelopes = [
             {
@@ -1533,11 +1533,11 @@ class ControlRenderer:
             assert isinstance(binding, ControlBinding)
             context_id = sources[binding.name]
             if binding.callback is not None:
-                part = self.contexts[context_id].part
-                if part is None or self.callback_control_signal is None:
+                context = self.contexts[context_id]
+                if context.part is None or self.callback_control_signal is None:
                     raise EngineError("Missing callback-timed sampler control")
                 signals[binding.name] = self.callback_control_signal(
-                    binding, part, start, frames
+                    binding, context.part, context.key, start, frames
                 )
                 continue
             source_key = (context_id, binding.control, binding.smoothing)

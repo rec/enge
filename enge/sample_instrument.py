@@ -4,7 +4,7 @@ from fractions import Fraction
 from hashlib import sha256
 from json import dumps
 from math import isfinite, pi
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
 from envelfo import patch
@@ -90,6 +90,9 @@ class EnvelopeCallback(Model, frozen=True):
     end: int = Field(strict=True, gt=0)
     actions: list[trace.Action]
     carried: dict[str, dict[str, float]]
+    key_pressure_values: dict[str, dict[int, Annotated[float, Field(ge=0, le=1)]]] = (
+        Field(default_factory=dict, exclude_if=lambda v: not v)
+    )
 
 
 class SamplerSnapshot(Model, frozen=True):
@@ -117,6 +120,10 @@ class SamplerSnapshot(Model, frozen=True):
     callback_depth_default: list[control.CallbackControlState] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
+    key_pressures: dict[
+        str,
+        dict[Annotated[int, Field(ge=0, le=127)], Annotated[float, Field(ge=0, le=1)]],
+    ] = Field(default_factory=dict, exclude_if=lambda v: not v)
     envelope_controller_numbers: dict[str, int] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -538,6 +545,12 @@ class OfflineSampler:
         self._callback_depth_next_default: list[control.CallbackControlState] = []
         self._callback_depth_samples: dict[str, list[np.ndarray]] = {}
         self._callback_depth_next: dict[str, list[control.CallbackControlState]] = {}
+        self._key_pressure_lanes = {
+            index
+            for key, index in self._callback_depth_lanes.items()
+            if key[-1] is not None
+        }
+        self._key_pressures: dict[str, dict[int, float]] = {}
         self.stage_control_names: dict[str, list[str]] = {}
         for name, settings in self.slot_settings.items():
             amplitude = settings.envelope or self.common_settings.envelope
@@ -660,6 +673,8 @@ class OfflineSampler:
                     actions=_TRACE_ACTIONS.validate_python(actions),
                     carried=carried,
                 )
+                if self._key_pressure_lanes:
+                    self._capture_callback_pressure(callback)
                 self.envelope_callback = callback
             elif actions or callback_end is not None or end > callback.end:
                 raise synth.EngineError(
@@ -723,6 +738,7 @@ class OfflineSampler:
             envelope_callback=self.envelope_callback,
             callback_depth_states=self._callback_depth_states,
             callback_depth_default=self._callback_depth_default,
+            key_pressures=self._key_pressures,
             envelope_controller_numbers=self.envelope_controller_numbers,
             tempo_map=self.controls.tempo_map,
             effect_buses={
@@ -732,6 +748,18 @@ class OfflineSampler:
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
         callback = snapshot.envelope_callback
+        if (snapshot.key_pressures or (callback and callback.key_pressure_values)) and (
+            not self._key_pressure_lanes
+            or (
+                callback
+                and any(
+                    index not in self._key_pressure_lanes
+                    for values in callback.key_pressure_values.values()
+                    for index in values
+                )
+            )
+        ):
+            raise synth.EngineError("Snapshot has incompatible callback key pressure")
         defaults = (
             (snapshot.callback_depth_default,)
             if snapshot.callback_depth_default
@@ -895,10 +923,11 @@ class OfflineSampler:
         self.controls.patches = snapshot.patches
         self.controls.graphs = snapshot.graphs
         self.controls.audio_lfos = audio_lfos
-        self.envelope_callback = callback
+        self.envelope_callback = snapshot.envelope_callback
         self._callback_tracks.clear()
         self._callback_depth_states = snapshot.callback_depth_states
         self._callback_depth_default = snapshot.callback_depth_default
+        self._key_pressures = snapshot.key_pressures
         self._callback_depth_next_default = []
         self._callback_depth_next = {}
         self._callback_depth_samples.clear()
@@ -1345,6 +1374,27 @@ class OfflineSampler:
             bus.mix_returns(sends[name], output, start)
         return output
 
+    def _capture_callback_pressure(self, callback: EnvelopeCallback) -> None:
+        control_name = self.definition.document.body.settings.key_pressure_control
+        assert control_name is not None
+        pressures = {part: keys.copy() for part, keys in self._key_pressures.items()}
+        for action in sorted(callback.actions, key=lambda a: (a.tick, a.ordinal)):
+            if (
+                isinstance(action, instrument_trace.KeyPressureObservation)
+                and action.control == control_name
+            ):
+                if not 0 <= action.key <= 127:
+                    raise synth.EngineError("Callback key pressure requires a MIDI key")
+                pressures.setdefault(action.part, {})[action.key] = action.value
+            elif isinstance(action, instrument_trace.TriggerContext) and (
+                action.key is not None
+            ):
+                value = action.controls.get(control_name)
+                if not 0 <= action.key <= 127 or value is None or not 0 <= value <= 1:
+                    raise synth.EngineError("Invalid callback key pressure context")
+                pressures.setdefault(action.part, {}).setdefault(action.key, value)
+        self._key_pressures = pressures
+
     def _prepare_callback_depths(self, callback: EnvelopeCallback) -> None:
         parts = (
             callback.carried.keys()
@@ -1360,6 +1410,8 @@ class OfflineSampler:
                 and (isinstance(a, instrument_trace.VoiceStart) or a.scope == "part")
             }
         )
+        if self._key_pressure_lanes:
+            parts |= self._key_pressures.keys() | callback.key_pressure_values.keys()
         samples: dict[str, list[np.ndarray]] = {}
         states: dict[str, list[control.CallbackControlState]] = {}
         frames = callback.end - callback.start
@@ -1373,28 +1425,19 @@ class OfflineSampler:
             )
             part_samples = []
             part_states = []
-            for index, (name, points, step, smoothing, initial) in enumerate(
-                self._callback_depth_lanes
-            ):
-                track = tracks.get(name)
-                signal, state = _native.sample_callback_control(
-                    list(points),
-                    step,
-                    float(smoothing),
-                    self.definition.sample_rate,
-                    track.initial
-                    if track
-                    else self.controls.declarations[name].default,
-                    list(track.events) if track else [],
-                    previous[index]
-                    if previous
-                    else (initial, initial, 0.0)
-                    if initial is not None
-                    else None,
-                    frames,
+            chosen = callback.key_pressure_values.get(part, {}) if part else {}
+            for index, key in enumerate(self._callback_depth_lanes):
+                name, _, _, _, _, group = key
+                track = (
+                    CallbackControl(0, ((0, chosen.get(index, 0.0)),))
+                    if group is not None
+                    else tracks.get(name)
+                )
+                signal, state = self._render_callback_depth(
+                    key, track, previous[index] if previous else None, frames
                 )
                 if part is not None:
-                    part_samples.append(np.column_stack((signal, np.ones(frames))))
+                    part_samples.append(signal)
                 part_states.append(state)
             if part is None:
                 self._callback_depth_next_default = part_states
@@ -1404,13 +1447,59 @@ class OfflineSampler:
         self._callback_depth_samples = samples
         self._callback_depth_next = states
 
+    def _render_callback_depth(
+        self,
+        key: control.CallbackControlKey,
+        track: CallbackControl | None,
+        previous: control.CallbackControlState | None,
+        frames: int,
+    ) -> tuple[np.ndarray, control.CallbackControlState]:
+        name, points, step, smoothing, initial, _ = key
+        signal, state = _native.sample_callback_control(
+            list(points),
+            step,
+            float(smoothing),
+            self.definition.sample_rate,
+            track.initial if track else self.controls.declarations[name].default,
+            list(track.events) if track else [],
+            (initial, initial, 0.0)
+            if previous is None and initial is not None
+            else previous,
+            frames,
+        )
+        return np.column_stack((signal, np.ones(frames))), state
+
     def _callback_depth_signal(
-        self, binding: processing.ControlBinding, part: str, start: int, frames: int
+        self,
+        binding: processing.ControlBinding,
+        part: str,
+        note_key: int | None,
+        start: int,
+        frames: int,
     ) -> np.ndarray:
         callback = self.envelope_callback
         assert callback is not None
         offset = start - callback.start
-        lane = self._callback_depth_lanes[control.callback_control_key(binding)]
+        key = control.callback_control_key(binding)
+        lane = self._callback_depth_lanes[key]
+        if key[-1] is not None:
+            chosen = callback.key_pressure_values.setdefault(part, {})
+            if lane not in chosen:
+                if note_key is None:
+                    raise synth.EngineError("Callback key pressure requires a note key")
+                raw = self._key_pressures.get(part, {}).get(note_key, 0.0)
+                previous = self._callback_depth_states.get(
+                    part, self._callback_depth_default
+                )
+                signal, state = self._render_callback_depth(
+                    key,
+                    CallbackControl(0, ((0, raw),)),
+                    previous[lane] if previous else None,
+                    callback.end - callback.start,
+                )
+                chosen[lane] = raw
+                self._callback_depth_samples[part][lane] = signal
+                self._callback_depth_next[part][lane] = state
         return self._callback_depth_samples[part][lane][offset : offset + frames]
 
     def _part_callback_tracks(self, part: str) -> dict[str, CallbackControl]:
@@ -1597,6 +1686,10 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
+        if self._key_pressure_lanes:
+            raise synth.EngineError(
+                "Callback key pressure requires offline sampler playback"
+            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")

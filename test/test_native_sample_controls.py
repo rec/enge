@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -6,13 +7,146 @@ from test_dynamic_synth import change, dynamic_score, onset
 from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor.envelfo import Envelope
-from ufor.events import Release
+from ufor.events import KeyPressure, Release, Trigger
 from ufor.samples import instrument, trace
 from ufor.samples.playback import Slice
 from ufor.segments import Segment
 
 from enge import _native, live, sample_instrument
 from enge.synth import EngineError
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "separate"])
+def test_offline_key_pressure_shares_one_callback_through_voice_handover(
+    backend: Literal["numpy", "native"], shared: bool, tmp_path: Path
+) -> None:
+    rate = 48000
+    block = 256
+    left_end = 784
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["inputs"][0]["stream"]["kinds"].append("key_pressure")
+    body = raw["body"]
+    body["settings"].update(controls={"pressure": {}}, key_pressure_control="pressure")
+    body["slices"].append(
+        {"name": "short", "asset": "asset", "end_frame": left_end - block}
+    )
+    target = {"name": "processing", "parameter": "amplitude"}
+    body["slots"] = [
+        {
+            "name": side,
+            "slice": selection,
+            "mapping": {
+                "lowest_key": key,
+                "highest_key": key,
+                "pitch_tracking": False,
+            },
+            "channels": [{"input": "a", "output": side, "gain": 1}],
+            "bindings": [
+                {
+                    "name": "lane",
+                    "kind": "control",
+                    "control": "pressure",
+                    "smoothing": "0.002 s",
+                    "callback": {
+                        "points": [0.875, 0],
+                        "step": 0.25,
+                        "key_pressure_group": group,
+                    },
+                }
+            ],
+            "modulation": {
+                "sources": [
+                    {"name": "lane", "scope": "trigger", "minimum": 0, "maximum": 1}
+                ],
+                "parameters": [
+                    {
+                        "target": target,
+                        "unit": "ratio",
+                        "scope": "voice",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "default": 1,
+                    }
+                ],
+                "routes": [
+                    {
+                        "name": "gain",
+                        "source": "lane",
+                        "target": target,
+                        "unit": "ratio",
+                        "operation": "multiply",
+                        "points": [
+                            {"input": 0, "amount": 0},
+                            {"input": 1, "amount": 1},
+                        ],
+                    }
+                ],
+            },
+        }
+        for side, selection, key, group in [
+            ("left", "short", 60, "first"),
+            ("right", "slice", 61, "first" if shared else "second"),
+        ]
+    ]
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    sample = np.tile([0.25, 0.0], (rate, 1))
+    prepared = sample_instrument.prepare(document, {"asset": sample})
+    events = [
+        Trigger(tick=256, ordinal=0, part="main", trigger_id="left", key=60),
+        Trigger(tick=320, ordinal=0, part="main", trigger_id="right", key=61),
+        *(
+            KeyPressure(tick=t, ordinal=0, part="main", key=k, value=v)
+            for t, k, v in [
+                (32, 61, 0.25),
+                (352, 60, 1),
+                (480, 60, 0.5),
+                (600, 61, 0.5),
+                (620, 60, 0.875),
+                (900, 60, 0),
+                (950, 61, 0.75),
+            ]
+        ),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    renderer = sample_instrument.OfflineSampler(prepared, backend)
+    actual = np.empty((rate, 2))
+    for start, end in [(n, n + block) for n in range(0, 1280, block)] + [(1280, rate)]:
+        batch = [a for a in actions if start <= a.tick < end]
+        if start == 768:
+            split = 800
+            actual[start:split] = renderer.advance(
+                batch, start, split, callback_end=end
+            )
+            snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
+                renderer.snapshot().model_dump_json()
+            )
+            actual[split:end] = renderer.advance([], split, end)
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            renderer.restore(snapshot)
+            np.testing.assert_array_equal(
+                renderer.advance([], split, end), actual[split:end]
+            )
+        else:
+            actual[start:end] = renderer.advance(batch, start, end, callback_end=end)
+
+    expected = np.zeros_like(actual)
+    previous = np.array([0.75, 0.75])
+    ramp = np.minimum(np.arange(1, block + 1) / 96, 1)[:, None]
+    for start, values in [
+        (256, (0.25, 0.25 if shared else 0.5)),
+        (512, (0, 0 if shared else 0.25)),
+        (768, (0.75, 0.75 if shared else 0)),
+        (1024, (0, 0)),
+    ]:
+        next_level = np.array(values)
+        expected[start : start + block] = 0.25 * (
+            previous + ramp * (next_level - previous)
+        )
+        previous = next_level
+    expected[:320, 1] = 0
+    expected[left_end:, 0] = 0
+    check_audio(tmp_path / "callback-key-pressure.wav", actual, expected, atol=1e-6)
 
 
 @pytest.mark.parametrize("scope", ["instrument", "part", "trigger"])

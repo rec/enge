@@ -15,7 +15,9 @@ from ufor.samples.processing import ControlBinding
 
 from . import _native
 
-type CallbackControlKey = tuple[str, tuple[float, ...], float, Fraction, float | None]
+type CallbackControlKey = tuple[
+    str, tuple[float, ...], float, Fraction, float | None, str | None
+]
 type CallbackControlState = tuple[float, float, float]
 
 
@@ -28,6 +30,7 @@ def callback_control_key(binding: ControlBinding) -> CallbackControlKey:
         response.step,
         binding.smoothing,
         response.initial,
+        response.key_pressure_group,
     )
 
 
