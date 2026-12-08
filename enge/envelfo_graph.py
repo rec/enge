@@ -31,8 +31,11 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         body = settings.envelfos[binding.reference]
         if isinstance(body, envelfo.Patch):
             continue
+        captured = isinstance(body, envelfo.Envelope) and bool(body.stage_controls)
         node = (
-            binding.reference
+            f"capture-{binding.reference}"
+            if captured
+            else binding.reference
             if binding.reference in patch_children
             else f"lfo-{binding.reference}"
             if isinstance(body, envelfo.LFO)
@@ -40,8 +43,10 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
         )
         children[node] = body
         outputs[binding.name] = node
-        if isinstance(body, envelfo.LFO) and (
-            body.scope != "voice" or binding.reference in audio_lfos
+        if (
+            captured
+            or isinstance(body, envelfo.LFO)
+            and (body.scope != "voice" or binding.reference in audio_lfos)
         ):
             if node not in inputs:
                 inputs.append(node)

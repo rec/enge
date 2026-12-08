@@ -313,6 +313,11 @@ pub(super) fn envelopes(
             let beat_clock = generator.settings().clock() == Clock::Beats;
             let (body, sample_hold) = match generator.body() {
                 Body::Envelope(value) => {
+                    if !value.stage_controls().is_empty() {
+                        return Err(invalid(
+                            "Named envelope stage controls require the offline sampler",
+                        ));
+                    }
                     if sample_hold_key.is_some() {
                         return Err(invalid("SampleHold key requires a SampleHold definition"));
                     }

@@ -604,6 +604,18 @@ class OfflineSampler:
                 "Snapshot belongs to a different prepared sampler or decoded audio"
             )
         window_samples = {}
+        if any(
+            source.stage_entry is not None
+            and (
+                not 0 <= source.setting < len(self.controls.stage_envelopes)
+                or source.name not in self.controls.stage_envelopes[source.setting]
+                or source.stage_entry.at >= snapshot.frame
+            )
+            for source in snapshot.envelopes
+        ):
+            raise synth.EngineError(
+                "Snapshot has incompatible modulation envelope stage state"
+            )
         for voice in snapshot.voices:
             slot = self.slots.get(voice.template)
             if slot is None:
@@ -1105,23 +1117,13 @@ class OfflineSampler:
         self, voice: SampleVoiceSnapshot, stages: StageEntryEnvelope, frame: int
     ) -> None:
         renderer = voice.renderer
-        context = self.controls.context("part", voice.part, None)
-        if context is None:
-            raise synth.EngineError("Missing sampler stage part controls")
-        ramps = self.controls.contexts[context].ramps
 
         def observe(name: str, entry_frame: int) -> float:
             if entry_frame != frame:
                 raise synth.EngineError(
                     "Sampler stage entry precedes its control frame"
                 )
-            state = next(
-                (r.state for r in ramps if r.control == name and not r.state.smoothing),
-                None,
-            )
-            if state is None:
-                raise synth.EngineError(f"Missing sampler stage control: {name}")
-            return state.target
+            return self.controls.stage_control_value(voice.part, name, entry_frame)
 
         state = renderer.stage_entry
         if state is None:
@@ -1257,6 +1259,10 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
+        if any(self.controls.stage_envelopes):
+            raise synth.EngineError(
+                "Named envelope stage controls require the offline sampler"
+            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")

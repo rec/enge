@@ -9,18 +9,20 @@ from test_synth import check_audio
 from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import live, sample_instrument
+from enge import live, sample_instrument, synth
 
 
 @pytest.mark.parametrize(
-    ("backend", "generated"),
+    ("backend", "generated", "named"),
     [
-        ("numpy", False),
-        ("native", False),
-        ("live", False),
-        ("numpy", True),
-        ("native", True),
-        ("live", True),
+        ("numpy", False, False),
+        ("native", False, False),
+        ("live", False, False),
+        ("numpy", True, False),
+        ("native", True, False),
+        ("live", True, False),
+        ("numpy", False, True),
+        ("native", False, True),
     ],
     ids=[
         "numpy-file",
@@ -29,10 +31,15 @@ from enge import live, sample_instrument
         "numpy-sine",
         "native-sine",
         "live-sine",
+        "numpy-named-envelope",
+        "native-named-envelope",
     ],
 )
-def test_sampler_captures_part_controls_at_amplitude_boundaries_and_restores(
-    backend: Literal["numpy", "native", "live"], generated: bool, tmp_path: Path
+def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
+    backend: Literal["numpy", "native", "live"],
+    generated: bool,
+    named: bool,
+    tmp_path: Path,
 ) -> None:
     rate = 48000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -72,8 +79,52 @@ def test_sampler_captures_part_controls_at_amplitude_boundaries_and_restores(
             },
         ],
     }
+    if named:
+        contour = slot["envelope"] | {"kind": "envelope"}
+        slot["envelope"] = {
+            "segments": [{"duration": 0, "to": 1}],
+            "release": [{"duration": "1/100 s", "to": 1}],
+        }
+        slot["envelfos"] = {"contour": contour}
+        names = ("first-contour", "second-contour")
+        target = {"name": "processing", "parameter": "amplitude"}
+        slot["bindings"] = [
+            {"name": n, "kind": "envelfo", "reference": "contour"} for n in names
+        ]
+        slot["modulation"] = {
+            "parameters": [
+                {
+                    "target": target,
+                    "scope": "voice",
+                    "unit": "ratio",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 1,
+                },
+            ],
+            "sources": [
+                {"name": n, "scope": "voice", "minimum": 0, "maximum": 1} for n in names
+            ],
+            "routes": [
+                {
+                    "name": n,
+                    "source": n,
+                    "target": target,
+                    "operation": "multiply",
+                    "unit": "ratio",
+                    "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}],
+                }
+                for n in names
+            ],
+        }
     document = SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, audio)
+    if named and backend == "native":
+        with pytest.raises(synth.EngineError, match="require the offline sampler"):
+            live.NativeLiveEngine(
+                {"sample": sample_instrument.PersistentSampler(prepared, voices=2)},
+                rate,
+            )
     events: list[PerformanceEvent] = [
         Trigger(tick=100, ordinal=0, part="main", trigger_id="a", key=60),
         Trigger(tick=100, ordinal=1, part="other", trigger_id="b", key=60),
@@ -103,8 +154,10 @@ def test_sampler_captures_part_controls_at_amplitude_boundaries_and_restores(
     expected[104:107, 0] += [0, 5 / 48, 5 / 16]
     expected[107:109, 0] += [0.75, 19 / 24]
     expected[109:115, 0] += (5 / 6) * (1 - np.arange(6) / 6)
-    expected[104:106, 0] += [0, 0.125]
-    expected[106:110, 0] += 0.5 * (1 - np.arange(4) / 4)
+    if named:
+        expected **= 2
+    other = np.r_[0, 0.125, 0.5 * (1 - np.arange(4) / 4)]
+    expected[104:110, 0] += other**2 if named else other
     expected *= 0.25
     if generated:
         expected[104:, 0] *= np.cos(2 * np.pi * 440 * np.arange(rate - 104) / rate)
@@ -130,5 +183,10 @@ def test_sampler_captures_part_controls_at_amplitude_boundaries_and_restores(
                     sample_instrument.SamplerSnapshot.model_validate_json(saved_offline)
                 )
             output[start:end] = sampler.advance(selected, start, end)
-            saved_offline = sampler.snapshot().model_dump_json()
+            snapshot = sampler.snapshot()
+            if named and end == 106:
+                assert {e.part for e in snapshot.envelopes} == {"main", "other"}
+                assert len(snapshot.envelopes) == 2
+                assert all(e.stage_entry is not None for e in snapshot.envelopes)
+            saved_offline = snapshot.model_dump_json()
     check_audio(tmp_path / f"sampler-stage-controls-{backend}.wav", output, expected)

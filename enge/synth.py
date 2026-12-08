@@ -17,6 +17,7 @@ from envelfo.runtime import (
     initial_envelfo,
     resolved_envelope,
 )
+from envelfo.stage_capture import StageEntryEnvelope, StageEntryState
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ufor import instrument_trace, modulation, synth_trace
 from ufor.approach import ExponentialApproach
@@ -119,6 +120,9 @@ class EnvelopeSource(Model, frozen=True):
     trigger_id: str | None
     voice_id: str
     pending_release: Fraction | None = None
+    stage_entry: StageEntryState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class OscillatorState(Model, frozen=True):
@@ -912,13 +916,45 @@ class ControlRenderer:
         self.graphs: dict[str, patch.PatchState] = {}
         self.audio_lfos: dict[str, dict[str, AudioLFO]] = {}
         self.programs = [envelfo_graph.prepare_graph(s) for s in settings]
+        self.stage_envelopes = [
+            {
+                name: StageEntryEnvelope.prepare(body, sample_rate)
+                for name, body in setting.envelfos.items()
+                if isinstance(body, Envelope) and body.stage_controls
+            }
+            for setting in settings
+        ]
         self.control_sources = list(control_sources or [])
-        for setting in settings:
+        for setting, stage_envelopes in zip(
+            settings, self.stage_envelopes, strict=True
+        ):
+            release_timings: dict[str, ReleaseTiming] = {}
+            for binding in setting.bindings:
+                if (
+                    isinstance(binding, processing.GeneratorBinding)
+                    and binding.reference in stage_envelopes
+                    and release_timings.setdefault(
+                        binding.reference, binding.release_timing
+                    )
+                    != binding.release_timing
+                ):
+                    raise EngineError(
+                        "A stage-controlled envelope requires one release timing"
+                    )
             scopes = {s.name: s.scope for s in setting.modulation.sources}
             self.control_sources.extend(
                 (scopes[b.name], b.control, b.smoothing)
                 for b in setting.bindings
                 if isinstance(b, ControlBinding)
+            )
+            self.control_sources.extend(
+                ("part", name, Fraction(0))
+                for body in setting.envelfos.values()
+                if isinstance(body, Envelope)
+                for stage in body.stage_controls
+                for name in sorted(
+                    stage.duration_depths.keys() | stage.target_depths.keys()
+                )
             )
         self.control_sources = list(dict.fromkeys(self.control_sources))
         self.new_context("instrument", None, None, 0, {})
@@ -989,6 +1025,18 @@ class ControlRenderer:
             ),
             None,
         )
+
+    def stage_control_value(self, part: str, name: str, frame: int) -> float:
+        context = self.context("part", part, None)
+        if context is not None:
+            for ramp in self.contexts[context].ramps:
+                if ramp.control == name and not ramp.state.smoothing:
+                    if ramp.state.at > Fraction(frame, self.sample_rate):
+                        raise EngineError(
+                            "Sampler stage entry precedes its control frame"
+                        )
+                    return ramp.state.target
+        raise EngineError(f"Missing sampler stage control: {name}")
 
     def apply(
         self, action: instrument_trace.TraceAction, active_voice_ids: Collection[str]
@@ -1086,6 +1134,10 @@ class ControlRenderer:
                     and (source.part, source.trigger_id)
                     == (action.part, action.trigger_id)
                 ):
+                    if source.name in self.stage_envelopes[source.setting]:
+                        raise EngineError(
+                            "Stage-controlled envelopes do not accept authored commands"
+                        )
                     node = self.programs[source.setting].outputs[source.binding_name]
                     self._graph_event(
                         source.setting,
@@ -1202,6 +1254,11 @@ class ControlRenderer:
     ) -> dict[str, int]:
         result: dict[str, int] = {}
         setting = next(i for i, s in enumerate(self.settings) if s is settings)
+        if (
+            self.stage_envelopes[setting]
+            and self.context("part", action.part, None) is None
+        ):
+            self.new_context("part", action.part, None, 0, {})
         bindings = {b.name: b for b in settings.bindings}
         for source in settings.modulation.sources:
             binding = bindings[source.name]
@@ -1272,7 +1329,10 @@ class ControlRenderer:
                         (
                             i
                             for i, e in enumerate(self.envelopes)
-                            if binding.reference in self.patch_children[setting]
+                            if (
+                                binding.reference in self.patch_children[setting]
+                                or binding.reference in self.stage_envelopes[setting]
+                            )
                             and (e.setting, e.name, e.voice_id)
                             == (setting, binding.reference, action.voice_id)
                         ),
@@ -1381,7 +1441,9 @@ class ControlRenderer:
                 and binding.release_timing == ReleaseTiming.voice
                 else Fraction(action.tick, self.sample_rate)
             )
-            if at > Fraction(action.tick, self.sample_rate):
+            if source.name in self.stage_envelopes[source.setting] or at > Fraction(
+                action.tick, self.sample_rate
+            ):
                 self.envelopes[index] = source.model_copy(
                     update={"pending_release": at}
                 )
@@ -1400,7 +1462,7 @@ class ControlRenderer:
             self.graphs.pop(f"{setting}:{voice_id}", None)
             self.audio_lfos.pop(f"{setting}:{voice_id}", None)
         self.envelopes = [
-            s.model_copy(update={"pending_release": None})
+            s.model_copy(update={"pending_release": None, "stage_entry": None})
             if s.voice_id == voice_id
             else s
             for s in self.envelopes
@@ -1514,6 +1576,13 @@ class ControlRenderer:
         external: dict[str, np.ndarray] = {}
         for binding in bindings:
             body = settings.envelfos[binding.reference]
+            node = program.outputs[binding.name]
+            if stages := self.stage_envelopes[setting].get(binding.reference):
+                if node not in external:
+                    external[node] = self._stage_samples(
+                        stages, sources[binding.name], start, frames
+                    )
+                continue
             if isinstance(body, LFO) and body.scope != "voice":
                 index = sources[binding.name]
                 if index not in self.cached_lfos:
@@ -1522,7 +1591,7 @@ class ControlRenderer:
                     self.cached_lfos[index] = self._source_samples(
                         body, state, start, frames
                     )
-                external[program.outputs[binding.name]] = self.cached_lfos[index]
+                external[node] = self.cached_lfos[index]
         if voice_id is None:
             return {b.name: external[program.outputs[b.name]] for b in bindings}
         key = f"{setting}:{voice_id}"
@@ -1666,6 +1735,44 @@ class ControlRenderer:
                 )
             self.graphs[key] = state
             i += count
+        return result
+
+    def _stage_samples(
+        self, stages: StageEntryEnvelope, index: int, start: int, frames: int
+    ) -> np.ndarray:
+        source = self.envelopes[index]
+
+        def observe(name: str, frame: int) -> float:
+            return self.stage_control_value(source.part, name, frame)
+
+        state = source.stage_entry or stages.start(start, observe)
+        pending = source.pending_release
+        release = ceil(pending * self.sample_rate) if pending is not None else None
+        result = np.ones((frames, 2))
+        frame = start
+        stop = start + frames
+        while frame < stop:
+            if release is not None and release <= frame:
+                state = stages.note_off(state, frame, observe)
+                release = None
+                pending = None
+            else:
+                state = stages.settle(state, frame, observe)
+            boundary = min(stop, release) if release is not None else stop
+            if state.end_frame is None:
+                result[frame - start : boundary - start, 0] = state.target
+            else:
+                boundary = min(boundary, state.end_frame)
+                result[frame - start : boundary - start, 0] = np.fromiter(
+                    (stages.value(state, at).value for at in range(frame, boundary)),
+                    dtype=np.float64,
+                    count=boundary - frame,
+                )
+            frame = boundary
+        state = stages.settle(state, stop - 1, observe)
+        self.envelopes[index] = source.model_copy(
+            update={"stage_entry": state, "pending_release": pending}
+        )
         return result
 
     def _source_samples(
