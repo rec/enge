@@ -1759,10 +1759,11 @@ class ControlRenderer:
             else:
                 state = stages.settle(state, frame, observe)
             boundary = min(stop, release) if release is not None else stop
-            if state.end_frame is None:
+            if (next_boundary := stages.next_boundary(state)) is not None:
+                boundary = min(boundary, next_boundary)
+            if state.end_frame is None or frame >= state.end_frame:
                 result[frame - start : boundary - start, 0] = state.target
             else:
-                boundary = min(boundary, state.end_frame)
                 result[frame - start : boundary - start, 0] = np.fromiter(
                     (stages.value(state, at).value for at in range(frame, boundary)),
                     dtype=np.float64,

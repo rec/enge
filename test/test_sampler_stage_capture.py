@@ -12,6 +12,7 @@ from ufor.samples.instrument import SampleInstrumentScore
 from enge import live, sample_instrument
 
 
+@pytest.mark.parametrize("dynamic", [False, True], ids=["stage-entry", "dynamic"])
 @pytest.mark.parametrize(
     ("backend", "generated", "named"),
     [
@@ -43,6 +44,7 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
     backend: Literal["numpy", "native", "live"],
     generated: bool,
     named: bool,
+    dynamic: bool,
     tmp_path: Path,
 ) -> None:
     rate = 48000
@@ -83,6 +85,37 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
             },
         ],
     }
+    if dynamic:
+        slot["envelope"] = {
+            "dynamic_stage_controls": True,
+            "segments": [
+                {"duration": "1/750 s", "to": 0.25},
+                {"duration": "1/6000 s", "to": 0.5},
+            ],
+            "release": [
+                {"duration": "1/1000 s", "to": 0.25},
+                {"duration": "1/6000 s", "to": 0},
+            ],
+            "stage_controls": [
+                {
+                    "phase": "on",
+                    "segment_index": 0,
+                    "duration_depths": {"slow": "-1/750 s"},
+                    "target_depths": {"accent": 0.5},
+                },
+                {
+                    "phase": "on",
+                    "segment_index": 1,
+                    "duration_depths": {"tail": "1/1500 s"},
+                    "target_depths": {"tail": 0.25},
+                },
+                {
+                    "phase": "release",
+                    "segment_index": 0,
+                    "duration_depths": {"slow": "-1/1000 s"},
+                },
+            ],
+        }
     if named:
         contour = slot["envelope"] | {"kind": "envelope"}
         slot["envelope"] = {
@@ -147,15 +180,47 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
             tick=111, ordinal=0, scope="part", part="main", control="tail", value=0
         ),
     ]
-    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
     expected = np.zeros((rate, 2))
-    expected[104:107, 0] += [0, 5 / 48, 5 / 16]
-    expected[107:109, 0] += [0.75, 19 / 24]
-    expected[109:115, 0] += (5 / 6) * (1 - np.arange(6) / 6)
-    if named:
-        expected **= 2
-    other = np.r_[0, 0.125, 0.5 * (1 - np.arange(4) / 4)]
-    expected[104:110, 0] += other**2 if named else other
+    if dynamic:
+        events = [
+            events[0],
+            *(
+                ControlChange(
+                    tick=t, ordinal=o, scope="part", part="main", control=c, value=v
+                )
+                for t, o, c, v in (
+                    (116, 0, "accent", 1),
+                    (116, 1, "slow", 0.875),
+                    (134, 0, "tail", 1),
+                    (151, 0, "slow", 0),
+                    (161, 0, "slow", 1),
+                )
+            ),
+            Release(tick=152, ordinal=0, part="main", trigger_id="a"),
+        ]
+        events.sort(key=lambda e: (e.tick, e.ordinal))
+        ramp = expected[:, 0]
+        ramp[104:120] = 0.25 * np.arange(16) / 64
+        attack = ramp[119]
+        ramp[120:128] = attack + (0.5 - attack) * np.arange(8) / 8
+        ramp[128:136] = 0.5
+        ramp[136:152] = attack + (0.75 - attack) * np.arange(16, 32) / 40
+        release = ramp[151]
+        ramp[152:168] = release + (0.25 - release) * np.arange(16) / 48
+        ramp[168:176] = 0.25 * (1 - np.arange(8) / 8)
+        if named:
+            expected **= 2
+        partitions = (0, 102, 106, 119, 120, 125, 136, 140, 152, 159, 168, 173, rate)
+    else:
+        expected[104:107, 0] += [0, 5 / 48, 5 / 16]
+        expected[107:109, 0] += [0.75, 19 / 24]
+        expected[109:115, 0] += (5 / 6) * (1 - np.arange(6) / 6)
+        if named:
+            expected **= 2
+        other = np.r_[0, 0.125, 0.5 * (1 - np.arange(4) / 4)]
+        expected[104:110, 0] += other**2 if named else other
+        partitions = (0, 102, 106, 108, 110, rate)
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
     expected *= 0.25
     if generated:
         expected[104:, 0] *= np.cos(2 * np.pi * 440 * np.arange(rate - 104) / rate)
@@ -163,7 +228,7 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
     output = np.empty_like(expected)
     saved_live = None
     saved_offline = None
-    for start, end in pairwise((0, 102, 106, 108, 110, rate)):
+    for start, end in pairwise(partitions):
         selected = [a for a in actions if start <= a.tick < end]
         if backend == "live":
             engine = live.NativeLiveEngine(
@@ -183,8 +248,10 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
             output[start:end] = sampler.advance(selected, start, end)
             snapshot = sampler.snapshot()
             if named and end == 106:
-                assert {e.part for e in snapshot.envelopes} == {"main", "other"}
-                assert len(snapshot.envelopes) == 2
+                assert {e.part for e in snapshot.envelopes} == (
+                    {"main"} if dynamic else {"main", "other"}
+                )
+                assert len(snapshot.envelopes) == (1 if dynamic else 2)
                 assert all(e.stage_entry is not None for e in snapshot.envelopes)
             saved_offline = snapshot.model_dump_json()
     check_audio(tmp_path / f"sampler-stage-controls-{backend}.wav", output, expected)

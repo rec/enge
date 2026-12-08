@@ -233,7 +233,14 @@ fn stage_envelope(
             .collect::<PyResult<_>>()?;
         parts[spec.segment_index].controls = controls;
     }
-    Ok(StageEntryEnvelope::prepare(*initial, on, release, sample_rate).map_err(core_error)?)
+    Ok(StageEntryEnvelope::prepare_controlled(
+        *initial,
+        on,
+        release,
+        sample_rate,
+        body.dynamic_stage_controls(),
+    )
+    .map_err(core_error)?)
 }
 
 pub(super) fn lfos(

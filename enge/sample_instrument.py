@@ -1005,7 +1005,9 @@ class OfflineSampler:
                         break
                     state = renderer.stage_entry
                     assert state is not None
-                    if state.end_frame is not None:
+                    if (boundary := stages.next_boundary(state)) is not None:
+                        size = min(size, boundary - position)
+                    if state.end_frame is not None and state.end_frame > position:
                         size = min(size, state.end_frame - position)
                 if isinstance(renderer, sampler.SampleVoiceRenderer):
                     assert sample is not None

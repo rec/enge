@@ -415,7 +415,7 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
             raise EngineError(
                 "Stage-controlled amplitude requires sampler part controls"
             )
-        if state.end_frame is None:
+        if state.end_frame is None or state.at >= state.end_frame:
             return np.array(
                 [[0, frames, state.target, 0, 0, 1, 0, 0]], dtype=np.float64
             )
