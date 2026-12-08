@@ -114,6 +114,9 @@ class SamplerSnapshot(Model, frozen=True):
     callback_depth_states: dict[str, list[control.CallbackControlState]] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
+    callback_depth_default: list[control.CallbackControlState] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
     envelope_controller_numbers: dict[str, int] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -531,6 +534,8 @@ class OfflineSampler:
             )
         }
         self._callback_depth_states: dict[str, list[control.CallbackControlState]] = {}
+        self._callback_depth_default: list[control.CallbackControlState] = []
+        self._callback_depth_next_default: list[control.CallbackControlState] = []
         self._callback_depth_samples: dict[str, list[np.ndarray]] = {}
         self._callback_depth_next: dict[str, list[control.CallbackControlState]] = {}
         self.stage_control_names: dict[str, list[str]] = {}
@@ -691,6 +696,8 @@ class OfflineSampler:
             self.envelope_callback = None
             self._callback_tracks.clear()
             self._callback_depth_states = self._callback_depth_next
+            self._callback_depth_default = self._callback_depth_next_default
+            self._callback_depth_next_default = []
             self._callback_depth_next = {}
             self._callback_depth_samples.clear()
         return output
@@ -715,6 +722,7 @@ class OfflineSampler:
             backend=self.backend,
             envelope_callback=self.envelope_callback,
             callback_depth_states=self._callback_depth_states,
+            callback_depth_default=self._callback_depth_default,
             envelope_controller_numbers=self.envelope_controller_numbers,
             tempo_map=self.controls.tempo_map,
             effect_buses={
@@ -724,11 +732,16 @@ class OfflineSampler:
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
         callback = snapshot.envelope_callback
+        defaults = (
+            (snapshot.callback_depth_default,)
+            if snapshot.callback_depth_default
+            else ()
+        )
         if any(
             not self._callback_depth_lanes
             or len(states) != len(self._callback_depth_lanes)
             or any(not isfinite(v) for state in states for v in state)
-            for states in snapshot.callback_depth_states.values()
+            for states in (*snapshot.callback_depth_states.values(), *defaults)
         ):
             raise synth.EngineError("Snapshot has incompatible callback depth state")
         if snapshot.envelope_controller_numbers != self.envelope_controller_numbers or (
@@ -885,6 +898,8 @@ class OfflineSampler:
         self.envelope_callback = callback
         self._callback_tracks.clear()
         self._callback_depth_states = snapshot.callback_depth_states
+        self._callback_depth_default = snapshot.callback_depth_default
+        self._callback_depth_next_default = []
         self._callback_depth_next = {}
         self._callback_depth_samples.clear()
         for name, renderer in restored_buses.items():
@@ -1348,29 +1363,44 @@ class OfflineSampler:
         samples: dict[str, list[np.ndarray]] = {}
         states: dict[str, list[control.CallbackControlState]] = {}
         frames = callback.end - callback.start
-        for part in parts:
-            tracks = self._part_callback_tracks(part)
-            previous = self._callback_depth_states.get(part)
+        default = self._callback_depth_default
+        for part in (*parts, None):
+            tracks = self._part_callback_tracks(part) if part is not None else {}
+            previous = (
+                self._callback_depth_states.get(part, default)
+                if part is not None
+                else default
+            )
             part_samples = []
             part_states = []
-            for index, (name, points, step, smoothing) in enumerate(
+            for index, (name, points, step, smoothing, initial) in enumerate(
                 self._callback_depth_lanes
             ):
-                track = tracks[name]
+                track = tracks.get(name)
                 signal, state = _native.sample_callback_control(
                     list(points),
                     step,
                     float(smoothing),
                     self.definition.sample_rate,
-                    track.initial,
-                    list(track.events),
-                    previous[index] if previous is not None else None,
+                    track.initial
+                    if track
+                    else self.controls.declarations[name].default,
+                    list(track.events) if track else [],
+                    previous[index]
+                    if previous
+                    else (initial, initial, 0.0)
+                    if initial is not None
+                    else None,
                     frames,
                 )
-                part_samples.append(np.column_stack((signal, np.ones(frames))))
+                if part is not None:
+                    part_samples.append(np.column_stack((signal, np.ones(frames))))
                 part_states.append(state)
-            samples[part] = part_samples
-            states[part] = part_states
+            if part is None:
+                self._callback_depth_next_default = part_states
+            else:
+                samples[part] = part_samples
+                states[part] = part_states
         self._callback_depth_samples = samples
         self._callback_depth_next = states
 
@@ -1638,7 +1668,9 @@ class PersistentSampler(OfflineSampler):
             names = []
             scopes = []
             events: dict[int, str] = {}
-            callback_controls: list[tuple[int, str, list[float], float, float]] = []
+            callback_controls: list[
+                tuple[int, str, list[float], float, float, float | None]
+            ] = []
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
             route_depth_parameters: list[tuple[int, int, int]] = []
@@ -1747,8 +1779,8 @@ class PersistentSampler(OfflineSampler):
                 rows.append(controls)
                 events.update({len(names) + i: k for i, k in prepared[19].items()})
                 callback_controls.extend(
-                    (len(names) + i, name, points, step, duration)
-                    for i, name, points, step, duration in prepared[24]
+                    (len(names) + i, name, points, step, duration, initial)
+                    for i, name, points, step, duration, initial in prepared[24]
                 )
                 smoothing.extend(prepared[1])
                 parameters[group * 6 : group * 6 + 6] = prepared[2][:6]

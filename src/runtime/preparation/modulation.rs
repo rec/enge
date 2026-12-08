@@ -398,6 +398,7 @@ pub(crate) fn prepare_modulation(
                         response.points().to_vec(),
                         response.step() as f32,
                         (duration.numerator() as f64 / duration.denominator() as f64) as f32,
+                        response.initial().map(|value| value as f32),
                     ));
                     (0, 1)
                 } else {

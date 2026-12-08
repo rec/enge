@@ -2,7 +2,7 @@ use crate::control::callback::{CallbackControlState, fill_callback_control, map_
 use crate::error::{NativeError, NativeResult};
 use ufor::samples::controls::FrameRamp;
 
-pub(crate) type CallbackControlInput = (usize, String, Vec<f64>, f32, f32);
+pub(crate) type CallbackControlInput = (usize, String, Vec<f64>, f32, f32, Option<f32>);
 
 #[derive(Clone, PartialEq)]
 struct Lane {
@@ -11,6 +11,7 @@ struct Lane {
     points: Vec<f64>,
     step: f32,
     smooth_frames: usize,
+    initial: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -18,6 +19,8 @@ pub(super) struct CallbackControls {
     lanes: Vec<Lane>,
     routes: Vec<Option<usize>>,
     states: Vec<Option<CallbackControlState>>,
+    default_states: Vec<CallbackControlState>,
+    default_samples: Vec<f64>,
     samples: Vec<f64>,
     maximum_frames: usize,
     offset: usize,
@@ -34,7 +37,7 @@ impl CallbackControls {
         let invalid = NativeError::Message("Invalid callback depth control");
         let mut routes = vec![None; definitions.len()];
         let mut lanes: Vec<Lane> = Vec::new();
-        for (source, control, points, step, smoothing) in inputs {
+        for (source, control, points, step, smoothing, initial) in inputs {
             let d = definitions.get(source).ok_or(invalid)?;
             if routes[source].is_some()
                 || d.scope != 1
@@ -47,6 +50,7 @@ impl CallbackControls {
                 || step < 0.0
                 || !smoothing.is_finite()
                 || smoothing < 0.0
+                || initial.is_some_and(|v| !v.is_finite() || v.abs() > f32::MAX / 4.0)
             {
                 return Err(invalid);
             }
@@ -58,6 +62,7 @@ impl CallbackControls {
                         && l.points == points
                         && l.step == step
                         && l.smooth_frames == smooth_frames
+                        && l.initial == initial
                 })
                 .unwrap_or_else(|| {
                     lanes.push(Lane {
@@ -66,6 +71,7 @@ impl CallbackControls {
                         points,
                         step,
                         smooth_frames,
+                        initial,
                     });
                     lanes.len() - 1
                 });
@@ -78,10 +84,20 @@ impl CallbackControls {
             .try_reserve_exact(sample_count)
             .map_err(|_| invalid)?;
         samples.resize(sample_count, 0.0);
+        let default_states = lanes
+            .iter()
+            .map(|lane| {
+                CallbackControlState::new(lane.initial.unwrap_or_else(|| {
+                    map_control(&lane.points, definitions[lane.source].default as f32)
+                }))
+            })
+            .collect();
         Ok(Self {
             lanes,
             routes,
             states: vec![None; count],
+            default_states,
+            default_samples: vec![0.0; maximum_frames],
             samples,
             maximum_frames,
             offset: 0,
@@ -128,9 +144,7 @@ impl CallbackControls {
                         .then(|| (a[0] as usize, a[3] as f32))
                 });
                 let slot = context * self.lanes.len() + index;
-                let mut state = self.states[slot].unwrap_or_else(|| {
-                    CallbackControlState::new(map_control(&lane.points, initial))
-                });
+                let mut state = self.states[slot].unwrap_or(self.default_states[index]);
                 let start = slot * self.maximum_frames;
                 fill_callback_control(
                     &lane.points,
@@ -143,6 +157,17 @@ impl CallbackControls {
                 )?;
                 self.states[slot] = Some(state);
             }
+        }
+        for (lane, state) in self.lanes.iter().zip(&mut self.default_states) {
+            fill_callback_control(
+                &lane.points,
+                lane.step,
+                lane.smooth_frames,
+                definitions[lane.source].default as f32,
+                std::iter::empty(),
+                state,
+                &mut self.default_samples[..frames],
+            )?;
         }
         Ok(())
     }

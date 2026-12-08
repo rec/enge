@@ -374,12 +374,12 @@ def test_shared_lfo_applies_independent_pitch_and_volume_depths(
 @pytest.mark.parametrize(
     ("depth_operation", "default_depth"), [("add", 0.0), ("multiply", 0.5)]
 )
-@pytest.mark.parametrize("timing", ["event", "continuous", "stepped"])
+@pytest.mark.parametrize("timing", ["event", "continuous", "stepped", "seeded"])
 def test_envelope_route_depth_tracks_controls_through_release(
     tmp_path: Path,
     depth_operation: Literal["add", "multiply"],
     default_depth: float,
-    timing: Literal["event", "continuous", "stepped"],
+    timing: Literal["event", "continuous", "stepped", "seeded"],
 ) -> None:
     rate = 48_000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -450,17 +450,23 @@ def test_envelope_route_depth_tracks_controls_through_release(
         },
     )
     callback = timing != "event"
+    tolerance = 1e-6 if timing == "seeded" else 2e-7 if callback else 1e-10
+    seed = 0.25 if timing == "seeded" else 0.0
+    smooth_frames = 480 if timing == "seeded" else 48
     if callback:
         slot["bindings"][1].update(
-            smoothing="1/1000 s",
+            smoothing="1/100 s" if timing == "seeded" else "1/1000 s",
             callback={
                 "points": [0, 0.25, 1],
                 "step": 0.25 if timing == "stepped" else 0,
+                "initial": seed if timing == "seeded" else None,
             },
         )
     document = instrument.SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, {"asset": np.full((rate, 2), 0.125)})
     note_on = 1038 if callback else 0
+    if timing == "seeded":
+        note_on = 270
     release, change_in_release = 2000, 3080 if callback else 3001
     actions = sample_instrument.prepare_trace(
         prepared,
@@ -493,14 +499,15 @@ def test_envelope_route_depth_tracks_controls_through_release(
             targets = np.interp(
                 frames, [first, 1000, second, change_in_release], [0, 0.25, 0.25, 1]
             )
-        current = endpoint = speed = 0.0
+        current = endpoint = seed
+        speed = 0.0
         for start in range(0, rate, 257):
             end = min(start + 257, rate)
             for group in range(start, end, 16):
                 last = min(group + 16, end)
                 target = targets[last - 1]
                 if target != endpoint:
-                    speed = (target - current) / max(48, last - group)
+                    speed = (target - current) / max(smooth_frames, last - group)
                     endpoint = target
                 for index in range(group, last):
                     current = (
@@ -545,7 +552,7 @@ def test_envelope_route_depth_tracks_controls_through_release(
             tmp_path / f"envelope-depth-{backend}.wav",
             actual,
             expected,
-            atol=2e-7 if callback else 1e-10,
+            atol=tolerance,
         )
 
     if callback:
@@ -554,6 +561,8 @@ def test_envelope_route_depth_tracks_controls_through_release(
         )
         actual = np.empty_like(expected)
         replay_after = {1000 // 257 * 257 + 257, change_in_release // 257 * 257 + 257}
+        if timing == "seeded":
+            replay_after.add(257)
         for start in range(0, rate, 257):
             end = min(start + 257, rate)
             queued = {"sample": [a for a in actions if start <= a.tick < end]}
@@ -564,7 +573,9 @@ def test_envelope_route_depth_tracks_controls_through_release(
                 replay = np.empty_like(actual[start:end])
                 engine.advance_into(queued, [], start, end, replay)
                 np.testing.assert_array_equal(replay, actual[start:end])
-        check_audio(tmp_path / "envelope-depth-live.wav", actual, expected, atol=2e-7)
+        check_audio(
+            tmp_path / "envelope-depth-live.wav", actual, expected, atol=tolerance
+        )
         return
     engine = live.NativeLiveEngine(
         {"sample": sample_instrument.PersistentSampler(prepared)}, rate

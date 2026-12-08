@@ -15,14 +15,20 @@ from ufor.samples.processing import ControlBinding
 
 from . import _native
 
-type CallbackControlKey = tuple[str, tuple[float, ...], float, Fraction]
+type CallbackControlKey = tuple[str, tuple[float, ...], float, Fraction, float | None]
 type CallbackControlState = tuple[float, float, float]
 
 
 def callback_control_key(binding: ControlBinding) -> CallbackControlKey:
     response = binding.callback
     assert response is not None
-    return binding.control, tuple(response.points), response.step, binding.smoothing
+    return (
+        binding.control,
+        tuple(response.points),
+        response.step,
+        binding.smoothing,
+        response.initial,
+    )
 
 
 class NativeTempoMap(TempoMap):
