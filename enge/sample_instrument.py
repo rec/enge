@@ -9,12 +9,13 @@ from typing import Literal
 import numpy as np
 from envelfo import patch
 from envelfo.audio_lfo import AudioLFO, AudioLFOState
+from envelfo.callback_envelope import CallbackControl, CallbackEnvelope
 from envelfo.stage_capture import StageEntryEnvelope
 from pydantic import ConfigDict, Field, TypeAdapter
 from ufor import audio_effects, instrument_trace
 from ufor.base import Model
 from ufor.control import TempoMap
-from ufor.envelfo import LFO, Patch
+from ufor.envelfo import LFO, Envelope, Patch
 from ufor.events import PerformanceEvent
 from ufor.samples import (
     crossfade,
@@ -36,6 +37,7 @@ from . import (
 )
 
 STEREO_TARGETS = ("stereo_balance", "stereo_width", "stereo_position")
+_TRACE_ACTIONS = TypeAdapter(list[trace.Action])
 
 
 class PreparedSpatial(Model, frozen=True):
@@ -83,6 +85,13 @@ class SampleVoiceSnapshot(Model, frozen=True):
     crossfade_sources: list[int]
 
 
+class EnvelopeCallback(Model, frozen=True):
+    start: int = Field(strict=True, ge=0)
+    end: int = Field(strict=True, gt=0)
+    actions: list[trace.Action]
+    carried: dict[str, dict[str, float]]
+
+
 class SamplerSnapshot(Model, frozen=True):
     control_interval: int = Field(strict=True, gt=0)
     definition: instrument.SampleInstrumentScore
@@ -99,6 +108,12 @@ class SamplerSnapshot(Model, frozen=True):
         default_factory=dict, exclude_if=lambda v: not v
     )
     backend: Literal["numpy", "native"]
+    envelope_callback: EnvelopeCallback | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    envelope_controller_numbers: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     tempo_map: TempoMap | None = Field(default=None, exclude_if=lambda v: v is None)
     effect_buses: dict[str, effects.EffectSnapshot] = Field(
         default_factory=dict, exclude_if=lambda v: not v
@@ -248,7 +263,7 @@ def prepare_trace_window(
         clock=clock,
         checkpoint=checkpoint,
     )
-    return TypeAdapter(list[trace.Action]).validate_json(actions), saved
+    return _TRACE_ACTIONS.validate_json(actions), saved
 
 
 def _resolve_slots(
@@ -404,6 +419,7 @@ class OfflineSampler:
         control_interval: int = 1,
         *,
         tempo_map: TempoMap | None = None,
+        envelope_controller_numbers: dict[str, int] | None = None,
     ) -> None:
         if backend not in ("numpy", "native"):
             raise synth.EngineError(f"Unknown sampler backend: {backend}")
@@ -494,14 +510,25 @@ class OfflineSampler:
         self.common_settings = definition.document.body.settings
         self.slot_settings = definition.settings
         self.stage_envelopes: dict[str, StageEntryEnvelope] = {}
+        self.callback_envelopes: dict[str, CallbackEnvelope] = {}
+        self.envelope_controller_numbers = dict(envelope_controller_numbers or {})
+        self.envelope_callback: EnvelopeCallback | None = None
+        self._callback_tracks: dict[str, dict[str, CallbackControl]] = {}
         self.stage_control_names: dict[str, list[str]] = {}
         for name, settings in self.slot_settings.items():
             amplitude = settings.envelope or self.common_settings.envelope
             assert amplitude is not None
             if amplitude.stage_controls:
-                self.stage_envelopes[name] = StageEntryEnvelope.prepare(
-                    amplitude, definition.sample_rate
-                )
+                if amplitude.stage_control_timing == "callback":
+                    self.callback_envelopes[name] = CallbackEnvelope.prepare(
+                        amplitude,
+                        definition.sample_rate,
+                        self.envelope_controller_numbers,
+                    )
+                else:
+                    self.stage_envelopes[name] = StageEntryEnvelope.prepare(
+                        amplitude, definition.sample_rate
+                    )
                 self.stage_control_names[name] = sorted(
                     {
                         control
@@ -510,6 +537,22 @@ class OfflineSampler:
                         | stage.target_depths.keys()
                     }
                 )
+        self._callback_control_names = sorted(
+            {
+                control
+                for name in self.callback_envelopes
+                for control in self.stage_control_names[name]
+            }
+            | {
+                name
+                for setting in (self.common_settings, *self.slot_settings.values())
+                for body in setting.envelfos.values()
+                if isinstance(body, Envelope)
+                and body.stage_control_timing == "callback"
+                for stage in body.stage_controls
+                for name in stage.duration_depths.keys() | stage.target_depths.keys()
+            }
+        )
         self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
         if backend == "native":
             common_bands = self.common_settings.processing.equalizer
@@ -546,21 +589,81 @@ class OfflineSampler:
                 for name in names
             ],
             allow_stopped_transport=True,
+            envelope_controller_numbers=self.envelope_controller_numbers,
         )
 
     def advance(
-        self, actions: list[instrument_trace.TraceAction], start: int, end: int
+        self,
+        actions: list[instrument_trace.TraceAction],
+        start: int,
+        end: int,
+        *,
+        callback_end: int | None = None,
     ) -> np.ndarray:
-        output = synth.render_actions(
-            actions,
-            start,
-            end,
-            self.frame,
-            len(self.definition.channels),
-            self._render,
-            self._apply,
-        )
+        """Render an interval. Supply a complete action batch when starting a callback.
+
+        For a prefix, render through `end` and continue with empty batches until
+        `callback_end`. The snapshot retains the declared callback and its actions.
+        """
+        if self._callback_control_names:
+            if start != self.frame or end <= start:
+                raise synth.EngineError(
+                    "advance must continue from the current nonempty interval"
+                )
+            callback = self.envelope_callback
+            if callback is None:
+                if type(callback_end) is not int or callback_end < end:
+                    raise synth.EngineError(
+                        "Callback envelope timing requires a complete callback"
+                    )
+                if any(not start <= a.tick < callback_end for a in actions):
+                    raise synth.EngineError(
+                        "Actions must belong to the declared callback"
+                    )
+                carried = {
+                    c.part: {
+                        r.control: r.state.target
+                        for r in c.ramps
+                        if not r.state.smoothing
+                    }
+                    for c in self.controls.contexts
+                    if c.scope == "part" and c.part is not None
+                }
+                callback = EnvelopeCallback(
+                    start=start,
+                    end=callback_end,
+                    actions=_TRACE_ACTIONS.validate_python(actions),
+                    carried=carried,
+                )
+                self.envelope_callback = callback
+            elif actions or callback_end is not None or end > callback.end:
+                raise synth.EngineError(
+                    "Continue the declared callback without submitting actions"
+                )
+            actions = [a for a in callback.actions if start <= a.tick < end]
+        elif callback_end is not None:
+            raise synth.EngineError("Callback bounds require a callback-timed envelope")
+        if self.envelope_callback is not None:
+            self.controls.envelope_callback = (
+                self.envelope_callback.start,
+                self._part_callback_tracks,
+            )
+        try:
+            output = synth.render_actions(
+                actions,
+                start,
+                end,
+                self.frame,
+                len(self.definition.channels),
+                self._render,
+                self._apply,
+            )
+        finally:
+            self.controls.envelope_callback = None
         self.frame = end
+        if self.envelope_callback is not None and end == self.envelope_callback.end:
+            self.envelope_callback = None
+            self._callback_tracks.clear()
         return output
 
     def snapshot(self) -> SamplerSnapshot:
@@ -581,6 +684,8 @@ class OfflineSampler:
                 for k, lfos in self.controls.audio_lfos.items()
             },
             backend=self.backend,
+            envelope_callback=self.envelope_callback,
+            envelope_controller_numbers=self.envelope_controller_numbers,
             tempo_map=self.controls.tempo_map,
             effect_buses={
                 n: b.renderer.snapshot() for n, b in self.effect_buses.items()
@@ -588,6 +693,21 @@ class OfflineSampler:
         ).model_copy(deep=True)
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
+        callback = snapshot.envelope_callback
+        if snapshot.envelope_controller_numbers != self.envelope_controller_numbers or (
+            callback is not None
+            and (
+                not self._callback_control_names
+                or not callback.start < snapshot.frame < callback.end
+                or any(
+                    not callback.start <= a.tick < callback.end
+                    for a in callback.actions
+                )
+            )
+        ):
+            raise synth.EngineError(
+                "Snapshot has incompatible envelope callback timing"
+            )
         if snapshot.tempo_map != self.controls.tempo_map:
             raise synth.EngineError("Sampler snapshot tempo map does not match")
         if snapshot.control_interval != self.controls.control_interval:
@@ -616,12 +736,28 @@ class OfflineSampler:
             raise synth.EngineError(
                 "Snapshot has incompatible modulation envelope stage state"
             )
+        if any(
+            source.callback_state is not None
+            and (
+                not 0 <= source.setting < len(self.controls.stage_envelopes)
+                or not isinstance(
+                    self.controls.stage_envelopes[source.setting].get(source.name),
+                    CallbackEnvelope,
+                )
+                or source.stage_entry is not None
+            )
+            for source in snapshot.envelopes
+        ):
+            raise synth.EngineError(
+                "Snapshot has incompatible modulation envelope callback state"
+            )
         for voice in snapshot.voices:
             slot = self.slots.get(voice.template)
             if slot is None:
                 raise synth.EngineError("Snapshot voice has no prepared sample slot")
             renderer = voice.renderer
-            has_stages = slot.name in self.stage_envelopes
+            callback_timing = slot.name in self.callback_envelopes
+            has_stages = slot.name in self.stage_envelopes or callback_timing
             if has_stages != bool(renderer.definition.envelope.stage_controls):
                 raise synth.EngineError("Snapshot has incompatible sampler stage state")
             if has_stages:
@@ -631,7 +767,12 @@ class OfflineSampler:
                 )
                 if (
                     renderer.definition.envelope != amplitude
-                    or (renderer.frame_count > 0 and renderer.stage_entry is None)
+                    or (renderer.callback_state is not None) != callback_timing
+                    or (
+                        renderer.frame_count > 0
+                        and renderer.stage_entry is None
+                        and renderer.callback_state is None
+                    )
                     or (
                         renderer.stage_entry is not None
                         and renderer.stage_entry.at >= snapshot.frame
@@ -704,6 +845,8 @@ class OfflineSampler:
         self.controls.patches = snapshot.patches
         self.controls.graphs = snapshot.graphs
         self.controls.audio_lfos = audio_lfos
+        self.envelope_callback = callback
+        self._callback_tracks.clear()
         for name, renderer in restored_buses.items():
             self.effect_buses[name].renderer = renderer
 
@@ -797,10 +940,11 @@ class OfflineSampler:
             )
         settings = self.slot_settings[slot.name]
         common = self.common_settings
+        if envelope := self.callback_envelopes.get(slot.name):
+            renderer.callback_state = envelope.start()
         if (
-            slot.name in self.stage_envelopes
-            and self.controls.context("part", action.part, None) is None
-        ):
+            slot.name in self.stage_envelopes or slot.name in self.callback_envelopes
+        ) and (self.controls.context("part", action.part, None) is None):
             self.controls.new_context("part", action.part, None, 0, {})
         crossfade_sources: list[int] = []
         for scope, _, _ in self.crossfade_controls[slot.name]:
@@ -969,6 +1113,7 @@ class OfflineSampler:
             slot = self.slots[voice.template]
             renderer = voice.renderer
             stages = self.stage_envelopes.get(voice.template)
+            callback_envelope = self.callback_envelopes.get(voice.template)
             count = renderer.active_frames(frames)
             common = self.common_settings
             settings = self.slot_settings[voice.template]
@@ -1017,6 +1162,30 @@ class OfflineSampler:
                 if size == 0:
                     exhausted = True
                     break
+                callback_levels = None
+                if callback_envelope is not None:
+                    callback = self.envelope_callback
+                    assert callback is not None
+                    tracks = self._part_callback_tracks(voice.part)
+                    callback_state = renderer.callback_state
+                    assert callback_state is not None
+                    callback_levels = np.empty(size)
+                    note_off = renderer.release_frame
+                    for i in range(size):
+                        callback_state, value = callback_envelope.sample(
+                            callback_state,
+                            position + i - callback.start,
+                            note_off is not None
+                            and note_off <= renderer.frame_count + i,
+                            tracks,
+                        )
+                        if value.status == "complete":
+                            exhausted = True
+                            size = i
+                            break
+                        callback_levels[i] = value.value
+                    if size == 0:
+                        break
                 rate = self.definition.sample_rate
                 common_values = self.controls.values(
                     common, voice.instrument_sources, position, size
@@ -1061,6 +1230,8 @@ class OfflineSampler:
                     * slot_gains
                     * self._crossfade_gain(voice, start + offset, size)
                 )
+                if callback_levels is not None:
+                    voice_gains *= callback_levels[:size]
                 filter_values = np.concatenate((slot_filters, common_filters), axis=1)
                 if isinstance(renderer, sampler.SampleVoiceRenderer):
                     assert sample is not None
@@ -1106,6 +1277,10 @@ class OfflineSampler:
                 if slot.direct_gain != 1.0:
                     rendered *= slot.direct_gain
                 output[offset : offset + size] += rendered
+                if callback_envelope is not None:
+                    renderer.callback_state = callback_state
+                    if exhausted:
+                        break
                 offset += size
             if exhausted or renderer.complete:
                 del self.voices[voice.voice_id]
@@ -1114,6 +1289,33 @@ class OfflineSampler:
         for name, bus in self.effect_buses.items():
             bus.mix_returns(sends[name], output, start)
         return output
+
+    def _part_callback_tracks(self, part: str) -> dict[str, CallbackControl]:
+        if part in self._callback_tracks:
+            return self._callback_tracks[part]
+        callback = self.envelope_callback
+        assert callback is not None
+        carried = callback.carried.get(part, {})
+        events: dict[str, list[tuple[int, float]]] = {}
+        for action in sorted(callback.actions, key=lambda a: (a.tick, a.ordinal)):
+            if (
+                isinstance(action, instrument_trace.ControlObservation)
+                and action.scope == "part"
+                and action.part == part
+                and action.control in self._callback_control_names
+            ):
+                events.setdefault(action.control, []).append(
+                    (action.tick - callback.start, action.value)
+                )
+        tracks = {
+            name: CallbackControl(
+                carried.get(name, self.controls.declarations[name].default),
+                tuple(events.get(name, ())),
+            )
+            for name in self._callback_control_names
+        }
+        self._callback_tracks[part] = tracks
+        return tracks
 
     def _settle_amplitude_stage(
         self, voice: SampleVoiceSnapshot, stages: StageEntryEnvelope, frame: int
@@ -1204,7 +1406,12 @@ class PersistentSampler(OfflineSampler):
         self._native_bus_owner = False
 
     def advance(
-        self, actions: list[instrument_trace.TraceAction], start: int, end: int
+        self,
+        actions: list[instrument_trace.TraceAction],
+        start: int,
+        end: int,
+        *,
+        callback_end: int | None = None,
     ) -> np.ndarray:
         if self._native_bus_owner:
             raise synth.EngineError(
@@ -1212,7 +1419,7 @@ class PersistentSampler(OfflineSampler):
             )
         if len(actions) > self.action_capacity:
             raise synth.EngineError("Persistent sampler action capacity exceeded")
-        return super().advance(actions, start, end)
+        return super().advance(actions, start, end, callback_end=callback_end)
 
     def advance_into(
         self,

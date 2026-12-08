@@ -187,6 +187,11 @@ fn stage_envelope(
     sample_rate: i64,
     indices: &BTreeMap<&str, usize>,
 ) -> PyResult<StageEntryEnvelope> {
+    if body.stage_control_timing() == envelfo::StageControlTiming::Callback {
+        return Err(invalid(
+            "Native live callback envelope timing is unavailable",
+        ));
+    }
     let envelfo::Initial::Number(initial) = body.initial() else {
         return Err(invalid(
             "Stage-controlled envelope requires a numeric initial level",

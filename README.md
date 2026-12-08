@@ -149,6 +149,16 @@ NumPy, and call `advance(actions, start, end)`. The same selection is available 
 serialize voices and control ramps, and verify the score and decoded-content
 fingerprints on restore. Sampler snapshots also retain their backend and reject
 restoration into a different backend, including when no voices are active.
+
+For `stage_control_timing = "callback"` envelopes, supply
+`envelope_controller_numbers` to `OfflineSampler` with the MIDI number
+of each bound stage control. At the start of each callback, supply its
+complete action batch to `advance` and set `callback_end` to its exclusive end
+frame. To save a snapshot inside that callback, render a prefix and continue
+with empty action batches through the declared end frame. The snapshot
+retains the queued actions, carried controls, and envelope state. Both
+offline backends support this for amplitude and named modulation envelopes.
+
 For incremental preparation, call
 `sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`
 with that window's events. It returns actions and a JSON continuation at the

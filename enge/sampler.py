@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal, Self
 
 import numpy as np
 from envelfo import runtime
+from envelfo.callback_envelope import CallbackEnvelopeState
 from envelfo.stage_capture import StageEntryState
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from ufor.base import Model
@@ -336,6 +337,9 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
     stage_entry: StageEntryState | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    callback_state: CallbackEnvelopeState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     def _initialize_amplitude_states(self) -> None:
         if self.definition.envelope.stage_controls:
@@ -410,6 +414,10 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
         body = self.definition.envelope
         if not body.stage_controls:
             return super().amplitude_spans(frames, op)
+        if body.stage_control_timing == "callback":
+            if self.callback_state is None:
+                raise EngineError("Callback amplitude requires a sampler callback")
+            return np.array([[0, frames, 1, 0, 0, 1, 0, 0]], dtype=np.float64)
         state = self.stage_entry
         if state is None:
             raise EngineError(

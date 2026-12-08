@@ -12,6 +12,99 @@ from ufor.samples.instrument import SampleInstrumentScore
 from enge import live, sample_instrument
 
 
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("named", [False, True], ids=["amplitude", "named"])
+@pytest.mark.parametrize(("block_size", "refresh"), [(256, 1552), (257, 1558)])
+def test_offline_callback_envelope_restores_queued_controls(
+    backend: Literal["numpy", "native"],
+    named: bool,
+    block_size: int,
+    refresh: int,
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    source = sample_score(frames=rate).model_dump(mode="json")
+    body = source["body"]
+    body["settings"]["controls"] = {"accent": {}}
+    slot = body["slots"][0]
+    slot["mapping"]["pitch_tracking"] = False
+    slot["channels"] = [{"input": "a", "output": "left", "gain": 1}]
+    slot["envelope"] = {
+        "segments": [{"duration": "1/16 s", "to": 0.25}],
+        "release": [{"duration": "1/32 s", "to": 0}],
+        "stage_controls": [
+            {"phase": "on", "segment_index": 0, "target_depths": {"accent": 0.5}}
+        ],
+        "stage_control_timing": "callback",
+        "dynamic_stage_controls": True,
+    }
+    if named:
+        _bind_named_amplitude(slot)
+    doc = SampleInstrumentScore.model_validate(source)
+    prepared = sample_instrument.prepare(doc, {"asset": np.tile([0.25, 0], (rate, 1))})
+    onset = 512
+    note_off = 2600
+    actions = sample_instrument.prepare_trace(
+        prepared,
+        [
+            Trigger(tick=onset, ordinal=0, part="main", trigger_id="a", key=60),
+            ControlChange(
+                tick=1544,
+                ordinal=0,
+                scope="part",
+                part="main",
+                control="accent",
+                value=1,
+            ),
+            Release(tick=note_off, ordinal=0, part="main", trigger_id="a"),
+        ],
+        seed=0,
+    ).actions
+
+    def render(split: int | None) -> np.ndarray:
+        sampler = sample_instrument.OfflineSampler(
+            prepared, backend, envelope_controller_numbers={"accent": 1}
+        )
+        output = np.empty((rate, 2))
+        for start in range(0, rate, block_size):
+            end = min(start + block_size, rate)
+            queued = [a for a in actions if start <= a.tick < end]
+            if split is not None and start < split < end:
+                output[start:split] = sampler.advance(
+                    queued, start, split, callback_end=end
+                )
+                state = sample_instrument.SamplerSnapshot.model_validate_json(
+                    sampler.snapshot().model_dump_json()
+                )
+                sampler = sample_instrument.OfflineSampler(
+                    prepared, backend, envelope_controller_numbers={"accent": 1}
+                )
+                sampler.restore(state)
+                output[split:end] = sampler.advance([], split, end)
+            else:
+                output[start:end] = sampler.advance(
+                    queued, start, end, callback_end=end
+                )
+        return output
+
+    whole = render(None)
+    split = (1544 // block_size) * block_size + 1
+    check_audio(tmp_path / "callback-amplitude.wav", render(split), whole)
+    frames = np.arange(onset, note_off)
+    elapsed = np.cumsum(np.full(len(frames), 1 / rate, dtype=np.float32))
+    expected = np.where(frames < refresh, 0.25, 0.75) * elapsed / 0.0625
+    np.testing.assert_allclose(
+        whole[onset:note_off, 0],
+        (expected**2 if named else expected) / 4,
+        rtol=0,
+        atol=2e-7,
+    )
+    assert whole[note_off, 0] == pytest.approx(
+        whole[note_off - 1, 0] * (1 - 1 / 1500) ** (2 if named else 1), abs=2e-7
+    )
+    np.testing.assert_array_equal(whole[note_off + 1502 :], 0)
+
+
 @pytest.mark.parametrize("dynamic", [False, True], ids=["stage-entry", "dynamic"])
 @pytest.mark.parametrize(
     ("backend", "generated", "named"),
@@ -117,43 +210,7 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
             ],
         }
     if named:
-        contour = slot["envelope"] | {"kind": "envelope"}
-        slot["envelope"] = {
-            "segments": [{"duration": 0, "to": 1}],
-            "release": [{"duration": "1/100 s", "to": 1}],
-        }
-        slot["envelfos"] = {"contour": contour}
-        names = ("first-contour", "second-contour")
-        target = {"name": "processing", "parameter": "amplitude"}
-        slot["bindings"] = [
-            {"name": n, "kind": "envelfo", "reference": "contour"} for n in names
-        ]
-        slot["modulation"] = {
-            "parameters": [
-                {
-                    "target": target,
-                    "scope": "voice",
-                    "unit": "ratio",
-                    "minimum": 0,
-                    "maximum": 1,
-                    "default": 1,
-                },
-            ],
-            "sources": [
-                {"name": n, "scope": "voice", "minimum": 0, "maximum": 1} for n in names
-            ],
-            "routes": [
-                {
-                    "name": n,
-                    "source": n,
-                    "target": target,
-                    "operation": "multiply",
-                    "unit": "ratio",
-                    "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}],
-                }
-                for n in names
-            ],
-        }
+        _bind_named_amplitude(slot)
     document = SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, audio)
     events: list[PerformanceEvent] = [
@@ -255,3 +312,45 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
                 assert all(e.stage_entry is not None for e in snapshot.envelopes)
             saved_offline = snapshot.model_dump_json()
     check_audio(tmp_path / f"sampler-stage-controls-{backend}.wav", output, expected)
+
+
+def _bind_named_amplitude(slot: dict[str, object]) -> None:
+    envelope = slot["envelope"]
+    assert isinstance(envelope, dict)
+    contour = envelope | {"kind": "envelope"}
+    slot["envelope"] = {
+        "segments": [{"duration": 0, "to": 1}],
+        "release": [{"duration": "1/100 s", "to": 1}],
+    }
+    slot["envelfos"] = {"contour": contour}
+    names = ("first-contour", "second-contour")
+    target = {"name": "processing", "parameter": "amplitude"}
+    slot["bindings"] = [
+        {"name": n, "kind": "envelfo", "reference": "contour"} for n in names
+    ]
+    slot["modulation"] = {
+        "parameters": [
+            {
+                "target": target,
+                "scope": "voice",
+                "unit": "ratio",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 1,
+            },
+        ],
+        "sources": [
+            {"name": n, "scope": "voice", "minimum": 0, "maximum": 1} for n in names
+        ],
+        "routes": [
+            {
+                "name": n,
+                "source": n,
+                "target": target,
+                "operation": "multiply",
+                "unit": "ratio",
+                "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}],
+            }
+            for n in names
+        ],
+    }

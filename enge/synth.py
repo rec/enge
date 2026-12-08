@@ -10,6 +10,11 @@ from typing import Literal, Self, cast
 import numpy as np
 from envelfo import patch
 from envelfo.audio_lfo import AudioLFO
+from envelfo.callback_envelope import (
+    CallbackControl,
+    CallbackEnvelope,
+    CallbackEnvelopeState,
+)
 from envelfo.runtime import (
     envelfo_at,
     envelfo_event,
@@ -121,6 +126,9 @@ class EnvelopeSource(Model, frozen=True):
     voice_id: str
     pending_release: Fraction | None = None
     stage_entry: StageEntryState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    callback_state: CallbackEnvelopeState | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
 
@@ -831,6 +839,7 @@ class ControlRenderer:
         control_sources: list[tuple[str, str, Fraction]] | None = None,
         *,
         allow_stopped_transport: bool = False,
+        envelope_controller_numbers: dict[str, int] | None = None,
     ) -> None:
         if type(control_interval) is not int or control_interval <= 0:
             raise EngineError("Control interval must be a positive integer")
@@ -916,9 +925,16 @@ class ControlRenderer:
         self.graphs: dict[str, patch.PatchState] = {}
         self.audio_lfos: dict[str, dict[str, AudioLFO]] = {}
         self.programs = [envelfo_graph.prepare_graph(s) for s in settings]
+        self.envelope_callback: (
+            tuple[int, Callable[[str], dict[str, CallbackControl]]] | None
+        ) = None
         self.stage_envelopes = [
             {
-                name: StageEntryEnvelope.prepare(body, sample_rate)
+                name: CallbackEnvelope.prepare(
+                    body, sample_rate, envelope_controller_numbers or {}
+                )
+                if body.stage_control_timing == "callback"
+                else StageEntryEnvelope.prepare(body, sample_rate)
                 for name, body in setting.envelfos.items()
                 if isinstance(body, Envelope) and body.stage_controls
             }
@@ -1462,7 +1478,13 @@ class ControlRenderer:
             self.graphs.pop(f"{setting}:{voice_id}", None)
             self.audio_lfos.pop(f"{setting}:{voice_id}", None)
         self.envelopes = [
-            s.model_copy(update={"pending_release": None, "stage_entry": None})
+            s.model_copy(
+                update={
+                    "pending_release": None,
+                    "stage_entry": None,
+                    "callback_state": None,
+                }
+            )
             if s.voice_id == voice_id
             else s
             for s in self.envelopes
@@ -1738,9 +1760,36 @@ class ControlRenderer:
         return result
 
     def _stage_samples(
-        self, stages: StageEntryEnvelope, index: int, start: int, frames: int
+        self,
+        stages: StageEntryEnvelope | CallbackEnvelope,
+        index: int,
+        start: int,
+        frames: int,
     ) -> np.ndarray:
         source = self.envelopes[index]
+        if isinstance(stages, CallbackEnvelope):
+            if self.envelope_callback is None:
+                raise EngineError("Callback modulation requires a sampler callback")
+            origin, part_tracks = self.envelope_callback
+            tracks = part_tracks(source.part)
+            callback_state = source.callback_state or stages.start()
+            pending = source.pending_release
+            release = ceil(pending * self.sample_rate) if pending is not None else None
+            result = np.ones((frames, 2))
+            for i in range(frames):
+                frame = start + i
+                note_off = release is not None and release <= frame
+                callback_state, value = stages.sample(
+                    callback_state, frame - origin, note_off, tracks
+                )
+                result[i, 0] = value.value
+                if note_off:
+                    release = None
+                    pending = None
+            self.envelopes[index] = source.model_copy(
+                update={"callback_state": callback_state, "pending_release": pending}
+            )
+            return result
 
         def observe(name: str, frame: int) -> float:
             return self.stage_control_value(source.part, name, frame)
