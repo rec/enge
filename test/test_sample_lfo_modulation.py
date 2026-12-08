@@ -7,7 +7,7 @@ import pytest
 from test_dynamic_synth import change, onset
 from test_sample_instrument import sample_score
 from test_synth import check_audio
-from ufor.events import KeyPressure
+from ufor.events import KeyPressure, Release
 from ufor.samples import instrument
 
 from enge import live, sample_instrument
@@ -369,3 +369,121 @@ def test_shared_lfo_applies_independent_pitch_and_volume_depths(
     gain = 1 + weight * (np.power(10, 6 * wave * volume_scale / 20) - 1)
     expected = gain[:, None] * np.column_stack((signal, 0.25 * signal + 0.125))
     check_audio(tmp_path / f"route-depth-{location}-{backend}.wav", actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("depth_operation", "default_depth"), [("add", 0.0), ("multiply", 0.5)]
+)
+def test_envelope_route_depth_tracks_controls_through_release(
+    tmp_path: Path, depth_operation: Literal["add", "multiply"], default_depth: float
+) -> None:
+    rate = 48_000
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["body"]["settings"]["controls"] = {"amount": {}}
+    slot = raw["body"]["slots"][0]
+    amplitude = {"name": "processing", "parameter": "amplitude"}
+    depth = {"name": "route-shape", "parameter": "depth"}
+    slot.update(
+        envelope={
+            "initial": 1,
+            "segments": [{"duration": 0, "to": 1}],
+            "release": [{"duration": "1/5 s", "to": 0}],
+        },
+        envelfos={
+            "shape": {
+                "kind": "envelope",
+                "initial": 0.75,
+                "segments": [{"duration": 0, "to": 0.75}],
+                "release": [{"duration": "1/10 s", "to": 0}],
+            }
+        },
+        bindings=[
+            {
+                "kind": "envelfo",
+                "name": "shape",
+                "reference": "shape",
+                "release_timing": "voice",
+            },
+            {"kind": "control", "name": "amount", "control": "amount", "smoothing": 0},
+        ],
+        modulation={
+            "sources": [
+                {"name": "shape", "scope": "voice", "minimum": 0, "maximum": 1},
+                {"name": "amount", "scope": "part", "minimum": 0, "maximum": 1},
+            ],
+            "parameters": [
+                {
+                    "target": amplitude,
+                    "unit": "ratio",
+                    "scope": "voice",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 1,
+                },
+                {
+                    "target": depth,
+                    "unit": "ratio",
+                    "scope": "voice",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": default_depth,
+                },
+            ],
+            "routes": [
+                {
+                    "name": name,
+                    "source": source,
+                    "target": target,
+                    "operation": operation,
+                    "unit": "ratio",
+                    "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}],
+                }
+                for name, source, target, operation in (
+                    ("shape", "shape", amplitude, "multiply"),
+                    ("depth", "amount", depth, depth_operation),
+                )
+            ],
+        },
+    )
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    prepared = sample_instrument.prepare(document, {"asset": np.full((rate, 2), 0.125)})
+    release, change_in_release = 2000, 3001
+    actions = sample_instrument.prepare_trace(
+        prepared,
+        [
+            onset(pitch=440).model_copy(update={"controls": {}}),
+            change(1000, 0.5, "amount", scope="part"),
+            Release(tick=release, ordinal=0, part="main", trigger_id="note"),
+            change(change_in_release, 1, "amount", scope="part"),
+        ],
+        seed=0,
+    ).actions
+    frames = np.arange(rate)
+    elapsed_release = np.maximum(0, frames - release)
+    shape = 0.75 * np.maximum(0, 1 - elapsed_release / (rate // 10))
+    main = np.maximum(0, 1 - elapsed_release / (rate // 5))
+    amount = np.where(frames >= change_in_release, 1, np.where(frames >= 1000, 0.5, 0))
+    if depth_operation == "multiply":
+        amount *= default_depth
+    expected = (shape * main * amount)[:, None] * np.array([0.125, 0.15625])
+    for backend in ("numpy", "native"):
+        actual = sample_instrument.OfflineSampler(prepared, backend).advance(
+            actions, 0, rate
+        )
+        check_audio(tmp_path / f"envelope-depth-{backend}.wav", actual, expected)
+
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    split = release + 193
+    first = [a for a in actions if a.tick < split]
+    second = [a for a in actions if a.tick >= split]
+    actual = np.empty_like(expected)
+    engine.advance_into({"sample": first}, [], 0, split, actual[:split])
+    saved = engine.snapshot()
+    engine.advance_into({"sample": second}, [], split, rate, actual[split:])
+    check_audio(tmp_path / "envelope-depth-live.wav", actual, expected)
+    engine.restore(saved)
+    replay = np.empty_like(actual[split:])
+    engine.advance_into({"sample": second}, [], split, rate, replay)
+    np.testing.assert_array_equal(replay, actual[split:])

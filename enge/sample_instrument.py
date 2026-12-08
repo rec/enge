@@ -1265,7 +1265,7 @@ class PersistentSampler(OfflineSampler):
             events: dict[int, str] = {}
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
-            route_depth_parameters: list[tuple[int, int]] = []
+            route_depth_parameters: list[tuple[int, int, int]] = []
             generator_groups: list[
                 tuple[
                     processing.SoundSettings,
@@ -1535,9 +1535,10 @@ class PersistentSampler(OfflineSampler):
                         self.controls.tempo_map,
                     )
                     lfo, envelope, stage, _ = bank.append(generators, parameter_map)
+                    offsets = [control_offset, *(len(m) for m in generator_maps)]
                     route_depth_parameters.extend(
-                        (lfo + route, parameter_map[index])
-                        for route, index in prepared[22]
+                        (kind, offsets[kind] + route, parameter_map[index])
+                        for kind, route, index in prepared[22]
                     )
                     for name, parameter, index in lfo_slots:
                         if name in prepared[9]:
@@ -1567,7 +1568,6 @@ class PersistentSampler(OfflineSampler):
                     metadata.patch_targets.extend(
                         n for n, v in template.envelfos.items() if isinstance(v, Patch)
                     )
-                    offsets = [control_offset, *(len(m) for m in generator_maps)]
                     route_order.extend((k, offsets[k] + i) for k, i in prepared[23])
                     for target, mappings in zip(
                         generator_maps, [*prepared[18][1:], transforms], strict=True

@@ -2999,7 +2999,7 @@ PersistentModulation = tuple[
     dict[int, str],
     _native.PatchDeclarations,
     tuple[list[int], list[int], list[int]],
-    list[tuple[int, int]],
+    list[tuple[int, int, int]],
     list[tuple[int, int]],
 ]
 

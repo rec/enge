@@ -3,7 +3,7 @@
 use super::{controls::ControlBank, generators::GeneratorBank};
 use crate::error::{NativeError, NativeResult};
 use pyo3::{PyResult, exceptions::PyValueError};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ufor::modulation::{
     Operation,
     math::{Accumulation, Mapping, weighted_amount},
@@ -16,6 +16,7 @@ pub(crate) struct RoutePlan(Vec<Vec<Route>>);
 struct Route {
     position: (usize, usize),
     operation: Operation,
+    depth_parameter: Option<usize>,
 }
 
 impl RoutePlan {
@@ -71,9 +72,27 @@ impl RoutePlan {
             routes.get_mut(parameter).ok_or_else(invalid)?.push(Route {
                 position,
                 operation,
+                depth_parameter: None,
             });
         }
         Ok(Self(routes))
+    }
+
+    pub(crate) fn set_depths(&mut self, depths: &[(usize, usize, usize)]) -> PyResult<()> {
+        let invalid = || PyValueError::new_err("Invalid live sample route depth");
+        let mut pending = BTreeMap::new();
+        for &(kind, index, parameter) in depths {
+            if kind == 0 || pending.insert((kind, index), parameter).is_some() {
+                return Err(invalid());
+            }
+        }
+        for route in self.0.iter_mut().flatten() {
+            route.depth_parameter = pending.remove(&route.position);
+        }
+        if !pending.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -85,7 +104,7 @@ impl RoutePlan {
         frame: usize,
         controls: &ControlBank,
         generators: Option<&GeneratorBank>,
-        lfo_route_scales: &[f64],
+        depth_values: &[f64],
         maps: &[Vec<Mapping>],
         partials: &mut [f64],
     ) -> NativeResult<f64> {
@@ -99,11 +118,9 @@ impl RoutePlan {
                     .ok_or(NativeError::Message("Missing modulation generators"))?
                     .route_signal(voice, route.position, frame, controls)?
             };
-            let signal = if kind == 1 {
-                signal * lfo_route_scales.get(index).copied().unwrap_or(1.0)
-            } else {
-                signal
-            };
+            let signal = route
+                .depth_parameter
+                .map_or(signal, |p| signal * depth_values[p]);
             let mapped = maps[kind][index].value(signal)?;
             sum.push(
                 route.operation,

@@ -416,10 +416,10 @@ pub(crate) fn prepare_modulation(
                     operation,
                     true,
                 )? {
-                    if let (1, Some(&parameter)) = (kind, route_depths.get(route.name().as_str())) {
+                    if let Some(&parameter) = route_depths.get(route.name().as_str()) {
                         prepared
-                            .lfo_route_depths
-                            .push((prepared.lfos.len() - 1, parameter));
+                            .route_depths
+                            .push((kind, prepared.maps[kind].len(), parameter));
                     }
                     prepared.push_map(kind, mapping);
                 } else {
@@ -592,7 +592,7 @@ struct Prepared {
     lfo_documents: Vec<Identifier>,
     lfo_sources: SourceMap,
     voice_lfo_sources: SourceMap,
-    lfo_route_depths: Vec<(usize, usize)>,
+    route_depths: Vec<(usize, usize, usize)>,
     envelopes: Vec<Identifier>,
     envelope_parameters: Vec<super::EnvelopeRoute>,
     named_sources: SourceMap,
@@ -621,7 +621,7 @@ impl Prepared {
             lfo_documents: Vec::new(),
             lfo_sources: SourceMap::default(),
             voice_lfo_sources: SourceMap::default(),
-            lfo_route_depths: Vec::new(),
+            route_depths: Vec::new(),
             envelopes: Vec::new(),
             envelope_parameters: Vec::new(),
             named_sources: SourceMap::default(),
@@ -852,7 +852,7 @@ impl Prepared {
         field!(self.event_bindings);
         field!(Py::new(py, patches)?);
         field!((lfo_owners, envelope_owners, stage_owners));
-        field!(self.lfo_route_depths);
+        field!(self.route_depths);
         field!(self.route_order);
         Ok(PyTuple::new(py, fields)?.unbind())
     }

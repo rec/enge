@@ -83,7 +83,7 @@ def prepare_modulation(
     dict[int, str],
     PatchDeclarations,
     tuple[list[int], list[int], list[int]],
-    list[tuple[int, int]],
+    list[tuple[int, int, int]],
     list[tuple[int, int]],
 ]: ...
 
@@ -227,7 +227,7 @@ class LiveRuntime:
         generators: GeneratorBank,
         maps: list[list[tuple[int, list[tuple[float, float]]]]],
         lfo_parameters: list[tuple[int, int | None, int | None]] | None = None,
-        route_depth_parameters: list[tuple[int, int]] | None = None,
+        route_depth_parameters: list[tuple[int, int, int]] | None = None,
         *,
         route_order: list[tuple[int, int]] | None = None,
     ) -> None: ...

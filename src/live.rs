@@ -122,7 +122,7 @@ struct SampleRuntime {
     route_maps: Vec<Vec<Mapping>>,
     route_plan: RoutePlan,
     generators: Option<GeneratorBank>,
-    route_depth_parameters: Vec<(usize, usize)>,
+    route_depth_parameters: Vec<(usize, usize, usize)>,
     route_depth_scales: Vec<f64>,
     generator_active: Vec<bool>,
     crossfades: Vec<(bool, bool)>,
@@ -792,7 +792,7 @@ impl LiveRuntime {
         generators: &GeneratorBank,
         maps: Vec<Vec<(usize, Vec<(f64, f64)>)>>,
         lfo_parameters: Option<Vec<(usize, Option<usize>, Option<usize>)>>,
-        route_depth_parameters: Option<Vec<(usize, usize)>>,
+        route_depth_parameters: Option<Vec<(usize, usize, usize)>>,
         route_order: Option<Vec<(usize, usize)>>,
     ) -> PyResult<()> {
         let Some(Source {
@@ -817,13 +817,9 @@ impl LiveRuntime {
             .enumerate()
             .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
             .collect::<PyResult<Vec<_>>>()?;
-        let route_count = maps[0].len();
         let route_depth_parameters = route_depth_parameters.unwrap_or_default();
-        let mut used = vec![false; route_count];
-        for &(route, parameter) in &route_depth_parameters {
-            if route >= used.len()
-                || std::mem::replace(&mut used[route], true)
-                || parameter >= generators.parameter_count
+        for &(_, _, parameter) in &route_depth_parameters {
+            if parameter >= generators.parameter_count
                 || runtime.parameters[3 * parameter + 1] < -1.0
                 || runtime.parameters[3 * parameter + 2] > 1.0
             {
@@ -835,7 +831,7 @@ impl LiveRuntime {
         generators.prepare_patch(0)?;
         let mut route_maps = vec![runtime.route_maps[0].clone()];
         route_maps.extend(maps);
-        let route_plan = RoutePlan::prepare(
+        let mut route_plan = RoutePlan::prepare(
             runtime.parameters.len() / 3,
             route_order.as_deref(),
             &route_maps,
@@ -844,12 +840,13 @@ impl LiveRuntime {
         )?;
         if route_depth_parameters
             .iter()
-            .any(|&(_, parameter)| route_plan.has_generators(parameter))
+            .any(|&(_, _, parameter)| route_plan.has_generators(parameter))
         {
             return Err(PyValueError::new_err(
                 "Live sample route depth requires control sources",
             ));
         }
+        route_plan.set_depths(&route_depth_parameters)?;
         runtime
             .parameter_partials
             .resize(route_maps.iter().map(Vec::len).sum(), 0.0);
@@ -858,7 +855,7 @@ impl LiveRuntime {
         runtime.route_depth_scales = if route_depth_parameters.is_empty() {
             Vec::new()
         } else {
-            vec![1.0; route_count]
+            vec![1.0; runtime.parameters.len() / 3]
         };
         runtime.route_depth_parameters = route_depth_parameters;
         runtime.generators = Some(generators);
@@ -1495,8 +1492,8 @@ impl SampleRuntime {
 
     fn observe_route_depths(&mut self, voice: usize, frame: usize) -> NativeResult<()> {
         for index in 0..self.route_depth_parameters.len() {
-            let (route, parameter) = self.route_depth_parameters[index];
-            self.route_depth_scales[route] = self.parameter(voice, parameter, frame)?;
+            let (_, _, parameter) = self.route_depth_parameters[index];
+            self.route_depth_scales[parameter] = self.parameter(voice, parameter, frame)?;
         }
         Ok(())
     }
