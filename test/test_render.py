@@ -1,10 +1,12 @@
 import subprocess
 from fractions import Fraction
+from json import dumps
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 import pytest
+import test_synth
 from middy import messages, smf
 from test_sample_instrument import sample_score
 from test_synth import check_audio
@@ -15,11 +17,11 @@ from ufor.instrument_trace import EnvelfoObservation, TraceAction
 from ufor.samples import instrument, trace
 from ufor.samples.enums import TriggerKind
 
-from enge import fm, live, noise, sample_instrument, synth
+from enge import _native, fm, live, noise, sample_instrument, synth
 from enge.midi import MidiPerformance, read_midi
 from enge.performance import MidiConverter
 from enge.presets import Patch
-from enge.render import render_midi, write_flac
+from enge.render import render_arrangement, render_midi, write_flac
 
 
 def decode(path: Path) -> np.ndarray:
@@ -41,6 +43,183 @@ def decode(path: Path) -> np.ndarray:
     samples = octets[:, 0] | octets[:, 1] << 8 | octets[:, 2] << 16
     samples = (samples ^ (1 << 23)) - (1 << 23)
     return samples.reshape(-1, 2).astype(np.float64) / (2**23 - 1)
+
+
+@pytest.mark.parametrize("engine", ["synth", "sampler"])
+def test_arrangement_renders_independent_instances_and_preroll(
+    engine: Literal["synth", "sampler"], tmp_path: Path
+) -> None:
+    first = Trigger(
+        tick=10, ordinal=0, part="main", trigger_id="a", key=69, pitch_hz=440
+    )
+    last = Release(tick=350, ordinal=1, part="main", trigger_id="a")
+    events: list[PerformanceEvent] = [
+        first.model_copy(update={"tick": 480}),
+        last.model_copy(update={"tick": 16800}),
+    ]
+    sequence = {
+        "format": "recs",
+        "version": 4,
+        "kind": "sequence",
+        "name": "notes",
+        "title": "Notes",
+        "timebases": [{"name": "clock", "rate": {"numerator": 1000}}],
+        "outputs": [
+            {
+                "name": "events",
+                "stream": {
+                    "family": "event",
+                    "timebase": "clock",
+                    "kinds": ["trigger", "release"],
+                },
+                "binding": {"sequence": True},
+            }
+        ],
+        "body": {
+            "timebase": "clock",
+            "start": 0,
+            "end": 1000,
+            "events": [first.model_dump(mode="json"), last.model_dump(mode="json")],
+        },
+    }
+
+    sample_data = np.column_stack([np.sin(np.arange(48000) * 0.02), np.zeros(48000)])
+    loaded: list[str] = []
+
+    def load(
+        origin: str, definition: instrument.SampleInstrumentScore
+    ) -> dict[str, np.ndarray]:
+        assert definition.name == "triangle"
+        loaded.append(origin)
+        return {"asset": sample_data}
+
+    if engine == "sampler":
+        leaf = sample_score(frames=48000)
+        prepared = sample_instrument.prepare(leaf, {"asset": sample_data})
+        actual_leaf = sample_instrument.OfflineSampler(prepared, "native").advance(
+            [*trace.prepare(leaf.body, events, seed=0).actions], 0, 24000
+        )
+    else:
+        leaf = test_synth.score()
+        actual_leaf = synth.OfflineSynth(synth.prepare(leaf), "native").advance(
+            [*synth_trace.prepare(leaf.body, events, seed=0).actions], 0, 24000
+        )
+    leaf_document = leaf.model_dump(mode="json")
+    leaf_document["timebases"].append({"name": "events", "rate": {"numerator": 24000}})
+    leaf_document["inputs"][0]["stream"]["timebase"] = "events"
+    audio = {"timebase": "audio", "channels": ["left", "right"]}
+    binding = {"bus": "master", "start": 0, "end": 52800, "gain": 0.5}
+    arrangement = {
+        "format": "recs",
+        "version": 4,
+        "kind": "arrangement",
+        "name": "session",
+        "title": "Session",
+        "timebases": [{"name": "audio", "rate": {"numerator": 48000}}],
+        "outputs": [
+            {
+                "name": "stereo",
+                "binding": binding,
+                "stream": {
+                    "family": "sampled",
+                    "quantity": "audio_amplitude",
+                    "unit": "full_scale",
+                    **audio,
+                },
+            }
+        ],
+        "body": {
+            "timebase": "audio",
+            "parts": [
+                {"name": "notes", "score": sequence},
+                *[
+                    {"name": n, "score": {"path": "leaf.toml", "sha256": "a" * 64}}
+                    for n in ("one", "two")
+                ],
+            ],
+            "connections": [
+                {
+                    "source": {"part": "notes", "output": "events"},
+                    "destination": {"part": n, "input": "performance"},
+                }
+                for n in ("one", "two")
+            ],
+            "tracks": [{"name": n, "stream": audio} for n in ("dry", "wet")],
+            "buses": [
+                {"name": "master", "stream": audio, "gain": 0.5},
+                {"name": "pre", "stream": audio, "gain": 0.5},
+            ],
+            "routes": [
+                {"source": "dry", "destination": "master", "gain": 0.25},
+                {"source": "wet", "destination": "pre", "gain": 0.5},
+                {"source": "pre", "destination": "master", "gain": 0.5},
+            ],
+            "clips": [
+                {
+                    "name": "a",
+                    "source": {"part": "one", "output": "audio"},
+                    "track": "dry",
+                    "source_start": 2400,
+                    "source_end": 16800,
+                    "timeline_start": 0,
+                    "gain": 0.5,
+                },
+                {
+                    "name": "b",
+                    "source": {"part": "two", "output": "audio"},
+                    "track": "wet",
+                    "source_start": 0,
+                    "source_end": 24000,
+                    "timeline_start": 24000,
+                },
+                {
+                    "name": "repeat",
+                    "source": {"part": "one", "output": "audio"},
+                    "track": "dry",
+                    "source_start": 960,
+                    "source_end": 3360,
+                    "timeline_start": 45000,
+                    "gain": 0.5,
+                },
+            ],
+        },
+    }
+
+    def library() -> _native.PreparedScoreLibrary:
+        return _native.PreparedScoreLibrary(
+            [
+                ("music", "/arrangement.toml", None, None, [], dumps(arrangement)),
+                ("music", "/leaf.toml", "a" * 64, None, [], dumps(leaf_document)),
+            ],
+            128,
+        )
+
+    expected = np.zeros((48000, 2))
+    expected[:9600] = actual_leaf[7200:16800] * (0.5 * 0.25 * 0.5 * 0.5)
+    expected[19200:43200] = actual_leaf * (0.5 * 0.5 * 0.5 * 0.5 * 0.5)
+    expected[40200:42600] += actual_leaf[960:3360] * (0.5 * 0.25 * 0.5 * 0.5)
+    expected = np.rint(expected * (2**23 - 1)) / (2**23 - 1)
+    prepared_library = library()
+    for size in (997, 4000):
+        destination = tmp_path / f"arrangement-{engine}-{size}.flac"
+        report = render_arrangement(
+            prepared_library,
+            "music:/arrangement.toml",
+            "stereo",
+            destination,
+            start=4800,
+            block_size=size,
+            load_samples=load,
+        )
+        assert (report.frames, report.sample_rate, report.notes) == (48000, 48000, 2)
+        check_audio(destination.with_suffix(".wav"), decode(destination), expected)
+    assert loaded == (["music:/leaf.toml"] * 2 if engine == "sampler" else [])
+
+    binding["normalize"] = "limit"
+    original = destination.read_bytes()
+    with pytest.raises(ValueError, match="normalization is unsupported"):
+        render_arrangement(library(), "music:/arrangement.toml", "stereo", destination)
+    assert destination.read_bytes() == original
 
 
 @pytest.mark.parametrize("engine", ["synth", "fm", "noise"])

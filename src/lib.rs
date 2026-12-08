@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "allocation-audit"), forbid(unsafe_code))]
 
 mod amplitude;
+mod arrangement;
 mod band_limited;
 mod compressor;
 mod control;

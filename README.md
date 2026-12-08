@@ -586,3 +586,27 @@ connection/conversion failures stop the adapter without returning that batch.
 `stop()` leaves port closure and musical cleanup to the host. This is an event
 adapter, not an audible synth host. See the
 [live-input contract](doc/performance-binding.md#caller-polled-live-input).
+
+## Offline arrangements
+
+`enge.render.render_arrangement(library, selector, output, destination, start=0)`
+writes a selected uFor stereo output to FLAC. Use `end=` to limit the render
+or to render an output with no declared end. The window uses half-open audio
+frame coordinates. A note that started before the window is rendered at its
+original time so its state carries into the requested audio.
+
+The renderer accepts stored sequences driving sampler and synth parts,
+including multiple instances of one score. Audio outputs share one integer
+sample rate. Sequence clocks may differ when the event positions convert
+exactly. Tracks and buses use static gains in uFor's validated bus order.
+The renderer keeps temporary source audio on disk so repeated clips can read
+one rendered instance in any placement order. Use `backend="numpy"` for
+Yamaha synth parts.
+Pass `load_samples=` for file-backed samplers. The loader receives the owning
+library identity and materialized sampler score, checks the authored asset
+pins, and returns decoded frame/channel arrays by asset name.
+
+This renderer rejects nested arrangements, external events, automation,
+arrangement parameter overrides, and output normalization. Sampler profiles
+that require a host tempo map and random or shuffle take selection remain
+outside the supported arrangement profile.

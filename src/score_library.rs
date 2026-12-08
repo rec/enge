@@ -80,4 +80,16 @@ impl PreparedScoreLibrary {
         };
         materialize().map_err(|error| PyValueError::new_err(error.to_string()))
     }
+
+    #[pyo3(signature = (selector, output, start, end=None))]
+    fn prepare_arrangement(
+        &self,
+        selector: &str,
+        output: &str,
+        start: i64,
+        end: Option<i64>,
+    ) -> PyResult<String> {
+        crate::arrangement::prepare(&self.0, selector, output, start, end)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
 }
