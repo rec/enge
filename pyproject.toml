@@ -34,12 +34,12 @@ addopts = "-n auto --dist=worksteal"
 
 [tool.uv]
 override-dependencies = [
-    "ufor @ git+ssh://git@github.com/rec/ufor.git@304063208c3128e416b80794178ca5e4272d3dd8",
+    "ufor @ git+ssh://git@github.com/rec/ufor.git@1a5879c2be5dfd72d0b579398f49b60ef07a71f7",
 ]
 
 [tool.uv.sources]
 middy = { git = "https://github.com/rec/middy.git", rev = "145a4808b4829782f260ed5afced53793f6a030f" }
-envelfo = { git = "https://github.com/rec/envelfo.git", rev = "7b3520f01836be1b38f34463ba124cf4839fb906" }
+envelfo = { git = "https://github.com/rec/envelfo.git", rev = "8bc3e9b278cf1442d1ab6e9696479137a13f9818" }
 reccy = { git = "https://github.com/rec/reccy.git", branch = "main" }
 
 [dependency-groups]
