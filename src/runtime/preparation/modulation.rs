@@ -403,7 +403,7 @@ pub(crate) fn prepare_modulation(
                         response.step() as f32,
                         (duration.numerator() as f64 / duration.denominator() as f64) as f32,
                         response.initial().map(|value| value as f32),
-                        key_pressure_group.map(|name| name.as_str().to_owned()),
+                        key_pressure_group.map(|_| binding.name().as_str().to_owned()),
                     ));
                     (0, 1)
                 } else {

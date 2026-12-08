@@ -84,6 +84,7 @@ class SampleVoiceSnapshot(Model, frozen=True):
     instrument_sources: dict[str, int]
     slot_sources: dict[str, int]
     crossfade_sources: list[int]
+    key: int | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class EnvelopeCallback(Model, frozen=True):
@@ -94,6 +95,14 @@ class EnvelopeCallback(Model, frozen=True):
     key_pressure_values: dict[str, dict[int, Annotated[float, Field(ge=0, le=1)]]] = (
         Field(default_factory=dict, exclude_if=lambda v: not v)
     )
+
+
+class CallbackPressureVoice(Model, frozen=True):
+    part: str
+    trigger_id: str | None
+    template: str
+    key: int | None
+    start: int
 
 
 class SamplerSnapshot(Model, frozen=True):
@@ -125,6 +134,9 @@ class SamplerSnapshot(Model, frozen=True):
         str,
         dict[Annotated[int, Field(ge=0, le=127)], Annotated[float, Field(ge=0, le=1)]],
     ] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    callback_voice_slots: dict[str, Annotated[int, Field(ge=0, strict=True)]] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     envelope_controller_numbers: dict[str, int] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -156,7 +168,7 @@ class NativeSampleControls(Model, frozen=True):
     scopes: list[str]
     events: dict[int, str]
     callback_depths: bool
-    key_pressure_controls: dict[int, control.CallbackControlKey]
+    key_pressure_controls: dict[int, int]
 
 
 class NativeSampleGenerators(Model, frozen=True):
@@ -554,6 +566,19 @@ class OfflineSampler:
             if key[-1] is not None
         }
         self._key_pressures: dict[str, dict[int, float]] = {}
+        self._callback_voice_slots: dict[str, int] = {}
+        self._slot_pressure_lanes = {
+            name: {
+                self._callback_depth_lanes[control.callback_control_key(b)]
+                for layer in (self.common_settings, settings)
+                for b in layer.bindings
+                if isinstance(b, processing.ControlBinding)
+                and b.callback is not None
+                and b.callback.key_pressure_group is not None
+                and any(r.source == b.name for r in layer.modulation.routes)
+            }
+            for name, settings in self.slot_settings.items()
+        }
         self.stage_control_names: dict[str, list[str]] = {}
         for name, settings in self.slot_settings.items():
             amplitude = settings.envelope or self.common_settings.envelope
@@ -670,14 +695,21 @@ class OfflineSampler:
                     for c in self.controls.contexts
                     if c.scope == "part" and c.part is not None
                 }
+                queued = _TRACE_ACTIONS.validate_python(actions)
+                pressure = (
+                    self._prepare_callback_pressure(
+                        queued, callback_end, self._offline_pressure_voices(start)
+                    )
+                    if self._key_pressure_lanes
+                    else {}
+                )
                 callback = EnvelopeCallback(
                     start=start,
                     end=callback_end,
-                    actions=_TRACE_ACTIONS.validate_python(actions),
+                    actions=queued,
                     carried=carried,
+                    key_pressure_values=pressure,
                 )
-                if self._key_pressure_lanes:
-                    self._capture_callback_pressure(callback.actions)
                 self.envelope_callback = callback
             elif actions or callback_end is not None or end > callback.end:
                 raise synth.EngineError(
@@ -742,6 +774,7 @@ class OfflineSampler:
             callback_depth_states=self._callback_depth_states,
             callback_depth_default=self._callback_depth_default,
             key_pressures=self._key_pressures,
+            callback_voice_slots=self._callback_voice_slots,
             envelope_controller_numbers=self.envelope_controller_numbers,
             tempo_map=self.controls.tempo_map,
             effect_buses={
@@ -751,8 +784,14 @@ class OfflineSampler:
 
     def restore(self, snapshot: SamplerSnapshot) -> None:
         callback = snapshot.envelope_callback
-        if (snapshot.key_pressures or (callback and callback.key_pressure_values)) and (
+        if (
+            snapshot.key_pressures
+            or snapshot.callback_voice_slots
+            or (callback and callback.key_pressure_values)
+        ) and (
             not self._key_pressure_lanes
+            or len(set(snapshot.callback_voice_slots.values()))
+            != len(snapshot.callback_voice_slots)
             or (
                 callback
                 and any(
@@ -931,9 +970,23 @@ class OfflineSampler:
         self._callback_depth_states = snapshot.callback_depth_states
         self._callback_depth_default = snapshot.callback_depth_default
         self._key_pressures = snapshot.key_pressures
+        self._callback_voice_slots = snapshot.callback_voice_slots
         self._callback_depth_next_default = []
         self._callback_depth_next = {}
         self._callback_depth_samples.clear()
+        if (
+            (saved_callback := self.envelope_callback) is not None
+            and self._key_pressure_lanes
+            and not self._callback_voice_slots
+        ):
+            # An older snapshot may have selected only the groups heard so far.
+            remaining = [a for a in saved_callback.actions if a.tick >= self.frame]
+            pressures = self._prepare_callback_pressure(
+                remaining, saved_callback.end, self._offline_pressure_voices(self.frame)
+            )
+            for part, values in pressures.items():
+                values.update(saved_callback.key_pressure_values.get(part, {}))
+                saved_callback.key_pressure_values[part] = values
         for name, renderer in restored_buses.items():
             self.effect_buses[name].renderer = renderer
 
@@ -1050,6 +1103,7 @@ class OfflineSampler:
             instrument_sources=self.controls.sources(common, action, action.velocity),
             slot_sources=self.controls.sources(settings, action, action.velocity),
             crossfade_sources=crossfade_sources,
+            key=action.key if self._key_pressure_lanes else None,
         )
         if narrowed is not None and narrowed is not sample:
             self._window_samples[action.voice_id] = narrowed
@@ -1377,12 +1431,65 @@ class OfflineSampler:
             bus.mix_returns(sends[name], output, start)
         return output
 
-    def _capture_callback_pressure(
-        self, actions: Sequence[instrument_trace.TraceAction]
-    ) -> None:
+    def _offline_pressure_voices(self, start: int) -> dict[str, CallbackPressureVoice]:
+        voices = {}
+        for voice in self.voices.values():
+            key = voice.key
+            if key is None:
+                # Snapshots from before reusable slot ordering lack a saved key.
+                index = self.controls.context("trigger", voice.part, voice.trigger_id)
+                if index is not None:
+                    key = self.controls.contexts[index].key
+            voices[voice.voice_id] = CallbackPressureVoice(
+                part=voice.part,
+                trigger_id=voice.trigger_id,
+                template=voice.template,
+                key=key,
+                start=start,
+            )
+        for pending in self.pending.values():
+            voices[pending.voice_id] = CallbackPressureVoice(
+                part=pending.part,
+                trigger_id=pending.trigger_id,
+                template=pending.template,
+                key=pending.key,
+                start=pending.tick,
+            )
+        return voices
+
+    def _prepare_callback_pressure(
+        self,
+        actions: Sequence[instrument_trace.TraceAction],
+        end: int,
+        voices: dict[str, CallbackPressureVoice],
+    ) -> dict[str, dict[int, float]]:
         control_name = self.definition.document.body.settings.key_pressure_control
         assert control_name is not None
         pressures = {part: keys.copy() for part, keys in self._key_pressures.items()}
+        slots = {
+            name: index
+            for name, index in self._callback_voice_slots.items()
+            if name in voices
+        }
+        occupied = set(slots.values())
+        retired: list[tuple[int, CallbackPressureVoice]] = []
+
+        def reserve(name: str) -> None:
+            index = next(i for i in range(len(occupied) + 1) if i not in occupied)
+            occupied.add(index)
+            slots[name] = index
+
+        def retire(name: str, tick: int) -> None:
+            voice = voices.pop(name)
+            index = slots.pop(name)
+            occupied.remove(index)
+            if voice.start < tick:
+                retired.append((index, voice))
+
+        for name in voices:
+            if name not in slots:
+                reserve(name)
+
         for action in sorted(actions, key=lambda a: (a.tick, a.ordinal)):
             if (
                 isinstance(action, instrument_trace.KeyPressureObservation)
@@ -1398,7 +1505,56 @@ class OfflineSampler:
                 if not 0 <= action.key <= 127 or value is None or not 0 <= value <= 1:
                     raise synth.EngineError("Invalid callback key pressure context")
                 pressures.setdefault(action.part, {}).setdefault(action.key, value)
+            elif isinstance(action, trace.VoiceStart):
+                if action.voice_id in voices:
+                    raise synth.EngineError(
+                        f"Duplicate active voice: {action.voice_id}"
+                    )
+                delay = self.definition.slot_playback[action.template].delay_frames(
+                    str(action.variation.delay_seconds), self.definition.sample_rate
+                )
+                voices[action.voice_id] = CallbackPressureVoice(
+                    part=action.part,
+                    trigger_id=action.trigger_id,
+                    template=action.template,
+                    key=action.key,
+                    start=action.tick + delay,
+                )
+                reserve(action.voice_id)
+            elif isinstance(action, instrument_trace.TriggerRelease):
+                for name, voice in list(voices.items()):
+                    if (
+                        (voice.part, voice.trigger_id)
+                        == (action.part, action.trigger_id)
+                        and action.tick < voice.start
+                        and self.slots[voice.template].trigger
+                        == enums.TriggerKind.start
+                    ):
+                        retire(name, action.tick)
+            elif isinstance(action, instrument_trace.VoiceRetirement):
+                voice = voices.get(action.voice_id)
+                if voice is not None and (
+                    action.action == "stop" or action.tick < voice.start
+                ):
+                    retire(action.voice_id, action.tick)
+
+        # A slot freed by rendering is available on the following callback.
+        eligible = retired + [
+            (slots[name], voice) for name, voice in voices.items() if voice.start < end
+        ]
+        values: dict[str, dict[int, float]] = {}
+        for _, voice in sorted(eligible, key=lambda item: item[0]):
+            lanes = self._slot_pressure_lanes[voice.template]
+            if lanes:
+                if voice.key is None:
+                    raise synth.EngineError("Callback key pressure requires a note key")
+                pressure = pressures.get(voice.part, {}).get(voice.key, 0.0)
+                part = values.setdefault(voice.part, {})
+                for lane in lanes:
+                    part.setdefault(lane, pressure)
+        self._callback_voice_slots = slots
         self._key_pressures = pressures
+        return values
 
     def _prepare_callback_depths(self, callback: EnvelopeCallback) -> None:
         parts = (
@@ -1478,33 +1634,13 @@ class OfflineSampler:
         self,
         binding: processing.ControlBinding,
         part: str,
-        note_key: int | None,
         start: int,
         frames: int,
     ) -> np.ndarray:
         callback = self.envelope_callback
         assert callback is not None
         offset = start - callback.start
-        key = control.callback_control_key(binding)
-        lane = self._callback_depth_lanes[key]
-        if key[-1] is not None:
-            chosen = callback.key_pressure_values.setdefault(part, {})
-            if lane not in chosen:
-                if note_key is None:
-                    raise synth.EngineError("Callback key pressure requires a note key")
-                raw = self._key_pressures.get(part, {}).get(note_key, 0.0)
-                previous = self._callback_depth_states.get(
-                    part, self._callback_depth_default
-                )
-                signal, state = self._render_callback_depth(
-                    key,
-                    CallbackControl(0, ((0, raw),)),
-                    previous[lane] if previous else None,
-                    callback.end - callback.start,
-                )
-                chosen[lane] = raw
-                self._callback_depth_samples[part][lane] = signal
-                self._callback_depth_next[part][lane] = state
+        lane = self._callback_depth_lanes[control.callback_control_key(binding)]
         return self._callback_depth_samples[part][lane][offset : offset + frames]
 
     def _part_callback_tracks(self, part: str) -> dict[str, CallbackControl]:
@@ -1765,7 +1901,7 @@ class PersistentSampler(OfflineSampler):
             callback_controls: list[
                 tuple[int, str, list[float], float, float, float | None, str | None]
             ] = []
-            key_pressure_controls: dict[int, control.CallbackControlKey] = {}
+            key_pressure_controls: dict[int, int] = {}
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
             route_depth_parameters: list[tuple[int, int, int]] = []
@@ -1779,6 +1915,11 @@ class PersistentSampler(OfflineSampler):
                 ]
             ] = []
             for group, template in enumerate((common, settings)):
+                bindings = {
+                    b.name: b
+                    for b in template.bindings
+                    if isinstance(b, processing.ControlBinding)
+                }
                 eq_owners = {p.target.name for p in template.modulation.parameters}
                 eq_targets = []
                 band_offset = len(settings.processing.equalizer) if group == 0 else 0
@@ -1880,21 +2021,18 @@ class PersistentSampler(OfflineSampler):
                     step,
                     duration,
                     initial,
-                    pressure_group,
+                    pressure_binding,
                 ) in prepared[24]:
                     index = len(names) + i
+                    pressure_group = None
+                    if pressure_binding is not None:
+                        key = control.callback_control_key(bindings[pressure_binding])
+                        lane = self._callback_depth_lanes[key]
+                        key_pressure_controls[index] = lane
+                        pressure_group = str(lane)
                     callback_controls.append(
                         (index, name, points, step, duration, initial, pressure_group)
                     )
-                    if pressure_group is not None:
-                        key_pressure_controls[index] = (
-                            name,
-                            tuple(points),
-                            step,
-                            Fraction(duration),
-                            initial,
-                            pressure_group,
-                        )
                 smoothing.extend(prepared[1])
                 parameters[group * 6 : group * 6 + 6] = prepared[2][:6]
                 parameters.extend(prepared[2][6:])
@@ -2204,13 +2342,13 @@ class PersistentSampler(OfflineSampler):
         encoded: dict[int, list[list[float]]] = {
             source: [] for source in self.native_sources.values()
         }
-        pressure_voices = (
-            {name: (voice, end) for name, voice in self.native_voices.items()}
+        pressures = (
+            self._prepare_callback_pressure(
+                ordered, end, self._native_pressure_voices()
+            )
             if self._key_pressure_lanes
             else {}
         )
-        if self._key_pressure_lanes:
-            self._capture_callback_pressure(ordered)
         for action in ordered:
             offset = action.tick - start
             if isinstance(action, instrument_trace.Diagnostic):
@@ -2424,8 +2562,6 @@ class PersistentSampler(OfflineSampler):
                         encoded[voice.source].append([offset, 2, voice.slot, 0, 0, 0])
                         active[voice.source][voice.slot] = False
                         del self.native_voices[name]
-                        if name in pressure_voices:
-                            pressure_voices[name] = (voice, action.tick)
                 continue
             if isinstance(action, trace.VoiceStart):
                 if action.voice_id in self.native_voices:
@@ -2466,7 +2602,7 @@ class PersistentSampler(OfflineSampler):
                     raise synth.EngineError(
                         "Native sample source window is not exactly representable"
                     )
-                voice_entry = NativeSampleVoice(
+                self.native_voices[action.voice_id] = NativeSampleVoice(
                     source=source,
                     slot=voice,
                     part=action.part,
@@ -2475,9 +2611,6 @@ class PersistentSampler(OfflineSampler):
                     trigger=slot.trigger,
                     key=action.key if self._key_pressure_lanes else None,
                 )
-                self.native_voices[action.voice_id] = voice_entry
-                if self.native_controls[source].key_pressure_controls:
-                    pressure_voices[action.voice_id] = (voice_entry, end)
                 if source in self.native_generators:
                     encoded[source].append(
                         [
@@ -2561,8 +2694,6 @@ class PersistentSampler(OfflineSampler):
                     if kind == 2:
                         active[voice.source][voice.slot] = False
                         del self.native_voices[action.voice_id]
-                        if action.voice_id in pressure_voices:
-                            pressure_voices[action.voice_id] = (voice, action.tick)
             elif (
                 isinstance(action, instrument_trace.EnvelfoObservation)
                 and action.target == "envelope"
@@ -2605,7 +2736,7 @@ class PersistentSampler(OfflineSampler):
                     f"{type(action).__name__}"
                 )
         if self._key_pressure_lanes:
-            self._encode_callback_pressure(pressure_voices, encoded, start)
+            self._encode_callback_pressure(pressures, encoded)
         if any(len(r) > self.action_capacity for r in encoded.values()):
             raise synth.EngineError("Persistent sampler action capacity exceeded")
         return {
@@ -2613,32 +2744,30 @@ class PersistentSampler(OfflineSampler):
             for source, rows in encoded.items()
         }
 
+    def _native_pressure_voices(self) -> dict[str, CallbackPressureVoice]:
+        templates = {source: name for name, source in self.native_sources.items()}
+        return {
+            name: CallbackPressureVoice(
+                part=voice.part,
+                trigger_id=voice.trigger_id,
+                template=templates[voice.source],
+                key=voice.key,
+                start=voice.started_frame,
+            )
+            for name, voice in self.native_voices.items()
+        }
+
     def _encode_callback_pressure(
         self,
-        voices: dict[str, tuple[NativeSampleVoice, int]],
+        pressures: dict[str, dict[int, float]],
         encoded: dict[int, list[list[float]]],
-        start: int,
     ) -> None:
-        chosen: dict[tuple[str, control.CallbackControlKey], tuple[int, float]] = {}
-        for voice, end in voices.values():
-            at = max(start, voice.started_frame)
-            routes = self.native_controls[voice.source].key_pressure_controls
-            if at >= end or not routes:
-                continue
-            if voice.key is None:
-                raise synth.EngineError("Callback key pressure requires a note key")
-            pressure = self._key_pressures.get(voice.part, {}).get(voice.key, 0.0)
-            for lane in routes.values():
-                request = (voice.part, lane)
-                previous = chosen.get(request)
-                if previous is None or at < previous[0]:
-                    chosen[request] = (at, pressure)
         for context in self.native_contexts:
             if context.trigger_id is not None:
                 continue
             routes = self.native_controls[context.source].key_pressure_controls
             for index, lane in routes.items():
-                _, pressure = chosen.get((context.part, lane), (start, 0.0))
+                pressure = pressures.get(context.part, {}).get(lane, 0.0)
                 # Offset zero holds the selected raw value for the whole callback.
                 encoded[context.source].append(
                     [0, 7, index, pressure, context.index, 0]

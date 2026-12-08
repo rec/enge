@@ -18,12 +18,14 @@ from enge.synth import EngineError
 
 @pytest.mark.parametrize("backend", ["numpy", "native", "live"])
 @pytest.mark.parametrize("shared", [True, False], ids=["shared", "separate"])
-def test_key_pressure_shares_one_callback_through_voice_handover(
+def test_key_pressure_shares_one_callback_through_voice_slot_reuse(
     backend: Literal["numpy", "native", "live"], shared: bool, tmp_path: Path
 ) -> None:
     rate = 48000
     block = 256
     left_end = 784
+    replay_onset = 1344
+    replay_end = replay_onset + left_end - block
     raw = sample_score(frames=rate).model_dump(mode="json")
     raw["inputs"][0]["stream"]["kinds"].append("key_pressure")
     body = raw["body"]
@@ -95,6 +97,7 @@ def test_key_pressure_shares_one_callback_through_voice_handover(
     events = [
         Trigger(tick=256, ordinal=0, part="main", trigger_id="left", key=60),
         Trigger(tick=320, ordinal=0, part="main", trigger_id="right", key=61),
+        Trigger(tick=replay_onset, ordinal=0, part="main", trigger_id="reused", key=60),
         *(
             KeyPressure(tick=t, ordinal=0, part="main", key=k, value=v)
             for t, k, v in [
@@ -116,18 +119,18 @@ def test_key_pressure_shares_one_callback_through_voice_handover(
         )
     else:
         renderer = sample_instrument.OfflineSampler(prepared, backend)
-    for start, end in [(n, n + block) for n in range(0, 1280, block)] + [(1280, rate)]:
+    for start, end in [(n, n + block) for n in range(0, 2304, block)] + [(2304, rate)]:
         batch = [a for a in actions if start <= a.tick < end]
         if backend == "live":
-            saved = engine.snapshot() if start == 768 else None
+            saved = engine.snapshot() if start in (768, 1280) else None
             engine.advance_into({"sample": batch}, [], start, end, actual[start:end])
             if saved is not None:
                 engine.restore(saved)
                 replay = np.empty_like(actual[start:end])
                 engine.advance_into({"sample": batch}, [], start, end, replay)
                 np.testing.assert_array_equal(replay, actual[start:end])
-        elif start == 768:
-            split = 800
+        elif start in (768, 1280):
+            split = start + 32
             actual[start:split] = renderer.advance(
                 batch, start, split, callback_end=end
             )
@@ -140,6 +143,36 @@ def test_key_pressure_shares_one_callback_through_voice_handover(
             np.testing.assert_array_equal(
                 renderer.advance([], split, end), actual[split:end]
             )
+            if not shared and start == 1280:
+                # Older snapshots held only the groups requested before the split.
+                callback = snapshot.envelope_callback
+                assert callback is not None
+                old = snapshot.model_copy(
+                    update={
+                        "callback_voice_slots": {},
+                        "envelope_callback": callback.model_copy(
+                            update={
+                                "key_pressure_values": {
+                                    "main": {
+                                        i: v
+                                        for i, v in callback.key_pressure_values[
+                                            "main"
+                                        ].items()
+                                        if v == 0
+                                    }
+                                }
+                            }
+                        ),
+                    }
+                )
+                renderer.restore(
+                    sample_instrument.SamplerSnapshot.model_validate_json(
+                        old.model_dump_json()
+                    )
+                )
+                np.testing.assert_array_equal(
+                    renderer.advance([], split, end), actual[split:end]
+                )
         else:
             actual[start:end] = renderer.advance(batch, start, end, callback_end=end)
 
@@ -150,7 +183,11 @@ def test_key_pressure_shares_one_callback_through_voice_handover(
         (256, (0.25, 0.25 if shared else 0.5)),
         (512, (0, 0 if shared else 0.25)),
         (768, (0.75, 0.75 if shared else 0)),
-        (1024, (0, 0)),
+        (1024, (0 if shared else 0.75, 0)),
+        (1280, (0.75, 0.75 if shared else 0)),
+        (1536, (0.75, 0.75 if shared else 0)),
+        (1792, (0.75, 0.75 if shared else 0)),
+        (2048, (0.75, 0)),
     ]:
         next_level = np.array(values)
         expected[start : start + block] = 0.25 * (
@@ -158,7 +195,8 @@ def test_key_pressure_shares_one_callback_through_voice_handover(
         )
         previous = next_level
     expected[:320, 1] = 0
-    expected[left_end:, 0] = 0
+    expected[left_end:replay_onset, 0] = 0
+    expected[replay_end:, 0] = 0
     check_audio(tmp_path / "callback-key-pressure.wav", actual, expected, atol=1e-6)
 
 
