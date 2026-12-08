@@ -100,10 +100,12 @@ pub(crate) fn fill_callback_control(
             value = next;
         } else if step == 0.0 {
             let increment = (next - value) / length as f32;
-            for (index, frame) in output[cursor..offset].iter_mut().enumerate() {
-                *frame = f64::from(value + increment * index as f32);
+            // The final accumulated value can differ from the event target.
+            // Keep it through the callback so smoothing retargets on the next one.
+            for frame in &mut output[cursor..offset] {
+                *frame = f64::from(value);
+                value += increment;
             }
-            value += increment * length as f32;
             cursor = offset;
         } else if (next - value).abs() < step {
             output[cursor..offset].fill(f64::from(value));
@@ -126,4 +128,28 @@ pub(crate) fn fill_callback_control(
     output[cursor..].fill(f64::from(value));
     state.smooth(output, smooth_frames);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallbackControlState, fill_callback_control};
+
+    #[test]
+    fn linear_ramp_retains_the_accumulated_callback_endpoint() {
+        let mut state = CallbackControlState::new(1.0);
+        let mut output = [0.0; 256];
+        fill_callback_control(
+            &[0.0, 1.0],
+            0.0,
+            0,
+            1.0,
+            [(182, 0.0)],
+            &mut state,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output[0], 1.0);
+        assert_eq!(output[182], f64::from(-0.0000026235357_f32));
+        assert_eq!(output[255], output[182]);
+    }
 }
