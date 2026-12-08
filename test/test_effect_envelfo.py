@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_effects import graph_input
+from test_envelfo_latch import latch_score
 from test_envelfo_slew import slew_score
 from test_live import native_oscillator_runtime
 from test_synth import check_audio
@@ -454,13 +455,27 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
         {"input": 0, "amount": -6},
         {"input": 1, "amount": 6},
     ]
-    raw["modulation"]["parameters"][0].update(minimum=-12, maximum=0)
+    raw["modulation"]["parameters"][0].update(minimum=-24, maximum=0)
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     raw.update(envelfos={}, bindings=[], modulation={})
     raw["processors"][1]["gain_db"] = 0
     static = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     source = np.column_stack([np.sin(2 * np.pi * np.arange(48000) / 97)] * 2)
-    action = audio_effects.InputEndAction(tick=end_tick, ordinal=0, input="main")
+    action = audio_effects.InputEndAction(tick=end_tick, ordinal=2, input="main")
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.ParameterAction(
+            tick=end_tick, ordinal=0, processor="fx", parameter="gain_db", value=-8
+        ),
+        audio_effects.ParameterAction(
+            tick=end_tick,
+            ordinal=1,
+            processor="fx",
+            parameter="gain_db",
+            value=-14,
+            duration_frames=6000,
+        ),
+        action,
+    ]
     expected = effects.OfflineEffects(static).advance(
         {"main": source}, [action], 0, 48000
     )
@@ -468,18 +483,56 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
     env[24000:] = np.maximum(1 - np.arange(24000) / 12000, 0)
     if end_tick == 0:
         env[:] = 0
-    expected *= 10 ** ((-12 + 12 * env[:, None]) / 20)
-    for backend in ("numpy", "native"):
-        renderer = effects.OfflineEffects(prepared, backend)
-        head = renderer.advance({"main": source[:27001]}, [action], 0, 27001)
+    frames = np.arange(48000)
+    base = np.where(
+        frames < end_tick, -6, -8 - np.minimum(frames - end_tick, 6000) / 1000
+    )
+    expected *= 10 ** ((base[:, None] - 6 + 12 * env[:, None]) / 20)
+    split = 27001
+    for origin in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, origin)
+        head = renderer.advance({"main": source[:split]}, actions, 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
-        renderer.restore(saved)
-        actual = np.concatenate(
-            [head, renderer.advance({"main": source[27001:]}, [], 27001, 48000)]
-        )
-        check_audio(tmp_path / f"release-{backend}.wav", actual, expected)
+        for target in ("numpy", "native"):
+            resumed = effects.OfflineEffects(prepared, target)
+            resumed.restore(saved)
+            blocks = [head]
+            for start in range(split, 48000, 521):
+                end = min(start + 521, 48000)
+                blocks.append(
+                    resumed.advance({"main": source[start:end]}, [], start, end)
+                )
+            check_audio(
+                tmp_path / f"release-{origin}-{target}.wav",
+                np.concatenate(blocks),
+                expected,
+            )
+
+    runtime = _native.LiveRuntime.empty(48000, 2, 997, 128)
+    runtime.set_effect_graph(
+        *effects.native_live_graph(prepared), 4, input_routes=[[-2]]
+    )
+    effects.configure_native_generators(runtime, prepared)
+    actual = np.empty_like(source)
+    for first, last in ((0, split), (split, 48000)):
+        if first:
+            live_checkpoint = runtime.snapshot()
+        for start in range(first, last, 997):
+            end = min(start + 997, last)
+            if start <= end_tick < end:
+                runtime.submit_effects(
+                    effects.native_live_actions(prepared, actions, start, end)
+                )
+            runtime.process_into(actual[start:end], [source[start:end]])
+    runtime.restore(live_checkpoint)
+    replay = actual.copy()
+    for start in range(split, 48000, 521):
+        end = min(start + 521, 48000)
+        runtime.process_into(replay[start:end], [source[start:end]])
+    check_audio(tmp_path / "release-live.wav", actual, expected)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_modulated_callback_failure_is_silent_and_retained(tmp_path: Path) -> None:
@@ -498,6 +551,35 @@ def test_modulated_callback_failure_is_silent_and_retained(tmp_path: Path) -> No
         runtime.process_into(actual)
     assert runtime.failed()
     check_audio(tmp_path / "failed-callback.wav", actual, np.zeros_like(actual))
+
+
+def test_effect_snapshot_preserves_pending_patch_delivery(tmp_path: Path) -> None:
+    graph, _, _, _ = modulated_graph("gain")
+    raw = graph.model_dump()
+    patch = latch_score("threshold", 1).body.voices[0].envelfos["gesture"]
+    raw["envelfos"]["motion"] = patch.model_dump()
+    raw["bindings"][0]["output"] = "level"
+    prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
+    source = np.full((48000, 2), 0.2)
+    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    split = 10000
+    assert np.ptp(expected[split:, 0]) > 0.01
+    for origin in ("numpy", "native"):
+        first = effects.OfflineEffects(prepared, origin)
+        head = first.advance({"main": source[:split]}, [], 0, split)
+        saved = effects.EffectSnapshot.model_validate_json(
+            first.snapshot().model_dump_json()
+        )
+        for target in ("native", "numpy"):
+            restored = effects.OfflineEffects(prepared, target)
+            restored.restore(saved)
+            middle = restored.advance({"main": source[split:17003]}, [], split, 17003)
+            tail = restored.advance({"main": source[17003:]}, [], 17003, 48000)
+            check_audio(
+                tmp_path / f"pending-patch-{origin}-{target}.wav",
+                np.concatenate((head, middle, tail)),
+                expected,
+            )
 
 
 @pytest.mark.parametrize("minimum,maximum", [(1, 1500), (500, 30000)])

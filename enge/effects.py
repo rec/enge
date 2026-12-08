@@ -195,6 +195,10 @@ class EffectSnapshot(BaseModel, frozen=True):
     patches: list[synth.PatchState] = Field(default_factory=list)
     graphs: dict[str, patch.PatchState] = Field(default_factory=dict)
     audio_digests: dict[str, str] = Field(default_factory=dict)
+    native_generator_state: str | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    generator_release_ordinal: int = Field(default=0, exclude_if=lambda v: v == 0)
 
 
 class PreparedEffects(BaseModel, frozen=True):
@@ -271,8 +275,14 @@ class OfflineEffects:
         self.frame = 0
         self.ended_inputs: dict[str, int] = {}
         self.stopped_at: int | None = None
+        self._generator_release_ordinal = 0
+        self._main_input = next(
+            i.name
+            for i in definition.definition.inputs
+            if isinstance(i.source, audio_effects.MainStream)
+        )
         layouts = definition.layouts
-        self.processors = {
+        self._processors = {
             p.name: _initial_state(
                 p,
                 len(layouts[p.name]),
@@ -312,7 +322,7 @@ class OfflineEffects:
             )
             if isinstance(processor, audio_effects.CapturedBuffer):
                 self.capture_delays[processor.name] = arrival
-            self.processors[processor.name].alignment = {
+            self._processors[processor.name].alignment = {
                 p: AlignmentState(
                     history=[
                         [0.0]
@@ -328,7 +338,7 @@ class OfflineEffects:
                 for p, s in ports.items()
                 if delays[p] < arrival
             }
-            state = self.processors[processor.name]
+            state = self._processors[processor.name]
             if isinstance(
                 processor, (audio_effects.ChannelMatrix, audio_effects.Convolution)
             ):
@@ -399,34 +409,21 @@ class OfflineEffects:
         self.generator_graph = effect_controls.generator_graph(
             self.definition.definition
         )
-        self.controls = synth.ControlRenderer(
-            definition.sample_rate,
-            {},
-            [self.generator_graph],
-            tempo_map=definition.tempo_map,
-        )
-        self.sources = self.controls.sources(
-            self.generator_graph,
-            instrument_trace.VoiceStart(
-                tick=0,
-                ordinal=0,
-                voice_id="effects",
-                part="effects",
-                trigger_id=None,
-                template="effects",
-                key=None,
-            ),
-        )
+        self.controls: synth.ControlRenderer | None = None
+        self.sources: dict[str, int] = {}
         self.modulated: dict[tuple[str, str], float] = {}
         self.delayed: dict[tuple[str, str], float] = {}
         self.native_runtime: _native.EffectRuntime | None = None
-        self.native_parameters: np.ndarray | None = None
+        self._native_state_changed = False
         if backend == "native":
-            encoded = native_live_graph(self.definition)
             self.native_runtime = _native.EffectRuntime(
-                *encoded, definition.sample_rate
+                *native_live_graph(definition),
+                definition.sample_rate,
+                maximum_block_frames=definition.definition.maximum_block_frames,
             )
-            self.native_parameters = encoded[2]
+            configure_native_generators(self.native_runtime, definition)
+        else:
+            self.controls, self.sources = self._reference_generators()
 
     def advance(
         self,
@@ -462,28 +459,41 @@ class OfflineEffects:
             for a, b in zip(actions, actions[1:], strict=False)
         ):
             raise EngineError("Effect actions must be strictly ordered")
-        action_index = 0
-        output = np.zeros((frames, len(self.definition.channels)))
         try:
-            for i in range(frames):
-                frame = start + i
-                while (
-                    action_index < len(actions) and actions[action_index].tick == frame
-                ):
-                    self._apply(actions[action_index])
-                    action_index += 1
-                if self.stopped_at is not None:
-                    continue
-                self._modulate(frame)
-                audio, ended = self._process_frame(source_audio, i, frame)
-                if ended:
-                    self.stopped_at = frame
-                else:
-                    output[i] = audio
-            self._sync_native()
+            if self.native_runtime is not None:
+                self._native_state_changed = True
+                output, stopped_at = self.native_runtime.render_block(
+                    start,
+                    list(source_audio.values()),
+                    self.definition.native_graph,
+                    [a.model_dump_json() for a in actions],
+                    self.drained,
+                )
+                for action in actions:
+                    self._apply(action)
+                if self.stopped_at is None:
+                    self.stopped_at = stopped_at
+            else:
+                action_index = 0
+                output = np.zeros((frames, len(self.definition.channels)))
+                for i in range(frames):
+                    frame = start + i
+                    while (
+                        action_index < len(actions)
+                        and actions[action_index].tick == frame
+                    ):
+                        self._apply(actions[action_index])
+                        action_index += 1
+                    if self.stopped_at is not None:
+                        continue
+                    self._modulate(frame)
+                    audio, ended = self._process_frame(source_audio, i, frame)
+                    if ended:
+                        self.stopped_at = frame
+                    else:
+                        output[i] = audio
         except (ValueError, FloatingPointError) as error:
             self.stopped_at = start
-            output.fill(0)
             raise EngineError(
                 f"Effect processing failed in block at frame {start}"
             ) from error
@@ -495,7 +505,7 @@ class OfflineEffects:
         return output
 
     def snapshot(self) -> EffectSnapshot:
-        self._sync_native()
+        controls = self.controls
         return EffectSnapshot(
             definition=self.definition.definition,
             sample_rate=self.definition.sample_rate,
@@ -503,19 +513,23 @@ class OfflineEffects:
             processors=self.processors,
             ended_inputs=self.ended_inputs,
             stopped_at=self.stopped_at,
-            tempo_map=self.controls.tempo_map,
-            lfos=self.controls.lfos,
-            envelopes=self.controls.envelopes,
-            patches=self.controls.patches,
-            graphs=self.controls.graphs,
+            tempo_map=self.definition.tempo_map,
+            lfos=controls.lfos if controls is not None else [],
+            envelopes=controls.envelopes if controls is not None else [],
+            patches=controls.patches if controls is not None else [],
+            graphs=controls.graphs if controls is not None else {},
             audio_digests=self.definition.audio_digests,
+            native_generator_state=self.native_runtime.export_generator_state()
+            if self.native_runtime is not None
+            else None,
+            generator_release_ordinal=self._generator_release_ordinal,
         ).model_copy(deep=True)
 
     def restore(self, snapshot: EffectSnapshot) -> None:
         if (
             snapshot.definition != self.definition.definition
             or snapshot.sample_rate != self.definition.sample_rate
-            or snapshot.tempo_map != self.controls.tempo_map
+            or snapshot.tempo_map != self.definition.tempo_map
             or snapshot.audio_digests != self.definition.audio_digests
         ):
             raise EngineError("Snapshot belongs to different prepared effects")
@@ -629,19 +643,50 @@ class OfflineEffects:
                 raise EngineError("Invalid tap damping memory")
         snapshot = snapshot.model_copy(deep=True)
         if self.native_runtime is not None:
+            ramps: list[tuple[int, int, float, float, int, int]] = []
+            for node, name in enumerate(self.definition.order):
+                state = snapshot.processors[name]
+                slots = self.definition.parameter_slots.get(name, {})
+                parameters = [
+                    (slots[parameter], ramp)
+                    for parameter, ramp in state.parameters.items()
+                ]
+                parameters.append((2, state.bypass))
+                if state.granulator is not None:
+                    frozen = float(state.freeze_target)
+                    ramps.append((node, 9, frozen, frozen, 0, 0))
+                for index, ramp in parameters:
+                    remaining = max(0, ramp.at + ramp.duration - snapshot.frame)
+                    ramps.append(
+                        (node, index, ramp.start, ramp.target, ramp.duration, remaining)
+                    )
             self.native_runtime.import_state(
                 [snapshot.processors[n].model_dump() for n in self.definition.order],
                 snapshot.frame,
+                ramps,
+                [
+                    snapshot.ended_inputs.get(i.name)
+                    for i in self.definition.definition.inputs
+                ],
+                snapshot.stopped_at,
+                snapshot.native_generator_state,
             )
+        else:
+            controls, sources = self._reference_generators()
+            if snapshot.native_generator_state is not None:
+                self._replay_reference(controls, sources, snapshot)
+            else:
+                controls.lfos = snapshot.lfos
+                controls.envelopes = snapshot.envelopes
+                controls.patches = snapshot.patches
+                controls.graphs = snapshot.graphs
+            self.controls, self.sources = controls, sources
         self.frame = snapshot.frame
-        self.processors = snapshot.processors
+        self._processors = snapshot.processors
+        self._native_state_changed = False
         self.ended_inputs = snapshot.ended_inputs
         self.stopped_at = snapshot.stopped_at
-        self.controls.clear_cache()
-        self.controls.lfos = snapshot.lfos
-        self.controls.envelopes = snapshot.envelopes
-        self.controls.patches = snapshot.patches
-        self.controls.graphs = snapshot.graphs
+        self._generator_release_ordinal = snapshot.generator_release_ordinal
         self.modulated = {}
         self.delayed = {}
 
@@ -649,67 +694,123 @@ class OfflineEffects:
     def drained(self) -> bool:
         return self.stopped_at is not None
 
-    def _sync_native(self) -> None:
-        if self.native_runtime is not None:
-            self.processors = {
-                n: ProcessorState.model_validate(self.processors[n].model_dump() | s)
+    @property
+    def processors(self) -> dict[str, ProcessorState]:
+        if self.native_runtime is not None and self._native_state_changed:
+            self._processors = {
+                n: ProcessorState.model_validate(self._processors[n].model_dump() | s)
                 for n, s in zip(
                     self.definition.order,
                     self.native_runtime.export_state(),
                     strict=True,
                 )
             }
+            self._native_state_changed = False
+        return self._processors
+
+    def _reference_generators(self) -> tuple[synth.ControlRenderer, dict[str, int]]:
+        controls = synth.ControlRenderer(
+            self.definition.sample_rate,
+            {},
+            [self.generator_graph],
+            tempo_map=self.definition.tempo_map,
+        )
+        sources = controls.sources(
+            self.generator_graph,
+            instrument_trace.VoiceStart(
+                tick=0,
+                ordinal=0,
+                voice_id="effects",
+                part="effects",
+                trigger_id=None,
+                template="effects",
+                key=None,
+            ),
+        )
+        return controls, sources
+
+    def _replay_reference(
+        self,
+        controls: synth.ControlRenderer,
+        sources: dict[str, int],
+        snapshot: EffectSnapshot,
+    ) -> None:
+        # Generator observations depend on the clock and main-input release.
+        # Processor state is restored separately, without replaying audio.
+        end = snapshot.frame if snapshot.stopped_at is None else snapshot.stopped_at
+        release = snapshot.ended_inputs.get(self._main_input)
+        for frame in range(end):
+            if frame == release:
+                self._release_generators(
+                    controls, sources, frame, snapshot.generator_release_ordinal
+                )
+            controls.values(self.generator_graph, sources, frame, 1)
+        if release is not None and release >= end:
+            self._release_generators(
+                controls, sources, release, snapshot.generator_release_ordinal
+            )
+
+    def _release_generators(
+        self,
+        controls: synth.ControlRenderer,
+        sources: dict[str, int],
+        frame: int,
+        ordinal: int,
+    ) -> None:
+        controls.release(
+            self.generator_graph,
+            sources,
+            instrument_trace.VoiceRetirement(
+                tick=frame,
+                ordinal=ordinal,
+                voice_id="effects",
+                cause=instrument_trace.RetirementCause.logical_release,
+                action="release",
+            ),
+            Fraction(frame, self.definition.sample_rate),
+        )
 
     def _apply(self, action: audio_effects.EffectAction) -> None:
         graph = self.definition.definition
-        self.definition.native_graph.validate_actions([action.model_dump_json()])
+        if self.native_runtime is None:
+            self.definition.native_graph.validate_actions([action.model_dump_json()])
         if isinstance(action, audio_effects.InputEndAction):
             if action.input in self.ended_inputs:
                 raise ValueError(f"Effect input {action.input} already ended")
             self.ended_inputs[action.input] = action.tick
-            if isinstance(
-                next(i.source for i in graph.inputs if i.name == action.input),
-                audio_effects.MainStream,
-            ):
-                self.controls.release(
-                    self.generator_graph,
-                    self.sources,
-                    instrument_trace.VoiceRetirement(
-                        tick=action.tick,
-                        ordinal=action.ordinal + 1,
-                        voice_id="effects",
-                        cause=instrument_trace.RetirementCause.logical_release,
-                        action="release",
-                    ),
-                    Fraction(action.tick, self.definition.sample_rate),
-                )
+            if action.input == self._main_input:
+                self._generator_release_ordinal = action.ordinal + 1
+                if self.controls is not None:
+                    self._release_generators(
+                        self.controls,
+                        self.sources,
+                        action.tick,
+                        self._generator_release_ordinal,
+                    )
         elif isinstance(action, audio_effects.StopAction):
             self.stopped_at = action.tick
         elif isinstance(
             action, (audio_effects.CaptureAction, audio_effects.CaptureReleaseAction)
         ):
+            if self.native_runtime is not None:
+                return
             release = isinstance(action, audio_effects.CaptureReleaseAction)
             if self.stopped_at is not None:
                 if release:
                     return
                 raise ValueError("Capture requires live input")
-            if self.native_runtime is not None:
-                self.native_runtime.enqueue_capture(
-                    self.definition.order.index(action.processor), action.tick, release
-                )
-            else:
-                state = self.processors[action.processor].captured_buffer
-                assert state is not None
-                processor = _processor(graph, action.processor)
-                assert isinstance(processor, audio_effects.CapturedBuffer)
-                captured_buffer.enqueue(
-                    state,
-                    action.tick + self.capture_delays[action.processor],
-                    release,
-                    processor.maximum_pending_actions,
-                )
+            state = self._processors[action.processor].captured_buffer
+            assert state is not None
+            processor = _processor(graph, action.processor)
+            assert isinstance(processor, audio_effects.CapturedBuffer)
+            captured_buffer.enqueue(
+                state,
+                action.tick + self.capture_delays[action.processor],
+                release,
+                processor.maximum_pending_actions,
+            )
         elif isinstance(action, audio_effects.ParameterAction):
-            state = self.processors[action.processor]
+            state = self._processors[action.processor]
             current = state.parameters[action.parameter]
             state.parameters[action.parameter] = ParameterRamp(
                 at=action.tick,
@@ -718,7 +819,7 @@ class OfflineEffects:
                 duration=action.duration_frames,
             )
         elif isinstance(action, audio_effects.BypassAction):
-            state = self.processors[action.processor]
+            state = self._processors[action.processor]
             processor = _processor(graph, action.processor)
             assert not isinstance(
                 processor,
@@ -738,7 +839,7 @@ class OfflineEffects:
                 duration=processor.bypass_fade_frames,
             )
         elif isinstance(action, audio_effects.FreezeAction):
-            state = self.processors[action.processor]
+            state = self._processors[action.processor]
             granular = state.granulator
             if granular is None:
                 raise ValueError("Freeze requires the granular processor profile")
@@ -747,6 +848,7 @@ class OfflineEffects:
             raise ValueError("Unknown effect action")
 
     def _modulate(self, frame: int) -> None:
+        assert self.controls is not None
         values = self.controls.values(
             self.generator_graph,
             self.sources,
@@ -773,30 +875,6 @@ class OfflineEffects:
         graph = self.definition.definition
         processors = {p.name: p for p in graph.processors}
         self.delayed.clear()
-        if self.native_runtime is not None:
-            assert self.native_parameters is not None
-            for node, name in enumerate(self.definition.order):
-                processor = processors[name]
-                state = self.processors[name]
-                for parameter in state.parameters:
-                    self.native_parameters[
-                        node, self.definition.parameter_slots[name][parameter]
-                    ] = self._value(processor, parameter, frame)
-                self.native_parameters[node, 2] = state.bypass.value(frame)
-            values, drained = self.native_runtime.render_frame(
-                frame,
-                [input_audio[i.name][index] for i in graph.inputs],
-                self.native_parameters,
-                [i.name in self.ended_inputs for i in graph.inputs],
-                [self.processors[n].freeze_target for n in self.definition.order],
-                [
-                    self.contributions.get(r.name, 0.0)
-                    for r in sorted(
-                        graph.modulation.routes, key=lambda r: (r.source, r.name)
-                    )
-                ],
-            )
-            return np.asarray(values, dtype=np.float64), drained
         connections = {(c.processor, c.port): c.source for c in graph.connections}
         audio: dict[str, np.ndarray] = {}
         ended: dict[str, bool] = {}
@@ -2192,7 +2270,7 @@ def native_live_graph(
 
 
 def configure_native_generators(
-    runtime: _native.LiveRuntime, definition: PreparedEffects
+    runtime: _native.LiveRuntime | _native.EffectRuntime, definition: PreparedEffects
 ) -> None:
     """Prepare the shared Rust generator executor for one effect instance."""
     graph = definition.definition

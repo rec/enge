@@ -1,6 +1,6 @@
 //! Canonical DSP state at the portable offline snapshot boundary.
 
-use super::EffectRuntime;
+use super::{EffectRuntime, EffectSnapshot};
 use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -398,11 +398,11 @@ impl EffectRuntime {
         &mut self,
         values: Vec<Bound<'_, PyDict>>,
         frame: usize,
+        mut snapshot: EffectSnapshot,
     ) -> PyResult<()> {
         if values.len() != self.kinds.len() {
             return Err(PyValueError::new_err("Invalid native effect snapshot"));
         }
-        let mut snapshot = self.snapshot();
         let inputs = self.input_routes.len();
         for (node, (kind, value)) in self.kinds.iter().zip(&values).enumerate() {
             let channels = self.widths[node + inputs];
@@ -1127,8 +1127,6 @@ impl EffectRuntime {
             }
             snapshot.follower_levels[node] = level;
         }
-        snapshot.ended.fill(false);
-        snapshot.stopped = false;
         self.restore(&snapshot)
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::amplitude::{SampleAmplitude, frame_time};
 use crate::band_limited;
-use crate::effects::runtime::{EffectGenerators, EffectRuntime, EffectSnapshot};
+use crate::effects::runtime::{EffectGeneratorMaps, EffectRuntime, EffectSnapshot};
 use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
@@ -422,62 +422,21 @@ impl LiveRuntime {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
     #[pyo3(signature = (generators, maps, *, route_order=None))]
     fn set_effect_generators(
         &mut self,
         generators: &GeneratorBank,
-        maps: Vec<Vec<(usize, Vec<(f64, f64)>)>>,
+        maps: EffectGeneratorMaps,
         route_order: Option<Vec<(usize, usize)>>,
     ) -> PyResult<()> {
         let effects = self
             .effects
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("Effect graph is not prepared"))?;
-        let targets: Vec<_> = effects
-            .controls
-            .definitions
-            .1
-            .iter()
-            .enumerate()
-            .filter_map(|(index, route)| (route.1 == -1).then_some(index))
-            .collect();
-        if self.frame != 0
-            || effects.generators.is_some()
-            || generators.has_stage_capture()
-            || generators.rate != self.rate
-            || generators.patch_states.len() != 1
-            || generators.parameter_count != targets.len()
-            || maps.len() != 4
-        {
+        if self.frame != 0 {
             return Err(PyValueError::new_err("Invalid live effect generator setup"));
         }
-        let mut maps = maps
-            .into_iter()
-            .enumerate()
-            .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
-            .collect::<PyResult<Vec<_>>>()?;
-        maps.insert(0, Vec::new());
-        let mut bank = generators.clone();
-        bank.prepare_patch(0)?;
-        bank.start_patch(0, 0)?;
-        let controls = ControlBank::new(Vec::new(), Vec::new(), 1, 0);
-        let route_plan = RoutePlan::prepare(
-            targets.len(),
-            route_order.as_deref(),
-            &maps,
-            &controls,
-            Some(&bank),
-        )?;
-        effects.generators = Some(EffectGenerators {
-            bank,
-            controls,
-            route_plan,
-            partials: vec![0.0; maps.iter().map(Vec::len).sum()],
-            maps,
-            targets,
-        });
-        Ok(())
+        effects.set_effect_generators(generators, maps, route_order)
     }
 
     fn submit_effects(&mut self, actions: PyReadonlyArray2<'_, f64>) -> PyResult<()> {

@@ -14,7 +14,9 @@ use engelfo::patch::{
 };
 use engelfo::sample_hold::SampleHold;
 use engelfo::signal::Operator;
+use engelfo::snapshot::Snapshot;
 use engelfo::time::Time;
+use pyo3::{PyResult, exceptions::PyValueError};
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq)]
@@ -381,6 +383,50 @@ impl PatchHost {
 }
 
 impl GeneratorBank {
+    pub(crate) fn effect_patch_snapshot(&self) -> PyResult<Option<String>> {
+        let Some(host) = &self.patch_host else {
+            return Ok(None);
+        };
+        let state = self.patch_states[0]
+            .as_ref()
+            .expect("prepared effect Patch");
+        let patch = Snapshot::Patch {
+            definition: host.body.clone(),
+            state: state.clone(),
+        }
+        .to_json()
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        serde_json::to_string(&(patch, &self.pending_releases[0]))
+            .map(Some)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    pub(crate) fn restore_effect_patch(&mut self, snapshot: &str) -> PyResult<()> {
+        let invalid = || PyValueError::new_err("Effect Patch snapshot differs from preparation");
+        let host = self.patch_host.as_ref().ok_or_else(invalid)?;
+        let (patch, releases): (String, Vec<Option<Time>>) = serde_json::from_str(snapshot)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let Snapshot::Patch {
+            definition,
+            mut state,
+        } = Snapshot::from_json(&patch)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?
+        else {
+            return Err(invalid());
+        };
+        if definition != host.body || releases.len() != self.pending_releases[0].len() {
+            return Err(invalid());
+        }
+        let storage = host
+            .body
+            .prepare_storage(&mut state, 4096, 0)
+            .map_err(core_error)?;
+        self.patch_states[0] = Some(state);
+        self.patch_storage[0] = Some(storage);
+        self.pending_releases[0] = releases;
+        Ok(())
+    }
+
     pub(crate) fn prepare_patch(&mut self, frame: usize) -> NativeResult<()> {
         if self.patch_host.is_none() {
             if self

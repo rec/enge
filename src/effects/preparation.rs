@@ -101,7 +101,7 @@ impl PreparedEffectGraph {
         Ok(())
     }
 
-    fn encode_actions<'py>(
+    pub(crate) fn encode_actions<'py>(
         &self,
         py: Python<'py>,
         documents: Vec<String>,

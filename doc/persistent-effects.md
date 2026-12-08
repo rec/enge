@@ -11,20 +11,20 @@ physical-device deadline guarantee follows from the detached counters.
 core in `src/effects/runtime.rs`. The old native whole-graph function, separate
 granular function and per-frame compressor binding have been removed.
 
-The offline owner keeps its existing Python action, ramp and generator
-processing. At each output frame it gives the core the declared inputs,
-resolved parameters, input-ending flags and granular freeze state. The core
-retains filter integrators, grain pools, delay buffers/read heads, compressor
-reduction, [reverb network state](reverb-effects.md), and
-[waveshaper/compensation histories](waveshaper-effects.md) between calls. The callback
-owner resolves its prepared Rust controls and calls the same processor
-implementation. Callback scratch remains fixed
-after preparation.
+Native offline effects pass input buffers and authored actions to Rust once per
+block. Both owners use the same Rust action, ramp, Patch generator, routing and
+processor execution. The core retains filter integrators, grain pools, delay
+buffers and read heads, compressor reduction, [reverb network state](reverb-effects.md),
+and [waveshaper and compensation histories](waveshaper-effects.md) between calls.
+The NumPy backend provides the independent reference. Callback scratch remains
+fixed after preparation.
 
-Offline snapshots keep the existing `EffectSnapshot`/`ProcessorState` JSON
-representation. Native DSP state is exported at block/snapshot boundaries and
-imported explicitly on restoration. No opaque native object is embedded in that
-JSON. Valid snapshots can replay between NumPy and native offline renderers.
+Offline snapshots use the portable `EffectSnapshot`/`ProcessorState` JSON
+representation, with an optional serialized Rust Patch checkpoint. Native DSP
+state is exported on snapshot or explicit processor-state access. The Rust
+checkpoint retains pending Patch deliveries for native continuation. Switching
+backends reconstructs generator state on the destination backend using the
+fixed clock and the main-input release. It restores DSP buffers directly.
 Import checks matrix shapes, buffer indices, read heads and grain capacity before
 replacing running state. A rejected import preserves the renderer and its clock.
 The live owner's opaque native snapshot retains its prepared route and width

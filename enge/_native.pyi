@@ -136,19 +136,35 @@ class EffectRuntime:
         control_plan: EffectControlPlan,
         impulses: NativeConvolutionPlan,
         rate: float,
+        *,
+        maximum_block_frames: int = 1,
     ) -> None: ...
-    def render_frame(
+    def set_effect_generators(
         self,
-        frame: int,
+        generators: GeneratorBank,
+        maps: list[list[tuple[int, list[tuple[float, float]]]]],
+        *,
+        route_order: list[tuple[int, int]] | None = None,
+    ) -> None: ...
+    def render_block(
+        self,
+        start: int,
         inputs: list[np.ndarray],
-        parameters: np.ndarray,
-        ended: list[bool],
-        frozen: list[bool],
-        contributions: list[float],
-    ) -> tuple[list[float], bool]: ...
+        graph: PreparedEffectGraph,
+        actions: list[str],
+        stopped: bool,
+    ) -> tuple[np.ndarray, int | None]: ...
     def export_state(self) -> list[dict[str, object]]: ...
-    def enqueue_capture(self, node: int, frame: int, release: bool) -> None: ...
-    def import_state(self, values: list[dict[str, object]], frame: int) -> None: ...
+    def export_generator_state(self) -> str | None: ...
+    def import_state(
+        self,
+        values: list[dict[str, object]],
+        frame: int,
+        ramps: list[tuple[int, int, float, float, int, int]],
+        ended: list[int | None],
+        stopped_at: int | None,
+        generator_state: str | None = None,
+    ) -> None: ...
 
 class LiveRuntime:
     def __init__(

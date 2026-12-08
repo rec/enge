@@ -20,6 +20,7 @@ mod waveshaper;
 
 use crate::amplitude::frame_time;
 use crate::compressor;
+use crate::effects::preparation::PreparedEffectGraph;
 use crate::error::{NativeError, NativeResult};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
 use crate::runtime::controls::ControlBank;
@@ -30,8 +31,8 @@ use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
 use matrix::RoutingMatrix;
 use mixer::Mixer;
-use numpy::ndarray::{Array2, Array3, ArrayView1, Axis};
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::ndarray::{Array2, Array3, ArrayView1, Axis, Slice};
+use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
 use phaser::Phaser;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -72,9 +73,7 @@ pub(crate) struct EffectRuntime {
     pub(crate) parameters: Array2<f64>,
     resolved: Array2<f64>,
     pub(crate) generators: Option<EffectGenerators>,
-    targets: Array2<f64>,
-    steps: Array2<f64>,
-    remaining: Array2<usize>,
+    ramps: Array2<Option<ParameterRamp>>,
     filter_rows: Vec<EffectFilter>,
     filter_states: Array3<f64>,
     granulators: Vec<Option<LiveGranulator>>,
@@ -142,9 +141,7 @@ pub(crate) struct EffectSnapshot {
     output_source: usize,
     parameters: Array2<f64>,
     generators: Option<EffectGenerators>,
-    targets: Array2<f64>,
-    steps: Array2<f64>,
-    remaining: Array2<usize>,
+    ramps: Array2<Option<ParameterRamp>>,
     filter_rows: Vec<EffectFilter>,
     filter_states: Array3<f64>,
     granulators: Vec<Option<LiveGranulator>>,
@@ -177,6 +174,24 @@ struct ControlDelay {
     write: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ParameterRamp {
+    start: f64,
+    target: f64,
+    duration: usize,
+    remaining: usize,
+}
+
+impl ParameterRamp {
+    fn value(self) -> f64 {
+        if self.remaining == 0 {
+            return self.target;
+        }
+        let fraction = (self.duration - self.remaining) as f64 / self.duration as f64;
+        self.start + (self.target - self.start) * fraction
+    }
+}
+
 #[derive(Clone)]
 struct Alignment {
     history: Array2<f64>,
@@ -192,6 +207,35 @@ pub(crate) struct EffectGenerators {
     pub(crate) maps: Vec<Vec<Mapping>>,
     pub(crate) targets: Vec<usize>,
     pub(crate) partials: Vec<f64>,
+}
+
+pub(crate) type EffectGeneratorMaps = Vec<Vec<(usize, Vec<(f64, f64)>)>>;
+type EffectRamps = Vec<(usize, usize, f64, f64, usize, usize)>;
+
+impl EffectGenerators {
+    fn observe(&mut self, frame: usize) -> NativeResult<()> {
+        self.bank.settle_patches(&[true], frame, true)?;
+        self.bank.observe_patch(0, frame, &self.controls, None)
+    }
+
+    fn release(&mut self, frame: usize) -> NativeResult<()> {
+        self.bank.release_voice(0, frame, frame, frame_time(0.0)?)?;
+        Ok(())
+    }
+
+    fn replay(&mut self, end: usize, release: Option<usize>) -> NativeResult<()> {
+        self.bank.start_patch(0, 0)?;
+        for frame in 0..end {
+            if release == Some(frame) {
+                self.release(frame)?;
+            }
+            self.observe(frame)?;
+        }
+        if let Some(frame) = release.filter(|frame| *frame >= end) {
+            self.release(frame)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -249,6 +293,7 @@ struct LiveGrain {
 impl EffectRuntime {
     #[new]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (kinds, sources, parameters, output_source, filters, granulators, tap_delays, modulated_delays, widths, main_input, tail_thresholds, port_names, control_plan, impulses, rate, *, maximum_block_frames=1))]
     fn py_new(
         kinds: Vec<u8>,
         sources: PyReadonlyArray2<'_, i64>,
@@ -265,6 +310,7 @@ impl EffectRuntime {
         control_plan: controls::Definitions,
         impulses: convolution::Definitions<'_>,
         rate: f64,
+        maximum_block_frames: usize,
     ) -> PyResult<Self> {
         let inputs = widths
             .len()
@@ -287,93 +333,186 @@ impl EffectRuntime {
             control_plan,
             impulses,
             vec![vec![-2]; inputs],
-            1,
+            maximum_block_frames,
             BATCH_ACTIONS,
             1,
         )
     }
 
-    fn render_frame(
+    #[pyo3(signature = (generators, maps, *, route_order=None))]
+    pub(crate) fn set_effect_generators(
         &mut self,
-        frame: usize,
-        inputs: Vec<PyReadonlyArray1<'_, f64>>,
-        parameters: PyReadonlyArray2<'_, f64>,
-        ended: Vec<bool>,
-        frozen: Vec<bool>,
-        contributions: Vec<f64>,
-    ) -> PyResult<(Vec<f64>, bool)> {
-        if inputs.len() != self.input_routes.len()
-            || ended.len() != inputs.len()
-            || frozen.len() != self.kinds.len()
-            || contributions.len() != self.controls.routes.len()
-            || contributions.iter().any(|v| !v.is_finite())
-            || parameters.shape() != self.parameters.shape()
-            || parameters.as_array().iter().any(|value| !value.is_finite())
-            || inputs.iter().enumerate().any(|(input, values)| {
-                values.len() != self.widths[input]
-                    || values.as_array().iter().any(|value| !value.is_finite())
-            })
-            || frozen
-                .iter()
-                .enumerate()
-                .any(|(node, frozen)| *frozen && self.kinds[node] != 3)
+        generators: &GeneratorBank,
+        maps: EffectGeneratorMaps,
+        route_order: Option<Vec<(usize, usize)>>,
+    ) -> PyResult<()> {
+        let targets: Vec<_> = self
+            .controls
+            .definitions
+            .1
+            .iter()
+            .enumerate()
+            .filter_map(|(index, route)| (route.1 == -1).then_some(index))
+            .collect();
+        if self.generators.is_some()
+            || generators.has_stage_capture()
+            || generators.rate != self.rate
+            || generators.patch_states.len() != 1
+            || generators.parameter_count != targets.len()
+            || maps.len() != 4
         {
-            return Err(PyValueError::new_err("Invalid native effect frame"));
+            return Err(PyValueError::new_err("Invalid live effect generator setup"));
         }
-        self.resolved.assign(&parameters.as_array());
-        self.controls.signals.copy_from_slice(&contributions);
-        for (input, values) in inputs.iter().enumerate() {
-            self.ended[input] = ended[input];
-            for (channel, value) in values.as_array().iter().enumerate() {
-                self.values[[input, channel]] = if ended[input] { 0.0 } else { *value };
-            }
-        }
-        for (node, frozen) in frozen.into_iter().enumerate() {
-            if self.kinds[node] == 3 {
-                self.resolved[[node, 9]] = f64::from(frozen);
-            }
-        }
-        self.process_nodes(self.rate, frame)?;
-        let width = self.widths[self.output_source];
-        let drained = self.ended[self.output_source];
-        let output = (0..width)
-            .map(|channel| {
-                if drained {
-                    0.0
-                } else {
-                    self.values[[self.output_source, channel]]
-                }
+        let mut maps = maps
+            .into_iter()
+            .enumerate()
+            .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
+            .collect::<PyResult<Vec<_>>>()?;
+        maps.insert(0, Vec::new());
+        let mut bank = generators.clone();
+        bank.prepare_patch(0)?;
+        bank.start_patch(0, 0)?;
+        let controls = ControlBank::new(Vec::new(), Vec::new(), 1, 0);
+        let route_plan = RoutePlan::prepare(
+            targets.len(),
+            route_order.as_deref(),
+            &maps,
+            &controls,
+            Some(&bank),
+        )?;
+        self.generators = Some(EffectGenerators {
+            bank,
+            controls,
+            route_plan,
+            partials: vec![0.0; maps.iter().map(Vec::len).sum()],
+            maps,
+            targets,
+        });
+        Ok(())
+    }
+
+    fn render_block<'py>(
+        &mut self,
+        py: Python<'py>,
+        start: usize,
+        inputs: Vec<PyReadonlyArray2<'_, f64>>,
+        graph: &PreparedEffectGraph,
+        documents: Vec<String>,
+        stopped: bool,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<usize>)> {
+        let frames = inputs.first().map_or(0, |input| input.shape()[0]);
+        if inputs.len() != self.input_routes.len()
+            || frames == 0
+            || frames > self.inputs.shape()[1]
+            || inputs.iter().enumerate().any(|(index, input)| {
+                input.shape() != [frames, self.widths[index]]
+                    || input.as_array().iter().any(|value| !value.is_finite())
             })
-            .collect::<Vec<_>>();
+        {
+            return Err(PyValueError::new_err("Invalid native effect block"));
+        }
+        let overflow = || PyValueError::new_err("Effect frame overflow");
+        let end = start
+            .checked_add(frames)
+            .and_then(|end| i64::try_from(end).ok())
+            .ok_or_else(overflow)?;
+        let actions = graph.encode_actions(
+            py,
+            documents,
+            i64::try_from(start).map_err(|_| overflow())?,
+            end,
+        )?;
+        let actions = actions.readonly();
+        let actions = actions.as_array();
+        for (index, input) in inputs.iter().enumerate() {
+            let mut buffer = self.inputs.index_axis_mut(Axis(0), index);
+            buffer.slice_axis_inplace(Axis(0), Slice::from(..frames));
+            buffer.slice_axis_inplace(Axis(1), Slice::from(..self.widths[index]));
+            buffer.assign(&input.as_array());
+        }
+        self.action_scratch.resize(actions.len(), 0.0);
+        for (target, value) in self.action_scratch.iter_mut().zip(actions.iter()) {
+            *target = *value;
+        }
+        self.action_count = actions.nrows();
+        self.stopped |= stopped;
+        let mut output = Array2::zeros((frames, self.widths[self.output_source]));
+        let stopped_at = self.process(&mut output, frames, start);
+        self.action_count = 0;
+        let stopped_at = stopped_at?;
         if output.iter().any(|value| !value.is_finite()) {
             return Err(PyValueError::new_err("Non-finite native effect output"));
         }
-        Ok((output, drained))
+        Ok((output.into_pyarray(py), stopped_at))
     }
 
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.export_processors(py)
     }
 
-    fn enqueue_capture(&mut self, node: usize, frame: usize, release: bool) -> PyResult<()> {
-        let buffer = self
-            .captured_buffers
-            .get_mut(node)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| PyValueError::new_err("Capture requires a captured buffer"))?;
-        if self.stopped || self.ended[node + self.input_routes.len()] {
-            return if release {
-                Ok(())
-            } else {
-                Err(PyValueError::new_err("Capture requires live input"))
-            };
+    fn export_generator_state(&self) -> PyResult<Option<String>> {
+        match &self.generators {
+            Some(generators) => generators.bank.effect_patch_snapshot(),
+            None => Ok(None),
         }
-        buffer.enqueue(frame, release)?;
-        Ok(())
     }
 
-    fn import_state(&mut self, values: Vec<Bound<'_, PyDict>>, frame: usize) -> PyResult<()> {
-        self.import_processors(values, frame)
+    #[pyo3(signature = (values, frame, ramps, ended, stopped_at, generator_state=None))]
+    fn import_state(
+        &mut self,
+        values: Vec<Bound<'_, PyDict>>,
+        frame: usize,
+        ramps: EffectRamps,
+        ended: Vec<Option<usize>>,
+        stopped_at: Option<usize>,
+        generator_state: Option<&str>,
+    ) -> PyResult<()> {
+        if ended.len() != self.input_routes.len()
+            || ended.iter().flatten().any(|at| *at >= frame)
+            || stopped_at.is_some_and(|at| at > frame)
+        {
+            return Err(PyValueError::new_err("Invalid offline effect timeline"));
+        }
+        let mut snapshot = self.snapshot();
+        snapshot.ramps.fill(None);
+        for (node, parameter, start, target, duration, remaining) in ramps {
+            let index = (node, parameter);
+            if !start.is_finite()
+                || !target.is_finite()
+                || remaining > duration
+                || snapshot.parameters.get(index).is_none()
+            {
+                return Err(PyValueError::new_err(
+                    "Invalid offline effect parameter ramp",
+                ));
+            }
+            let ramp = ParameterRamp {
+                start,
+                target,
+                duration,
+                remaining,
+            };
+            snapshot.parameters[index] = ramp.value();
+            snapshot.ramps[index] = (remaining != 0).then_some(ramp);
+        }
+        snapshot.ended.fill(false);
+        for (active, at) in snapshot.ended.iter_mut().zip(&ended) {
+            *active = at.is_some();
+        }
+        snapshot.stopped = stopped_at.is_some();
+        match (&mut snapshot.generators, generator_state) {
+            (Some(generators), Some(state)) => generators.bank.restore_effect_patch(state)?,
+            (Some(generators), None) => {
+                generators.replay(stopped_at.unwrap_or(frame), ended[self.main_input])?;
+            }
+            (None, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "Effect snapshot has no prepared Patch",
+                ));
+            }
+            (None, None) => {}
+        }
+        self.import_processors(values, frame, snapshot)
     }
 }
 
@@ -1283,11 +1422,9 @@ impl EffectRuntime {
             controls,
             follower_levels: vec![0.0; nodes],
             output_source,
-            targets: parameters.clone(),
             resolved: parameters.clone(),
             generators: None,
-            steps: Array2::zeros(parameters.raw_dim()),
-            remaining: Array2::zeros(parameters.raw_dim()),
+            ramps: Array2::from_elem(parameters.raw_dim(), None),
             parameters,
             filter_coefficients: vec![crate::filters::Coefficients::default(); filter_rows.len()],
             compressor_coefficients: vec![compressor::Coefficients::default(); nodes],
@@ -1313,7 +1450,7 @@ impl EffectRuntime {
         output: &mut Array2<f64>,
         frames: usize,
         start: usize,
-    ) -> NativeResult<()> {
+    ) -> NativeResult<Option<usize>> {
         let count = self.action_count;
         {
             let actions = &self.action_scratch[..count * 6];
@@ -1329,10 +1466,12 @@ impl EffectRuntime {
             }
         }
         let mut action = 0;
+        let mut stopped_at = None;
         for frame in 0..frames {
             let at = start
                 .checked_add(frame)
                 .ok_or(NativeError::Message("Effect frame overflow"))?;
+            let was_stopped = self.stopped;
             while action < count * 6 && self.action_scratch[action] as usize == frame {
                 let values: [f64; 6] = self.action_scratch[action..action + 6]
                     .try_into()
@@ -1341,15 +1480,15 @@ impl EffectRuntime {
                 action += 6;
             }
             if self.stopped {
+                if !was_stopped {
+                    stopped_at = Some(at);
+                }
                 self.advance_ramps();
                 continue;
             }
             self.resolved.assign(&self.parameters);
             if let Some(generators) = &mut self.generators {
-                generators.bank.settle_patches(&[true], at, true)?;
-                generators
-                    .bank
-                    .observe_patch(0, at, &generators.controls, None)?;
+                generators.observe(at)?;
                 for (index, route) in generators.targets.iter().enumerate() {
                     let neutral = f64::from(self.controls.definitions.1[*route].2);
                     self.controls.signals[*route] = generators.route_plan.evaluate(
@@ -1377,6 +1516,9 @@ impl EffectRuntime {
             }
             self.process_nodes(self.rate, at)?;
             self.stopped = self.ended[self.output_source];
+            if self.stopped {
+                stopped_at = Some(at);
+            }
             for channel in 0..self.widths[self.output_source] {
                 output[[frame, channel]] = if self.stopped {
                     0.0
@@ -1387,7 +1529,7 @@ impl EffectRuntime {
             self.advance_ramps();
         }
         self.action_count = 0;
-        Ok(())
+        Ok(stopped_at)
     }
 
     fn process_nodes(&mut self, rate: f64, frame: usize) -> NativeResult<()> {
@@ -1905,9 +2047,7 @@ impl EffectRuntime {
             self.ended[node] = true;
             if node == self.main_input {
                 if let Some(generators) = &mut self.generators {
-                    generators
-                        .bank
-                        .release_voice(0, frame, frame, frame_time(0.0)?)?;
+                    generators.release(frame)?;
                 }
             }
             return Ok(());
@@ -2043,15 +2183,14 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Tap delay damping is not prepared"));
         }
-        self.targets[[node, parameter]] = action[4];
-        self.remaining[[node, parameter]] = duration;
-        if duration == 0 {
-            self.parameters[[node, parameter]] = action[4];
-            self.steps[[node, parameter]] = 0.0;
-        } else {
-            self.steps[[node, parameter]] =
-                (action[4] - self.parameters[[node, parameter]]) / duration as f64;
-        }
+        let ramp = ParameterRamp {
+            start: self.parameters[[node, parameter]],
+            target: action[4],
+            duration,
+            remaining: duration,
+        };
+        self.parameters[[node, parameter]] = ramp.value();
+        self.ramps[[node, parameter]] = (duration != 0).then_some(ramp);
         Ok(())
     }
 
@@ -2066,18 +2205,11 @@ impl EffectRuntime {
     }
 
     fn advance_ramps(&mut self) {
-        for node in 0..self.parameters.nrows() {
-            for parameter in 0..self.parameters.ncols() {
-                if self.remaining[[node, parameter]] == 0 {
-                    continue;
-                }
-                self.remaining[[node, parameter]] -= 1;
-                if self.remaining[[node, parameter]] == 0 {
-                    self.parameters[[node, parameter]] = self.targets[[node, parameter]];
-                    self.steps[[node, parameter]] = 0.0;
-                } else {
-                    self.parameters[[node, parameter]] += self.steps[[node, parameter]];
-                }
+        for (parameter, slot) in self.parameters.iter_mut().zip(self.ramps.iter_mut()) {
+            if let Some(mut ramp) = *slot {
+                ramp.remaining -= 1;
+                *parameter = ramp.value();
+                *slot = (ramp.remaining != 0).then_some(ramp);
             }
         }
     }
@@ -2316,9 +2448,7 @@ impl EffectRuntime {
             output_source: self.output_source,
             parameters: self.parameters.clone(),
             generators: self.generators.clone(),
-            targets: self.targets.clone(),
-            steps: self.steps.clone(),
-            remaining: self.remaining.clone(),
+            ramps: self.ramps.clone(),
             filter_rows: self.filter_rows.clone(),
             filter_states: self.filter_states.clone(),
             granulators: self.granulators.clone(),
@@ -2538,9 +2668,7 @@ impl EffectRuntime {
         self.controls.clone_from(&snapshot.controls);
         self.follower_levels.clone_from(&snapshot.follower_levels);
         self.generators.clone_from(&snapshot.generators);
-        self.targets.assign(&snapshot.targets);
-        self.steps.assign(&snapshot.steps);
-        self.remaining.assign(&snapshot.remaining);
+        self.ramps.assign(&snapshot.ramps);
         self.filter_states.assign(&snapshot.filter_states);
         self.granulators.clone_from(&snapshot.granulators);
         self.tap_delays.clone_from(&snapshot.tap_delays);

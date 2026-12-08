@@ -197,6 +197,8 @@ version = "0.1.0"
 source = "git+ssh://git@github.com/rec/envelfo.git?rev=1c341888e4308db0b923c3a3f8a21216c3f1f51a#1c341888e4308db0b923c3a3f8a21216c3f1f51a"
 dependencies = [
  "num-rational",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
