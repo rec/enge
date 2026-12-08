@@ -217,7 +217,7 @@ class LiveRuntime:
         filters: list[tuple[int, int, int, bool, float, float]],
         equalizer: list[tuple[int, int, int, int, str]] | None = None,
         *,
-        spatial: tuple[str, int, int] | None = None,
+        spatial: tuple[str, list[tuple[int, int]]] | None = None,
         spatial_pair_start: int = 0,
         lfo_parameter_count: int = 0,
     ) -> None: ...
@@ -575,6 +575,9 @@ class PreparedSampleSlots:
     def mix(self, slot: str) -> tuple[list[list[float]], list[list[float]]]: ...
 
 def sample_pan_gains(positions: np.ndarray, law: str, stereo: bool) -> np.ndarray: ...
+def sample_stereo_matrices(
+    balance: np.ndarray, width: np.ndarray, position: np.ndarray, law: str
+) -> np.ndarray: ...
 def prepare_channel_routes(
     inputs: list[str],
     outputs: list[str],

@@ -1,7 +1,7 @@
 //! Portable preparation for MIDI conversion and instrument traces.
 
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
+use numpy::ndarray::{Array2, Array3, Axis};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList};
@@ -11,7 +11,9 @@ use ufor::identifier::Identifier;
 use ufor::oscillator::{Oscillator, PhaseOrigin, phase_at_frame};
 use ufor::performance_binding::{ControlValue, HeldNotes, MidiBindings, RepeatedKeyRelease};
 use ufor::samples::playback::{self, sample_step, tuned_pitch_ratio};
-use ufor::samples::routing::{ChannelRoute, PanLaw, channel_matrix, pan_gains, sampler_matrix};
+use ufor::samples::routing::{
+    ChannelRoute, PanLaw, channel_matrix, pan_gains, sampler_matrix, stereo_matrix,
+};
 use ufor::score::Score;
 use ufor::synth::{SynthInstrument, score::SynthInstrumentScore, trace};
 use ufor::synth_pitch;
@@ -540,6 +542,32 @@ pub(crate) fn sample_pan_gains<'py>(
         row[1] = right;
     }
     Ok(gains.into_pyarray(py))
+}
+
+#[pyfunction]
+pub(crate) fn sample_stereo_matrices<'py>(
+    py: Python<'py>,
+    balance: PyReadonlyArray1<'py, f64>,
+    width: PyReadonlyArray1<'py, f64>,
+    position: PyReadonlyArray1<'py, f64>,
+    law: &str,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let law = parse_pan_law(law)?;
+    let balance = balance.as_array();
+    let width = width.as_array();
+    let position = position.as_array();
+    if balance.len() != width.len() || balance.len() != position.len() {
+        return Err(PyValueError::new_err("Mismatched stereo control arrays"));
+    }
+    let mut matrices = Array3::zeros((balance.len(), 2, 2));
+    for (i, mut matrix) in matrices.axis_iter_mut(Axis(0)).enumerate() {
+        let coefficients = stereo_matrix(balance[i], width[i], position[i], law)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        for (element, value) in matrix.iter_mut().zip(coefficients.into_iter().flatten()) {
+            *element = value;
+        }
+    }
+    Ok(matrices.into_pyarray(py))
 }
 
 #[pyfunction]

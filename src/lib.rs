@@ -265,6 +265,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(performance::sample_pan_gains, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        performance::sample_stereo_matrices,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(performance::prepare_synth_trace, module)?)?;
     module.add_class::<performance::PreparedSynthScore>()?;
     module.add_class::<effects::runtime::EffectRuntime>()?;

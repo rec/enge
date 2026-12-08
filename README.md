@@ -234,9 +234,11 @@ Sample instruments select `body.pan_law`: `native` (default) uses unboosted
 cosine/sine mono pan and attenuation-only linear stereo balance; `sfizz` uses
 the audited +3 dB mono and +6 dB stereo compensation equations. Instrument
 and effective slot/group positions add before the law is applied once.
-Static positions use prepared channel gains. Both offline backends and native
-live playback resolve modulated positions per frame and apply the same pan law
-after sample filtering. Snapshot restore preserves the modulation continuation.
+Static stages use prepared channel gains. On stereo pairs, input balance,
+width, and output position apply in that order. Both offline backends and
+native live playback resolve these stages per frame when modulated, after
+sample filtering and before dry output and effect sends. Snapshot restore
+preserves the modulation continuation.
 The sfizz convention uses continuous equations; lookup quantization and client
 timing remain player-specific.
 

@@ -26,7 +26,7 @@ use ufor::samples::crossfade::weight_at_position;
 use ufor::samples::cursor::Cursor;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
-use ufor::samples::routing::{PanLaw, pan_gains};
+use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
 use ufor::samples::source::{BandLimitedWaveform, GeneratedSource};
 use ufor::samples::window::SourceWindow;
 
@@ -157,9 +157,14 @@ struct SampleRuntime {
 #[derive(Clone, Copy, PartialEq)]
 struct SampleSpatial {
     law: PanLaw,
-    common: usize,
-    slot: usize,
+    axes: SampleSpatialAxes,
     pair_start: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SampleSpatialAxes {
+    Pan((usize, usize)),
+    Stereo([(usize, usize); 3]),
 }
 
 #[derive(Clone, PartialEq)]
@@ -609,7 +614,7 @@ impl LiveRuntime {
         crossfades: Vec<(bool, bool)>,
         filters: Vec<(usize, usize, usize, bool, f64, f64)>,
         equalizer: Option<Vec<SampleEqualizerInput>>,
-        spatial: Option<(&str, usize, usize)>,
+        spatial: Option<(&str, Vec<(usize, usize)>)>,
         spatial_pair_start: usize,
         lfo_parameter_count: usize,
     ) -> PyResult<()> {
@@ -627,7 +632,7 @@ impl LiveRuntime {
             || (parameters.len() / 3).checked_sub(
                 4 + 2 * filters.len()
                     + 3 * eq.len()
-                    + 2 * usize::from(spatial.is_some())
+                    + spatial.as_ref().map_or(0, |(_, indices)| 2 * indices.len())
                     + crossfades.len(),
             ) != Some(lfo_parameter_count)
             || parameters.iter().any(|v| !v.is_finite())
@@ -640,10 +645,18 @@ impl LiveRuntime {
             ));
         }
         let spatial = spatial
-            .map(|(law, common, slot)| {
+            .map(|(law, indices)| {
                 let parameter_count = parameters.len() / 3;
-                let canonical_routes = match runtime.routes.nrows() {
-                    rows @ (1 | 2) if self.channels > 2 => runtime
+                let mut unique = std::collections::BTreeSet::new();
+                let axes = match (runtime.routes.nrows(), indices.as_slice()) {
+                    (1 | 2, [pan]) => SampleSpatialAxes::Pan(*pan),
+                    (2, [balance, width, position]) => {
+                        SampleSpatialAxes::Stereo([*balance, *width, *position])
+                    }
+                    _ => return Err(PyValueError::new_err("Invalid live sample spatial axes")),
+                };
+                let canonical_routes =
+                    runtime
                         .routes
                         .rows()
                         .into_iter()
@@ -651,31 +664,30 @@ impl LiveRuntime {
                         .all(|(source, row)| {
                             row.iter().enumerate().all(|(i, value)| {
                                 let channel = i.checked_sub(spatial_pair_start);
-                                let active = if rows == 1 {
+                                let active = if runtime.routes.nrows() == 1 {
                                     matches!(channel, Some(0 | 1))
                                 } else {
                                     channel == Some(source)
                                 };
                                 *value == if active { 1.0 } else { 0.0 }
                             })
-                        }),
-                    1 | 2 => self.channels == 2,
-                    _ => false,
-                };
+                        });
                 if !canonical_routes
                     || !self.channels.is_multiple_of(2)
                     || !spatial_pair_start.is_multiple_of(2)
                     || self.channels.saturating_sub(spatial_pair_start) < 2
-                    || common >= parameter_count
-                    || slot >= parameter_count
-                    || common == slot
+                    || indices.iter().any(|&(common, slot)| {
+                        common >= parameter_count
+                            || slot >= parameter_count
+                            || !unique.insert(common)
+                            || !unique.insert(slot)
+                    })
                 {
                     return Err(PyValueError::new_err("Invalid live sample spatial targets"));
                 }
                 Ok(SampleSpatial {
                     law: crate::performance::parse_pan_law(law)?,
-                    common,
-                    slot,
+                    axes,
                     pair_start: spatial_pair_start,
                 })
             })
@@ -1761,27 +1773,53 @@ impl SampleRuntime {
                     } else {
                         amplitude
                     };
-                let (columns, spatial_gains) = if let Some(spatial) = self.spatial {
-                    let position = self.parameter(voice, spatial.common, frame)?
-                        + self.parameter(voice, spatial.slot, frame)?;
-                    let gains = pan_gains(position, spatial.law, self.source_values.len() == 2)
-                        .map_err(|_| {
-                            NativeError::Message("Live sample pan position is outside its domain")
-                        })?;
-                    (spatial.pair_start..spatial.pair_start + 2, Some(gains))
+                if let Some(spatial) = self.spatial {
+                    let stereo = self.source_values.len() == 2;
+                    let mut resolve = |(common, slot), neutral| -> NativeResult<f64> {
+                        Ok(self.parameter(voice, common, frame)? - neutral
+                            + self.parameter(voice, slot, frame)?)
+                    };
+                    let invalid = |_| {
+                        NativeError::Message("Live sample spatial position is outside its domain")
+                    };
+                    let mixed = match spatial.axes {
+                        SampleSpatialAxes::Pan(axis) => {
+                            let [left, right] = pan_gains(resolve(axis, 0.0)?, spatial.law, stereo)
+                                .map_err(invalid)?;
+                            [
+                                (self.source_values[0] * output_gain) * left,
+                                (self.source_values[usize::from(stereo)] * output_gain) * right,
+                            ]
+                        }
+                        SampleSpatialAxes::Stereo([balance, width, position]) => {
+                            let matrix = stereo_matrix(
+                                resolve(balance, 0.0)?,
+                                resolve(width, 1.0)?,
+                                resolve(position, 0.0)?,
+                                spatial.law,
+                            )
+                            .map_err(invalid)?;
+                            let left = self.source_values[0] * output_gain;
+                            let right = self.source_values[1] * output_gain;
+                            [
+                                left * matrix[0][0] + right * matrix[1][0],
+                                left * matrix[0][1] + right * matrix[1][1],
+                            ]
+                        }
+                    };
+                    for (i, sample) in mixed.into_iter().enumerate() {
+                        output[[offset, spatial.pair_start + i]] += sample;
+                    }
                 } else {
-                    (0..channels, None)
-                };
-                let first = columns.start;
-                for channel in columns {
-                    let mixed = self
-                        .source_values
-                        .iter()
-                        .enumerate()
-                        .map(|(source, value)| value * self.routes[[source, channel]])
-                        .sum::<f64>();
-                    let pan_gain = spatial_gains.map_or(1.0, |gains| gains[channel - first]);
-                    output[[offset, channel]] += (mixed * output_gain) * pan_gain;
+                    for channel in 0..channels {
+                        let mixed = self
+                            .source_values
+                            .iter()
+                            .enumerate()
+                            .map(|(source, value)| value * self.routes[[source, channel]])
+                            .sum::<f64>();
+                        output[[offset, channel]] += mixed * output_gain;
+                    }
                 }
                 if let SampleSignal::File(file) = &mut self.signal {
                     file.cursors[voice]

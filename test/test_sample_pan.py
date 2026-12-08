@@ -98,10 +98,18 @@ def pan_score(
 
 @pytest.mark.parametrize("law", ["native", "sfizz"])
 @pytest.mark.parametrize(
-    ("stereo", "pair_start"), [(False, 0), (True, 0), (False, 2), (True, 2)]
+    ("stereo", "pair_start", "stereo_stages"),
+    [
+        (False, 0, False),
+        (True, 0, False),
+        (False, 2, False),
+        (True, 2, False),
+        (True, 0, True),
+        (True, 2, True),
+    ],
 )
 def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
-    tmp_path: Path, law: str, stereo: bool, pair_start: int
+    tmp_path: Path, law: str, stereo: bool, pair_start: int, stereo_stages: bool
 ) -> None:
     document, source = pan_score(law, stereo, -0.5)
     raw = document.model_dump(mode="json")
@@ -138,7 +146,8 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
     ]
     parameter = "stereo_balance" if stereo else "pan"
     target = {"name": "processing", "parameter": parameter}
-    for settings in (common, raw["body"]["groups"][0]):
+    group = raw["body"]["groups"][0]
+    for settings in (common, group):
         settings["modulation"] = {
             "sources": [
                 {"name": "pan-wheel", "scope": "part", "minimum": 0, "maximum": 1}
@@ -172,6 +181,48 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
                 "smoothing": "1/100",
             }
         ]
+    if stereo_stages:
+        common["processing"]["stereo_width"] = 0.75
+        group["processing"].update(stereo_width=0.75, stereo_position=0.25)
+        for field, initial, depth, smoothing in (
+            ("stereo_width", 0.75, -1.5, "1/50"),
+            ("stereo_position", 0.25, -1.25, "0"),
+        ):
+            target = {"name": "processing", "parameter": field}
+            group["modulation"]["sources"].append(
+                {"name": field, "scope": "part", "minimum": 0, "maximum": 1}
+            )
+            group["modulation"]["parameters"].append(
+                {
+                    "target": target,
+                    "scope": "voice",
+                    "unit": "normalized",
+                    "minimum": initial + depth,
+                    "maximum": initial,
+                    "default": initial,
+                }
+            )
+            group["modulation"]["routes"].append(
+                {
+                    "name": field,
+                    "source": field,
+                    "target": target,
+                    "operation": "add",
+                    "unit": "normalized",
+                    "points": [
+                        {"input": 0, "amount": 0},
+                        {"input": 1, "amount": depth},
+                    ],
+                }
+            )
+            group["bindings"].append(
+                {
+                    "kind": "control",
+                    "name": field,
+                    "control": "pan-wheel",
+                    "smoothing": smoothing,
+                }
+            )
     document = instrument.SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, {"asset": source})
     actions = trace.prepare(
@@ -193,6 +244,23 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
         if law == "sfizz":
             gains *= 10 ** (6 / 20) / 2**0.5 if stereo else 10 ** (3 / 20)
     expected = source * gains * 0.5
+    if stereo_stages:
+        frames = np.arange(48000)
+        width = 0.5 - 1.5 * np.clip((frames - 1000) / 960, 0, 1)
+        direct = np.sin((width + 1) * np.pi / 4)
+        cross = np.cos((width + 1) * np.pi / 4)
+        left, right = expected.T
+        expected = np.column_stack(
+            (left * direct + right * cross, left * cross + right * direct)
+        )
+        position = np.where(frames < 1000, 0.25, -1)
+        if law == "native":
+            expected *= np.column_stack(
+                (1 - np.maximum(position, 0), 1 + np.minimum(position, 0))
+            )
+        else:
+            angle = (position + 1) * np.pi / 4
+            expected *= 2**0.5 * np.column_stack((np.cos(angle), np.sin(angle)))
     if pair_start:
         expected = np.column_stack((np.zeros_like(expected), expected))
     split = 1201
