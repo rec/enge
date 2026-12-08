@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-12-01T16:36:19.525544Z"
+exclude-newer = "2026-12-01T16:53:30.88695Z"
 exclude-newer-span = "P1W"
 
 [options.exclude-newer-package]
@@ -65,7 +65,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "envelfo", git = "https://github.com/rec/envelfo.git?rev=691927779f5277ec87a20bd1057d00d45f85ed29" },
+    { name = "envelfo", git = "https://github.com/rec/envelfo.git?rev=1c341888e4308db0b923c3a3f8a21216c3f1f51a" },
     { name = "middy", git = "https://github.com/rec/middy.git?rev=145a4808b4829782f260ed5afced53793f6a030f" },
     { name = "numpy", specifier = ">=2.4.1" },
     { name = "pint", specifier = ">=0.25.3" },
@@ -87,7 +87,7 @@ dev = [
 [[package]]
 name = "envelfo"
 version = "0.1.0"
-source = { git = "https://github.com/rec/envelfo.git?rev=691927779f5277ec87a20bd1057d00d45f85ed29#691927779f5277ec87a20bd1057d00d45f85ed29" }
+source = { git = "https://github.com/rec/envelfo.git?rev=1c341888e4308db0b923c3a3f8a21216c3f1f51a#1c341888e4308db0b923c3a3f8a21216c3f1f51a" }
 dependencies = [
     { name = "ufor" },
 ]

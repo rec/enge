@@ -39,7 +39,7 @@ override-dependencies = [
 
 [tool.uv.sources]
 middy = { git = "https://github.com/rec/middy.git", rev = "145a4808b4829782f260ed5afced53793f6a030f" }
-envelfo = { git = "https://github.com/rec/envelfo.git", rev = "691927779f5277ec87a20bd1057d00d45f85ed29" }
+envelfo = { git = "https://github.com/rec/envelfo.git", rev = "1c341888e4308db0b923c3a3f8a21216c3f1f51a" }
 reccy = { git = "https://github.com/rec/reccy.git", branch = "main" }
 
 [dependency-groups]
