@@ -1381,6 +1381,7 @@ class PersistentSampler(OfflineSampler):
         context_capacity: int = 64,
         *,
         tempo_map: TempoMap | None = None,
+        envelope_controller_numbers: dict[str, int] | None = None,
     ) -> None:
         if type(voices) is not int or voices <= 0:
             raise synth.EngineError(
@@ -1390,7 +1391,12 @@ class PersistentSampler(OfflineSampler):
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"
             )
-        super().__init__(definition, backend="native", tempo_map=tempo_map)
+        super().__init__(
+            definition,
+            backend="native",
+            tempo_map=tempo_map,
+            envelope_controller_numbers=envelope_controller_numbers,
+        )
         if type(context_capacity) is not int or context_capacity <= 0:
             raise synth.EngineError(
                 "Persistent sampler context capacity must be positive"
@@ -1706,7 +1712,6 @@ class PersistentSampler(OfflineSampler):
                 maps.append((0, [(start, 0.0), (end, 1.0)]))
                 fades.append(shape)
             stage_names = self.stage_control_names.get(slot.name, [])
-            stage_controls = (len(names), stage_names) if stage_names else None
             named_stage_names = sorted(
                 {
                     name
@@ -1717,6 +1722,17 @@ class PersistentSampler(OfflineSampler):
                 }
                 - set(stage_names)
             )
+            if self._callback_control_names:
+                # Callback timing sums depths in physical MIDI controller order.
+                ordered = sorted(
+                    [*stage_names, *named_stage_names],
+                    key=lambda n: (self.envelope_controller_numbers.get(n, 128), n),
+                )
+                if stage_names:
+                    stage_names, named_stage_names = ordered, []
+                else:
+                    named_stage_names = ordered
+            stage_controls = (len(names), stage_names) if stage_names else None
             stage_indices = {
                 name: len(names) + i
                 for i, name in enumerate((*stage_names, *named_stage_names))

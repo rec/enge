@@ -8,9 +8,10 @@ mod patch_expansion;
 use super::{
     CapturedEnvelope, LfoDefinition, NamedEnvelopeDefinition, StagedEnvelfoDefinition, core_error,
 };
-use crate::amplitude::{Amplitude, frame_time};
+use crate::amplitude::{Amplitude, ControlledEnvelope, frame_time};
 use engelfo::envelope;
 use engelfo::lfo;
+use engelfo::stage_capture::callback::CallbackEnvelope;
 use engelfo::stage_capture::{ControlDepth, Stage, StageEntryEnvelope};
 use engelfo::stages;
 use engelfo::time::Time;
@@ -147,14 +148,15 @@ pub(crate) fn stage_amplitude(
     maximum: usize,
     first_control: usize,
     names: &[String],
-) -> PyResult<StageEntryEnvelope> {
+) -> PyResult<ControlledEnvelope> {
     let limits = PreparationLimits::new(maximum).map_err(invalid)?;
     let generator = codec::parse_generator(document, Format::Json, limits).map_err(invalid)?;
     let Body::Envelope(body) = generator.body() else {
         return Err(invalid("Stage-controlled amplitude requires an Envelope"));
     };
-    let referenced = stage_control_names(body);
-    if !referenced.into_iter().eq(names.iter().map(String::as_str))
+    let supplied: BTreeSet<_> = names.iter().map(String::as_str).collect();
+    if supplied.len() != names.len()
+        || !stage_control_names(body).is_subset(&supplied)
         || first_control.checked_add(names.len()).is_none()
     {
         return Err(invalid(
@@ -186,12 +188,8 @@ fn stage_envelope(
     body: &envelfo::Envelope,
     sample_rate: i64,
     indices: &BTreeMap<&str, usize>,
-) -> PyResult<StageEntryEnvelope> {
-    if body.stage_control_timing() == envelfo::StageControlTiming::Callback {
-        return Err(invalid(
-            "Native live callback envelope timing is unavailable",
-        ));
-    }
+) -> PyResult<ControlledEnvelope> {
+    let callback = body.stage_control_timing() == envelfo::StageControlTiming::Callback;
     let envelfo::Initial::Number(initial) = body.initial() else {
         return Err(invalid(
             "Stage-controlled envelope requires a numeric initial level",
@@ -220,7 +218,7 @@ fn stage_envelope(
             .keys()
             .chain(spec.target_depths.keys())
             .collect();
-        let controls = names
+        let mut controls = names
             .into_iter()
             .map(|name| {
                 Ok(ControlDepth {
@@ -235,17 +233,28 @@ fn stage_envelope(
                     target: spec.target_depths.get(name).copied().unwrap_or(0.0),
                 })
             })
-            .collect::<PyResult<_>>()?;
+            .collect::<PyResult<Vec<_>>>()?;
+        if callback {
+            controls.sort_by_key(|depth| depth.source);
+        }
         parts[spec.segment_index].controls = controls;
     }
-    Ok(StageEntryEnvelope::prepare_controlled(
-        *initial,
-        on,
-        release,
-        sample_rate,
-        body.dynamic_stage_controls(),
-    )
-    .map_err(core_error)?)
+    if callback {
+        return Ok(ControlledEnvelope::Callback(
+            CallbackEnvelope::prepare(on, release, sample_rate, body.dynamic_stage_controls())
+                .map_err(core_error)?,
+        ));
+    }
+    Ok(ControlledEnvelope::Portable(
+        StageEntryEnvelope::prepare_controlled(
+            *initial,
+            on,
+            release,
+            sample_rate,
+            body.dynamic_stage_controls(),
+        )
+        .map_err(core_error)?,
+    ))
 }
 
 pub(super) fn lfos(

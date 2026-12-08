@@ -92,7 +92,7 @@ struct NamedEnvelopeDefinition {
 
 #[derive(Clone, PartialEq)]
 struct CapturedEnvelope {
-    definition: engelfo::stage_capture::StageEntryEnvelope,
+    definition: crate::amplitude::ControlledEnvelope,
     controls: Vec<usize>,
 }
 
@@ -1018,7 +1018,7 @@ impl SynthRuntime {
                     continue;
                 }
                 self.generators
-                    .observe_patch(voice, self.frame, &self.controls)?;
+                    .observe_patch(voice, self.frame, &self.controls, None)?;
                 let amplitude = self.parameter(voice, 0)?
                     * if self.source_kind == 3 {
                         self.parameter(voice, self.graph_carrier_parameter)?

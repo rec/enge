@@ -14,11 +14,11 @@ use super::{
     PatchEventInput, StageConnectionInput, StageStartInput, initial_lfo, ratio_time,
     valid_envelfo_owners,
 };
+use crate::amplitude::ControlledEnvelopeState;
 use crate::amplitude::{frame_position, frame_time};
 use crate::error::{NativeError, NativeResult};
 use engelfo::lfo::Command;
 use engelfo::patch::{ChildCommand, PatchState, PatchStorage};
-use engelfo::stage_capture::StageEntryState;
 use engelfo::{lfo, time::Time};
 use numpy::PyReadonlyArray2;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -66,7 +66,7 @@ pub(crate) struct GeneratorBank {
     pub(crate) audio_lfos: Vec<Option<PreparedAudioLfo>>,
     pub(super) named_envelopes: Vec<NamedEnvelopeDefinition>,
     pub(super) named_owners: Vec<usize>,
-    pub(super) captured_states: Vec<Vec<Option<(StageEntryState, lfo::Value)>>>,
+    pub(super) captured_states: Vec<Vec<Option<(ControlledEnvelopeState, lfo::Value)>>>,
     pub(super) patch_events: Vec<PatchEventConnection>,
     pub(super) patch_stage_starts: Vec<PatchStageStartConnection>,
     pub(super) envelfo_keys: Vec<u64>,
@@ -78,6 +78,14 @@ pub(crate) struct GeneratorBank {
 }
 
 impl GeneratorBank {
+    pub(crate) fn uses_envelope_callback(&self) -> bool {
+        self.named_envelopes.iter().any(|e| {
+            e.capture
+                .as_ref()
+                .is_some_and(|c| c.definition.uses_callback())
+        })
+    }
+
     pub(crate) fn has_stage_capture(&self) -> bool {
         self.named_envelopes.iter().any(|d| d.capture.is_some())
     }

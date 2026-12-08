@@ -1,6 +1,6 @@
 //! Audio-host preparation, clocks and voice lifetime around the shared scheduler.
 
-use super::controls::ControlBank;
+use super::controls::{CallbackFrame, ControlBank};
 use super::generators::GeneratorBank;
 use super::{BeatPoint, core_error};
 use crate::amplitude::frame_position;
@@ -590,6 +590,7 @@ impl GeneratorBank {
         voice: usize,
         frame: usize,
         controls: &ControlBank,
+        callback: Option<CallbackFrame<'_>>,
     ) -> NativeResult<()> {
         let Some(host) = &self.patch_host else {
             return Ok(());
@@ -625,28 +626,19 @@ impl GeneratorBank {
                 let Some(capture) = &definition.capture else {
                     continue;
                 };
-                let observe = |index, entry| {
-                    if entry != frame {
-                        return Err(engelfo::Error::InvalidSignal);
-                    }
-                    controls
-                        .value(voice, index)
-                        .map_err(|_| engelfo::Error::InvalidSignal)
-                };
-                let envelope = &capture.definition;
-                let current = match captured[index] {
-                    Some((current, _)) => current,
-                    None => envelope.start(frame, observe).map_err(core_error)?,
-                };
                 let pending = &mut self.pending_releases[voice][index];
-                let current = if pending.is_some_and(|release| release <= at) {
+                let release = pending.is_some_and(|release| release <= at);
+                let (current, value) = capture.definition.observe(
+                    captured[index].map(|(current, _)| current),
+                    frame,
+                    release,
+                    controls,
+                    voice,
+                    callback,
+                )?;
+                if release {
                     *pending = None;
-                    envelope.note_off(current, frame, observe)
-                } else {
-                    envelope.settle(current, frame, observe)
                 }
-                .map_err(core_error)?;
-                let value = envelope.value(current, frame).map_err(core_error)?;
                 captured[index] = Some((current, value));
                 host.body
                     .set_input(state, &host.named[index], value.value * value.weight)

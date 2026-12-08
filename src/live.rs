@@ -6,7 +6,7 @@ use crate::effects::runtime::{EffectGenerators, EffectRuntime, EffectSnapshot};
 use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
-use crate::runtime::controls::{ControlBank, control_definitions};
+use crate::runtime::controls::{CallbackFrame, ControlBank, control_definitions};
 use crate::runtime::generators::GeneratorBank;
 use crate::runtime::preparation;
 use crate::runtime::routes::RoutePlan;
@@ -769,6 +769,9 @@ impl LiveRuntime {
         runtime.parameter_partials = vec![0.0; definitions.len()];
         runtime.controls =
             ControlBank::new(definitions, states, runtime.active.len(), context_capacity);
+        if runtime.amplitude.uses_callback() {
+            runtime.controls.enable_envelope_callbacks();
+        }
         runtime.route_maps[0] = maps;
         runtime.route_plan = RoutePlan::prepare(
             parameters.len() / 3,
@@ -882,6 +885,9 @@ impl LiveRuntime {
             vec![1.0; runtime.parameters.len() / 3]
         };
         runtime.route_depth_parameters = route_depth_parameters;
+        if generators.uses_envelope_callback() {
+            runtime.controls.enable_envelope_callbacks();
+        }
         runtime.generators = Some(generators);
         Ok(())
     }
@@ -1567,6 +1573,7 @@ impl SampleRuntime {
             return Err(NativeError::Message("Invalid live sample block"));
         }
         output.fill(0.0);
+        self.controls.start_envelope_callback();
         let mut action = 0;
         let channels = output.ncols();
         for offset in 0..frames {
@@ -1599,8 +1606,12 @@ impl SampleRuntime {
                     self.delays[voice] -= 1;
                     continue;
                 }
+                let callback = CallbackFrame {
+                    offset: offset as u32,
+                    actions,
+                };
                 if let Some(generators) = &mut self.generators {
-                    generators.observe_patch(voice, frame, &self.controls)?;
+                    generators.observe_patch(voice, frame, &self.controls, Some(callback))?;
                 }
                 let age = self.ages[voice] as f64;
                 let fade = self.fade_starts[voice].map_or(1.0, |start| {
@@ -1644,6 +1655,7 @@ impl SampleRuntime {
                     self.release_frames[voice],
                     &self.controls,
                     terminal_release,
+                    callback,
                 )?;
                 if terminal_release.is_some() {
                     self.release_frames[voice] =

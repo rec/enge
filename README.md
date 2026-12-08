@@ -158,6 +158,10 @@ frame. To save a snapshot inside that callback, render a prefix and continue
 with empty action batches through the declared end frame. The snapshot
 retains the queued actions, carried controls, and envelope state. Both
 offline backends support this for amplitude and named modulation envelopes.
+For native live, pass the same controller map to `PersistentSampler` and
+submit each callback's actions together through `NativeLiveEngine.advance_into`.
+Native live snapshots preserve the envelope and carried controls at callback
+boundaries.
 
 For incremental preparation, call
 `sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`

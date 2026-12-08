@@ -2,12 +2,13 @@
 
 use crate::control::PreparedTempoMap;
 use crate::error::{NativeError, NativeResult};
-use crate::runtime::controls::ControlBank;
+use crate::runtime::controls::{CallbackFrame, ControlBank};
 use engelfo::Status;
 use engelfo::envelope::{
     Envelope, EnvelopeCommand, EnvelopeCommandStorage, EnvelopeState, Phase, Retrigger,
 };
 use engelfo::lfo::{Command, Value};
+use engelfo::stage_capture::callback::{CallbackEnvelope, CallbackEnvelopeState};
 use engelfo::stage_capture::{StageEntryEnvelope, StageEntryState};
 use engelfo::time::Time;
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array2};
@@ -176,6 +177,79 @@ pub(crate) struct Amplitude {
     initial: EnvelopeState,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) enum ControlledEnvelope {
+    Portable(StageEntryEnvelope),
+    Callback(CallbackEnvelope),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ControlledEnvelopeState {
+    Portable(StageEntryState),
+    Callback(CallbackEnvelopeState),
+}
+
+impl ControlledEnvelope {
+    pub(crate) fn uses_callback(&self) -> bool {
+        matches!(self, Self::Callback(_))
+    }
+
+    pub(crate) fn observe(
+        &self,
+        state: Option<ControlledEnvelopeState>,
+        frame: i64,
+        release: bool,
+        controls: &ControlBank,
+        voice: usize,
+        callback: Option<CallbackFrame<'_>>,
+    ) -> NativeResult<(ControlledEnvelopeState, Value)> {
+        match (self, state) {
+            (Self::Portable(definition), None | Some(ControlledEnvelopeState::Portable(_))) => {
+                let observe = |index, entry| {
+                    if frame != entry || index >= controls.control_definitions.len() {
+                        return Err(engelfo::Error::InvalidSignal);
+                    }
+                    controls
+                        .value(voice, index)
+                        .map_err(|_| engelfo::Error::InvalidSignal)
+                };
+                let current = if let Some(ControlledEnvelopeState::Portable(current)) = state {
+                    current
+                } else {
+                    definition.start(frame, observe).map_err(error)?
+                };
+                let current = if release {
+                    definition.note_off(current, frame, observe)
+                } else {
+                    definition.settle(current, frame, observe)
+                }
+                .map_err(error)?;
+                let value = definition.value(current, frame).map_err(error)?;
+                Ok((ControlledEnvelopeState::Portable(current), value))
+            }
+            (Self::Callback(definition), None | Some(ControlledEnvelopeState::Callback(_))) => {
+                let callback = callback.ok_or(NativeError::Message(
+                    "Callback-timed envelope requires the live sample callback",
+                ))?;
+                let mut current = if let Some(ControlledEnvelopeState::Callback(current)) = state {
+                    current
+                } else {
+                    definition.start()
+                };
+                let value = definition
+                    .sample_with(&mut current, callback.offset, release, |index, offset| {
+                        controls.callback_value(voice, index, offset, callback.actions)
+                    })
+                    .map_err(error)?;
+                Ok((ControlledEnvelopeState::Callback(current), value))
+            }
+            _ => Err(NativeError::Message(
+                "Envelope continuation has the wrong timing mode",
+            )),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AmplitudeState {
     state: EnvelopeState,
@@ -313,8 +387,8 @@ pub(crate) enum SampleAmplitude {
         voices: Vec<AmplitudeState>,
     },
     StageEntry {
-        definition: StageEntryEnvelope,
-        voices: Vec<Option<StageEntryState>>,
+        definition: ControlledEnvelope,
+        voices: Vec<Option<ControlledEnvelopeState>>,
         first_control: usize,
         control_count: usize,
     },
@@ -337,6 +411,10 @@ impl SampleAmplitude {
                 ..
             } => Some((*first_control, *control_count)),
         }
+    }
+
+    pub(crate) fn uses_callback(&self) -> bool {
+        matches!(self, Self::StageEntry { definition, .. } if definition.uses_callback())
     }
 
     pub(crate) fn same_definition(&self, other: &Self) -> bool {
@@ -364,6 +442,7 @@ impl SampleAmplitude {
         release: Option<f64>,
         controls: &ControlBank,
         terminal_release: Option<f64>,
+        callback: CallbackFrame<'_>,
     ) -> NativeResult<(f64, bool)> {
         match self {
             Self::Fixed { definition, voices } => {
@@ -383,25 +462,14 @@ impl SampleAmplitude {
                         "Held sample end requires a fixed sampler envelope",
                     ));
                 }
-                let observe = |index, entry| {
-                    if frame != entry || index >= controls.control_definitions.len() {
-                        return Err(engelfo::Error::InvalidSignal);
-                    }
-                    controls
-                        .value(voice, index)
-                        .map_err(|_| engelfo::Error::InvalidSignal)
-                };
-                let state = match voices[voice] {
-                    Some(state) => state,
-                    None => definition.start(frame, observe).map_err(error)?,
-                };
-                let state = if release.is_some_and(|at| age as f64 >= at.ceil()) {
-                    definition.note_off(state, frame, observe)
-                } else {
-                    definition.settle(state, frame, observe)
-                }
-                .map_err(error)?;
-                let value = definition.value(state, frame).map_err(error)?;
+                let (state, value) = definition.observe(
+                    voices[voice],
+                    frame,
+                    release.is_some_and(|at| age as f64 >= at.ceil()),
+                    controls,
+                    voice,
+                    Some(callback),
+                )?;
                 voices[voice] = Some(state);
                 Ok((value.value, value.status == Status::Complete))
             }

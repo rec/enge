@@ -1,5 +1,6 @@
 //! Shared bounded control ramps, addressed contexts and voice bindings.
 use crate::error::{NativeError, NativeResult};
+use engelfo::stage_capture::callback::{ControlEvent, queued_control_value};
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use ufor::samples::controls::{FrameRamp, FrameSmoothing};
 
@@ -23,6 +24,13 @@ pub(crate) struct ControlBank {
     pub(crate) context_states: Vec<FrameRamp>,
     pub(crate) voice_part_contexts: Vec<usize>,
     pub(crate) voice_trigger_contexts: Vec<usize>,
+    callback_initial: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallbackFrame<'a> {
+    pub(crate) offset: u32,
+    pub(crate) actions: &'a [f64],
 }
 
 impl ControlBank {
@@ -52,6 +60,7 @@ impl ControlBank {
             context_kinds: vec![0; capacity],
             voice_part_contexts: vec![usize::MAX; voices],
             voice_trigger_contexts: vec![usize::MAX; voices],
+            callback_initial: Vec::new(),
         }
     }
 
@@ -66,6 +75,53 @@ impl ControlBank {
             _ => self.context_state(self.voice_trigger_contexts[voice], source, 2)?,
         };
         Ok(state.value(definition.smoothing))
+    }
+
+    pub(crate) fn enable_envelope_callbacks(&mut self) {
+        self.callback_initial.resize(self.context_states.len(), 0.0);
+    }
+
+    pub(crate) fn start_envelope_callback(&mut self) {
+        let sources = self.control_definitions.len();
+        for (index, initial) in self.callback_initial.iter_mut().enumerate() {
+            let definition = &self.control_definitions[index % sources];
+            *initial = if self.context_kinds[index / sources] == 1 {
+                self.context_states[index].value(definition.smoothing) as f32
+            } else {
+                definition.default as f32
+            };
+        }
+    }
+
+    pub(crate) fn callback_value(
+        &self,
+        voice: usize,
+        source: usize,
+        offset: u32,
+        actions: &[f64],
+    ) -> Result<f32, engelfo::Error> {
+        let context = self.voice_part_contexts[voice];
+        if self.context_kinds.get(context) != Some(&1)
+            || self
+                .control_definitions
+                .get(source)
+                .is_none_or(|d| d.scope != 1)
+        {
+            return Err(engelfo::Error::InvalidSignal);
+        }
+        let initial = self
+            .callback_initial
+            .get(context * self.control_definitions.len() + source)
+            .ok_or(engelfo::Error::InvalidSignal)?;
+        let events = actions.chunks_exact(6).filter_map(|row| {
+            (row[1] == 7.0 && row[2] == source as f64 && row[4] == context as f64).then(|| {
+                ControlEvent {
+                    offset: row[0] as u32,
+                    value: row[3] as f32,
+                }
+            })
+        });
+        Ok(queued_control_value(*initial, offset, events))
     }
 
     pub(crate) fn advance(&mut self) {

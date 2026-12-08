@@ -1347,7 +1347,9 @@ impl EffectRuntime {
             self.resolved.assign(&self.parameters);
             if let Some(generators) = &mut self.generators {
                 generators.bank.settle_patches(&[true], at, true)?;
-                generators.bank.observe_patch(0, at, &generators.controls)?;
+                generators
+                    .bank
+                    .observe_patch(0, at, &generators.controls, None)?;
                 for (index, route) in generators.targets.iter().enumerate() {
                     let neutral = f64::from(self.controls.definitions.1[*route].2);
                     self.controls.signals[*route] = generators.route_plan.evaluate(

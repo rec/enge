@@ -12,11 +12,11 @@ from ufor.samples.instrument import SampleInstrumentScore
 from enge import live, sample_instrument
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
 @pytest.mark.parametrize("named", [False, True], ids=["amplitude", "named"])
 @pytest.mark.parametrize(("block_size", "refresh"), [(256, 1552), (257, 1558)])
-def test_offline_callback_envelope_restores_queued_controls(
-    backend: Literal["numpy", "native"],
+def test_callback_envelope_restores_queued_controls(
+    backend: Literal["numpy", "native", "live"],
     named: bool,
     block_size: int,
     refresh: int,
@@ -49,7 +49,7 @@ def test_offline_callback_envelope_restores_queued_controls(
         [
             Trigger(tick=onset, ordinal=0, part="main", trigger_id="a", key=60),
             ControlChange(
-                tick=1544,
+                tick=1560,
                 ordinal=0,
                 scope="part",
                 part="main",
@@ -62,6 +62,33 @@ def test_offline_callback_envelope_restores_queued_controls(
     ).actions
 
     def render(split: int | None) -> np.ndarray:
+        if backend == "live":
+            engine = live.NativeLiveEngine(
+                {
+                    "sample": sample_instrument.PersistentSampler(
+                        prepared, voices=1, envelope_controller_numbers={"accent": 1}
+                    )
+                },
+                rate,
+            )
+            output = np.empty((rate, 2))
+            for start in range(0, rate, block_size):
+                end = min(start + block_size, rate)
+                queued = [a for a in actions if start <= a.tick < end]
+                if split is not None and start < split < end:
+                    prior = engine.snapshot()
+                    scratch = np.empty_like(output[start:end])
+                    engine.advance_into({"sample": queued}, [], start, end, scratch)
+                    engine.restore(prior)
+                    engine.advance_into(
+                        {"sample": queued}, [], start, end, output[start:end]
+                    )
+                    np.testing.assert_array_equal(output[start:end], scratch)
+                else:
+                    engine.advance_into(
+                        {"sample": queued}, [], start, end, output[start:end]
+                    )
+            return output
         sampler = sample_instrument.OfflineSampler(
             prepared, backend, envelope_controller_numbers={"accent": 1}
         )
@@ -88,7 +115,7 @@ def test_offline_callback_envelope_restores_queued_controls(
         return output
 
     whole = render(None)
-    split = (1544 // block_size) * block_size + 1
+    split = (1560 // block_size) * block_size + 1
     check_audio(tmp_path / "callback-amplitude.wav", render(split), whole)
     frames = np.arange(onset, note_off)
     elapsed = np.cumsum(np.full(len(frames), 1 / rate, dtype=np.float32))
