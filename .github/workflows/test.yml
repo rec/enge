@@ -7,6 +7,10 @@ on:
         description: Run Rust port integration checks on Linux and Windows
         type: boolean
         default: false
+      windows_rubberband:
+        description: Run the full Windows Rubber Band profile only
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -17,12 +21,12 @@ jobs:
   test:
     name: ${{ matrix.os }} / ${{ matrix.profile }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ inputs.port_qualification && 30 || 90 }}
+    timeout-minutes: ${{ inputs.port_qualification && 30 || matrix.os == 'windows-2025' && matrix.profile == 'rubberband' && 120 || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.port_qualification && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04","windows-2025","macos-15"]') }}
-        profile: ${{ fromJSON(inputs.port_qualification && '["core"]' || '["core","rubberband"]') }}
+        os: ${{ fromJSON(inputs.port_qualification && '["ubuntu-24.04","windows-2025"]' || inputs.windows_rubberband && '["windows-2025"]' || '["ubuntu-24.04","windows-2025","macos-15"]') }}
+        profile: ${{ fromJSON(inputs.port_qualification && '["core"]' || inputs.windows_rubberband && '["rubberband"]' || '["core","rubberband"]') }}
     defaults:
       run:
         shell: bash
