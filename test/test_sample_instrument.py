@@ -88,6 +88,98 @@ def test_native_trace_releases_latest_trigger_after_accumulating_history() -> No
     assert prepared.snapshots[-1].triggers[-1].logical_released
 
 
+def test_sampler_trace_and_renderer_resume_at_the_same_frame(tmp_path: Path) -> None:
+    rate = 48000
+    split = 9000
+    raw = sample_score(frames=rate).model_dump(mode="json")
+    raw["body"]["slots"][0]["onset_grid"] = {"period_beats": "1/4"}
+    document = instrument.SampleInstrumentScore.model_validate(raw)
+    audio = np.column_stack(
+        [np.sin(2 * pi * 220 * np.arange(rate) / rate), np.zeros(rate)]
+    )
+    prepared = sample_instrument.prepare(document, {"asset": audio})
+    fresh = sample_instrument.prepare(document, {"asset": audio})
+    tempo = TempoMap(points=[TempoPoint(at_seconds=0, beat=0, bpm=120)])
+    prefix: list[PerformanceEvent] = [
+        onset(300, "playing", pitch=440).model_copy(update={"controls": {}}),
+        onset(6500, "queued", pitch=440).model_copy(update={"controls": {}}),
+    ]
+    suffix: list[PerformanceEvent] = [
+        Release(tick=17000, ordinal=0, part="main", trigger_id="playing")
+    ]
+    expected_actions = sample_instrument.prepare_trace(
+        prepared, prefix + suffix, 9, tempo_map=tempo
+    ).actions
+    first, checkpoint = sample_instrument.prepare_trace_window(
+        prepared, prefix, 9, 0, split, tempo_map=tempo
+    )
+    pending, next_checkpoint = sample_instrument.prepare_trace_window(
+        fresh, [], 9, split, 13000, tempo_map=tempo, checkpoint=checkpoint
+    )
+    last, _ = sample_instrument.prepare_trace_window(
+        fresh, suffix, 9, 13000, rate, tempo_map=tempo, checkpoint=next_checkpoint
+    )
+    assert first + pending + last == expected_actions
+    assert [a.tick for a in pending] == [12000]
+    with pytest.raises(ValueError, match="checkpoint frame"):
+        sample_instrument.prepare_trace_window(
+            fresh, [], 9, split + 1, 13000, tempo_map=tempo, checkpoint=checkpoint
+        )
+
+    for backend in ("numpy", "native"):
+        expected = sample_instrument.OfflineSampler(
+            prepared, backend=backend, tempo_map=tempo
+        ).advance([*expected_actions], 0, rate)
+        renderer = sample_instrument.OfflineSampler(
+            prepared, backend=backend, tempo_map=tempo
+        )
+        before = renderer.advance([*first], 0, split)
+        saved = sample_instrument.SamplerSnapshot.model_validate_json(
+            renderer.snapshot().model_dump_json()
+        )
+        resumed = sample_instrument.OfflineSampler(
+            fresh, backend=backend, tempo_map=tempo
+        )
+        resumed.restore(saved)
+        middle = resumed.advance([*pending], split, 13000)
+        after = resumed.advance([*last], 13000, rate)
+        check_audio(
+            tmp_path / f"resumed-trace-{backend}.wav",
+            np.concatenate([before, middle, after]),
+            expected,
+        )
+
+    live_input = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared, voices=4)},
+        997,
+    )
+    actual = np.empty((rate, 2))
+    for start in range(0, split, 997):
+        end = min(start + 997, split)
+        live_input.advance_into(
+            {"sample": [a for a in first if start <= a.tick < end]},
+            [],
+            start,
+            end,
+            actual[start:end],
+        )
+    resumed_live = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(fresh, voices=4)},
+        521,
+    )
+    resumed_live.restore(live_input.snapshot())
+    for start in range(split, rate, 521):
+        end = min(start + 521, rate)
+        resumed_live.advance_into(
+            {"sample": [a for a in pending + last if start <= a.tick < end]},
+            [],
+            start,
+            end,
+            actual[start:end],
+        )
+    check_audio(tmp_path / "resumed-trace-live.wav", actual, expected)
+
+
 def sample_score(
     frames: int = 96000, native_rate: int = 48000
 ) -> instrument.SampleInstrumentScore:

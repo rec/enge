@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use ufor::arpeggiator_capture::SourceNote;
 use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
+use ufor::events::PerformanceEvent;
 use ufor::identifier::Identifier;
 use ufor::number::Rational;
 use ufor::samples::assets::SlotMix;
@@ -117,11 +118,7 @@ fn prepare_trace(
     limits: PreparationLimits,
 ) -> PyResult<String> {
     let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
-    let events = events
-        .iter()
-        .map(|event| codec::parse_performance_event(event, Format::Json))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(invalid)?;
+    let events = parse_trace_events(events)?;
     let trace = if let Some((tempo, rate)) = clock {
         let tempo = codec::parse_tempo_map(tempo, Format::Json, limits).map_err(invalid)?;
         trace::prepare_with_clock(slots, &events, seed, &tempo, rate)
@@ -130,6 +127,16 @@ fn prepare_trace(
     }
     .map_err(invalid)?;
     serde_json::to_string(&trace).map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+fn parse_trace_events(events: &[String]) -> PyResult<Vec<PerformanceEvent>> {
+    events
+        .iter()
+        .map(|event| {
+            codec::parse_performance_event(event, Format::Json)
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        })
+        .collect()
 }
 
 // Integers stay integers across the binding, including frames beyond 2**53.
@@ -241,6 +248,43 @@ impl PreparedSampleSlots {
         clock: Option<(&str, i64)>,
     ) -> PyResult<String> {
         prepare_trace(&self.slots, &events, seed, clock, self.limits)
+    }
+
+    #[pyo3(signature = (events, seed, start_frame, end_frame, *, clock=None, checkpoint=None))]
+    fn prepare_trace_window(
+        &self,
+        events: Vec<String>,
+        seed: u64,
+        start_frame: i64,
+        end_frame: i64,
+        clock: Option<(&str, i64)>,
+        checkpoint: Option<&str>,
+    ) -> PyResult<(String, String)> {
+        let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
+        let clock = clock
+            .map(|(tempo, rate)| {
+                codec::parse_tempo_map(tempo, Format::Json, self.limits).map(|tempo| (tempo, rate))
+            })
+            .transpose()
+            .map_err(invalid)?;
+        let clock = clock.as_ref().map(|(tempo, rate)| (tempo, *rate));
+        let mut session =
+            trace::TraceSession::new(&self.slots, seed, start_frame, clock).map_err(invalid)?;
+        if let Some(checkpoint) = checkpoint {
+            let checkpoint = trace::TraceCheckpoint::from_json(checkpoint).map_err(invalid)?;
+            session.restore(checkpoint).map_err(invalid)?;
+            if session.next_frame() != start_frame {
+                return Err(PyValueError::new_err(
+                    "Sampler checkpoint frame does not match the requested window",
+                ));
+            }
+        }
+        let events = parse_trace_events(&events)?;
+        let actions = session.advance(end_frame, &events).map_err(invalid)?;
+        let actions = serde_json::to_string(&actions)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let checkpoint = session.checkpoint().to_json().map_err(invalid)?;
+        Ok((actions, checkpoint))
     }
 
     fn resolved_settings(&self) -> PyResult<BTreeMap<&str, String>> {

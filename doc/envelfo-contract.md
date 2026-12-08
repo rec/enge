@@ -428,6 +428,18 @@ seeded variation, and manages trigger and voice lifecycle. Native MIDI
 rendering uses the returned actions and snapshot. The offline and live
 samplers consume the same action format.
 
+`sample_instrument.prepare_trace_window` resumes a prepared sampler on a
+fixed clock without replaying the event prefix. Windows are half-open. At
+each included frame, authored events are processed before queued grid
+starts. The JSON checkpoint retains selection, trigger and voice admission
+state, sustain, key velocities, and grid starts that are still pending.
+Keep the source event cursor and enge renderer snapshot alongside the
+checkpoint at the same frame. The renderer snapshot carries audio state,
+including sounding voices, playback cursors, controls, and effect tails.
+Trace preparation and checkpoint decoding run on the host. A macOS
+regression compares restored NumPy, native offline, and native live audio
+with uninterrupted rendering and checks native callback allocations.
+
 Sampler render preparation checks static filter defaults and prepares channel
 matrices and EQ coefficients from the decoded score in Rust uFor. The EQ
 cascade applies slot bands before instrument bands at the output sample rate.

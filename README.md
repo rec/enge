@@ -149,6 +149,15 @@ NumPy, and call `advance(actions, start, end)`. The same selection is available 
 serialize voices and control ramps, and verify the score and decoded-content
 fingerprints on restore. Sampler snapshots also retain their backend and reject
 restoration into a different backend, including when no voices are active.
+For incremental preparation, call
+`sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`
+with that window's events. It returns actions and a JSON continuation at the
+exclusive end frame. Save that continuation with the renderer snapshot and the
+event-source cursor at the same frame. Pass it as `checkpoint=` for the next
+window. Restore with the same prepared score, seed, tempo map, and decoded
+assets. Empty event windows still emit any grid starts due in the window.
+The checkpoint JSON is limited to 16 MiB.
+
 For transport LFOs with a `stopped_rate_hz`, pass `tempo_map=` to `OfflineSampler`.
 While transport runs, the LFO uses the host beat position. While stopped, each
 voice uses the accumulated stopped time since its sample onset. Both offline

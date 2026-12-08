@@ -10,7 +10,7 @@ import numpy as np
 from envelfo import patch
 from envelfo.audio_lfo import AudioLFO, AudioLFOState
 from envelfo.stage_capture import StageEntryEnvelope
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, TypeAdapter
 from ufor import audio_effects, instrument_trace
 from ufor.base import Model
 from ufor.control import TempoMap
@@ -209,6 +209,37 @@ def prepare_trace(
             max_records=max_records,
         )
     return trace.SampleTrace.model_validate_json(prepared)
+
+
+def prepare_trace_window(
+    definition: PreparedSampler,
+    events: list[PerformanceEvent],
+    seed: int,
+    start_frame: int,
+    end_frame: int,
+    *,
+    tempo_map: TempoMap | None = None,
+    checkpoint: str | None = None,
+) -> tuple[list[trace.Action], str]:
+    """Prepare actions in [start_frame, end_frame) and save continuation JSON.
+
+    Save the continuation alongside the renderer snapshot and the input event
+    cursor at end_frame. Resume using the same sampler, seed, and tempo map.
+    """
+    clock = (
+        (tempo_map.model_dump_json(), definition.sample_rate)
+        if tempo_map is not None
+        else None
+    )
+    actions, saved = definition.native_slots.prepare_trace_window(
+        [e.model_dump_json() for e in events],
+        seed,
+        start_frame,
+        end_frame,
+        clock=clock,
+        checkpoint=checkpoint,
+    )
+    return TypeAdapter(list[trace.Action]).validate_json(actions), saved
 
 
 def _resolve_slots(

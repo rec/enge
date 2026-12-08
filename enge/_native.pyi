@@ -560,6 +560,16 @@ class PreparedSampleSlots:
     def prepare_trace(
         self, events: list[str], seed: int, *, clock: tuple[str, int] | None = None
     ) -> str: ...
+    def prepare_trace_window(
+        self,
+        events: list[str],
+        seed: int,
+        start_frame: int,
+        end_frame: int,
+        *,
+        clock: tuple[str, int] | None = None,
+        checkpoint: str | None = None,
+    ) -> tuple[str, str]: ...
     def resolved_settings(self) -> dict[str, str]: ...
     def playback(self, slot: str) -> PreparedSlotPlayback: ...
     def mix(self, slot: str) -> tuple[list[list[float]], list[list[float]]]: ...
