@@ -6,7 +6,9 @@ use crate::effects::runtime::{EffectGeneratorMaps, EffectRuntime, EffectSnapshot
 use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
-use crate::runtime::controls::{CallbackFrame, ControlBank, control_definitions};
+use crate::runtime::controls::{
+    CallbackControlInput, CallbackFrame, ControlBank, control_definitions,
+};
 use crate::runtime::generators::GeneratorBank;
 use crate::runtime::preparation;
 use crate::runtime::routes::RoutePlan;
@@ -562,7 +564,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0, named_stage_controls=0))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0, named_stage_controls=0, callback_controls=None))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -578,6 +580,7 @@ impl LiveRuntime {
         spatial_pair_start: usize,
         lfo_parameter_count: usize,
         named_stage_controls: usize,
+        callback_controls: Option<Vec<CallbackControlInput>>,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -728,6 +731,11 @@ impl LiveRuntime {
         runtime.parameter_partials = vec![0.0; definitions.len()];
         runtime.controls =
             ControlBank::new(definitions, states, runtime.active.len(), context_capacity);
+        runtime.controls.prepare_callback_depths(
+            callback_controls.unwrap_or_default(),
+            self.maximum_block_frames,
+            self.rate as f32,
+        )?;
         if runtime.amplitude.uses_callback() {
             runtime.controls.enable_envelope_callbacks();
         }
@@ -1398,6 +1406,7 @@ impl SourceRuntime {
                     || !runtime.signal.same_definition(&state.signal)
                     || runtime.controls.control_definitions != state.controls.control_definitions
                     || runtime.controls.context_kinds.len() != state.controls.context_kinds.len()
+                    || !runtime.controls.same_callback_depths(&state.controls)
                     || runtime.route_maps != state.route_maps
                     || runtime.route_depth_parameters != state.route_depth_parameters
                     || runtime.route_plan != state.route_plan
@@ -1533,6 +1542,7 @@ impl SampleRuntime {
         }
         output.fill(0.0);
         self.controls.start_envelope_callback();
+        self.controls.start_callback_depths(frames, actions)?;
         let mut action = 0;
         let channels = output.ncols();
         for offset in 0..frames {

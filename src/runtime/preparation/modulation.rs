@@ -5,6 +5,7 @@ use super::patch::PatchDeclarations;
 use super::{ValidatedGenerator, exact, invalid};
 use crate::amplitude::frame_time;
 use crate::effects::preparation::PreparedEffectGraph;
+use crate::runtime::controls::CallbackControlInput;
 use crate::runtime::core_error;
 use numpy::IntoPyArray;
 use numpy::ndarray::Array2;
@@ -366,13 +367,15 @@ pub(crate) fn prepare_modulation(
             }
             Binding::Control(binding) => {
                 let control = &declarations.controls[binding.control()];
-                if source.minimum()
-                    > if control.polarity() == Polarity::Bipolar {
-                        -1.0
-                    } else {
-                        0.0
-                    }
-                    || source.maximum() < 1.0
+                let callback = binding.callback();
+                if callback.is_none()
+                    && (source.minimum()
+                        > if control.polarity() == Polarity::Bipolar {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                        || source.maximum() < 1.0)
                 {
                     return Err(invalid(
                         "Persistent synth source must cover its control declaration",
@@ -384,9 +387,25 @@ pub(crate) fn prepare_modulation(
                     SourceScope::Trigger => 2,
                     SourceScope::Voice => return Err(invalid("Control cannot have voice scope")),
                 };
-                let duration = exact(binding.smoothing())?
-                    .checked_mul(rate)
-                    .map_err(core_error)?;
+                let smoothing = if let Some(response) = callback {
+                    if control.polarity() != Polarity::Unipolar || scope_index != 1 {
+                        return Err(invalid("Callback depth requires a unipolar part control"));
+                    }
+                    let duration = binding.smoothing();
+                    prepared.callback_controls.push((
+                        prepared.controls.len(),
+                        binding.control().as_str().to_owned(),
+                        response.points().to_vec(),
+                        response.step() as f32,
+                        (duration.numerator() as f64 / duration.denominator() as f64) as f32,
+                    ));
+                    (0, 1)
+                } else {
+                    let duration = exact(binding.smoothing())?
+                        .checked_mul(rate)
+                        .map_err(core_error)?;
+                    (duration.numerator() as u64, duration.denominator() as u64)
+                };
                 prepared
                     .control_sources
                     .insert(binding.control(), prepared.controls.len());
@@ -395,12 +414,18 @@ pub(crate) fn prepare_modulation(
                     scope_index as f64,
                     parameter as f64,
                     operation as f64,
-                    source.minimum(),
-                    source.maximum(),
+                    if callback.is_some() {
+                        0.0
+                    } else {
+                        source.minimum()
+                    },
+                    if callback.is_some() {
+                        1.0
+                    } else {
+                        source.maximum()
+                    },
                 ]);
-                prepared
-                    .smoothing
-                    .push((duration.numerator() as u64, duration.denominator() as u64));
+                prepared.smoothing.push(smoothing);
                 prepared.control_scopes.push(scope.to_owned());
                 prepared
                     .source_controls
@@ -588,6 +613,7 @@ struct Prepared {
     control_sources: SourceMap,
     control_scopes: Vec<String>,
     source_controls: Vec<String>,
+    callback_controls: Vec<CallbackControlInput>,
     lfos: Vec<[f64; 4]>,
     lfo_documents: Vec<Identifier>,
     lfo_sources: SourceMap,
@@ -617,6 +643,7 @@ impl Prepared {
             control_sources: SourceMap::default(),
             control_scopes: Vec::new(),
             source_controls: Vec::new(),
+            callback_controls: Vec::new(),
             lfos: Vec::new(),
             lfo_documents: Vec::new(),
             lfo_sources: SourceMap::default(),
@@ -789,7 +816,7 @@ impl Prepared {
             .collect::<PyResult<BTreeMap<_, _>>>()?;
         let definition = |name: Identifier| generators[&name].clone_ref(py);
 
-        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(24);
+        let mut fields: Vec<Py<PyAny>> = Vec::with_capacity(25);
         macro_rules! field {
             ($value:expr) => {
                 fields.push($value.into_pyobject(py)?.into_any().unbind());
@@ -854,6 +881,7 @@ impl Prepared {
         field!((lfo_owners, envelope_owners, stage_owners));
         field!(self.route_depths);
         field!(self.route_order);
+        field!(self.callback_controls);
         Ok(PyTuple::new(py, fields)?.unbind())
     }
 }

@@ -144,6 +144,7 @@ class NativeSampleControls(Model, frozen=True):
     names: list[str]
     scopes: list[str]
     events: dict[int, str]
+    callback_depths: bool
 
 
 class NativeSampleGenerators(Model, frozen=True):
@@ -1566,10 +1567,6 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
-        if self._callback_depth_lanes:
-            raise synth.EngineError(
-                "Callback depth controls require offline sampler playback"
-            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")
@@ -1641,6 +1638,7 @@ class PersistentSampler(OfflineSampler):
             names = []
             scopes = []
             events: dict[int, str] = {}
+            callback_controls: list[tuple[int, str, list[float], float, float]] = []
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
             route_depth_parameters: list[tuple[int, int, int]] = []
@@ -1748,6 +1746,10 @@ class PersistentSampler(OfflineSampler):
                 )
                 rows.append(controls)
                 events.update({len(names) + i: k for i, k in prepared[19].items()})
+                callback_controls.extend(
+                    (len(names) + i, name, points, step, duration)
+                    for i, name, points, step, duration in prepared[24]
+                )
                 smoothing.extend(prepared[1])
                 parameters[group * 6 : group * 6 + 6] = prepared[2][:6]
                 parameters.extend(prepared[2][6:])
@@ -1896,9 +1898,13 @@ class PersistentSampler(OfflineSampler):
                 spatial_pair_start=spatial.pair_start if spatial is not None else 0,
                 lfo_parameter_count=lfo_parameter_count,
                 named_stage_controls=len(named_stage_names),
+                callback_controls=callback_controls,
             )
             self.native_controls[source] = NativeSampleControls(
-                names=names, scopes=scopes, events=events
+                names=names,
+                scopes=scopes,
+                events=events,
+                callback_depths=bool(callback_controls),
             )
             if generator_groups:
                 bank = _native.GeneratorBank(
@@ -2056,6 +2062,28 @@ class PersistentSampler(OfflineSampler):
             offset = action.tick - start
             if isinstance(action, instrument_trace.Diagnostic):
                 continue
+            if (
+                self._callback_depth_lanes
+                and isinstance(
+                    action,
+                    (instrument_trace.VoiceStart, instrument_trace.ControlObservation),
+                )
+                and (part := action.part) is not None
+                and (
+                    isinstance(action, instrument_trace.VoiceStart)
+                    or action.scope == "part"
+                )
+            ):
+                for source, controls in self.native_controls.items():
+                    if controls.callback_depths:
+                        self._native_context(
+                            source,
+                            part,
+                            None,
+                            contexts[source],
+                            encoded[source],
+                            offset,
+                        )
             if isinstance(action, instrument_trace.TriggerContext):
                 declarations = self.definition.document.body.settings.controls
                 if action.controls.keys() != declarations.keys():

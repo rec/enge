@@ -4,6 +4,10 @@ use engelfo::stage_capture::callback::{ControlEvent, queued_control_value};
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use ufor::samples::controls::{FrameRamp, FrameSmoothing};
 
+mod callback;
+pub(crate) use callback::CallbackControlInput;
+use callback::CallbackControls;
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct ControlDefinition {
     pub(crate) default: f64,
@@ -25,6 +29,7 @@ pub(crate) struct ControlBank {
     pub(crate) voice_part_contexts: Vec<usize>,
     pub(crate) voice_trigger_contexts: Vec<usize>,
     callback_initial: Vec<f32>,
+    callback_depths: Option<CallbackControls>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,11 +66,23 @@ impl ControlBank {
             voice_part_contexts: vec![usize::MAX; voices],
             voice_trigger_contexts: vec![usize::MAX; voices],
             callback_initial: Vec::new(),
+            callback_depths: None,
         }
     }
 
     pub(crate) fn value(&self, voice: usize, source: usize) -> NativeResult<f64> {
         let definition = &self.control_definitions[source];
+        if let Some(callback) = self
+            .callback_depths
+            .as_ref()
+            .filter(|_| definition.scope == 1)
+        {
+            let context = self.voice_part_contexts[voice];
+            self.context_kind(context, 1)?;
+            if let Some(value) = callback.value(context, source) {
+                return Ok(value);
+            }
+        }
         if definition.scope == 3 {
             return Ok(self.voice_values[voice * self.control_definitions.len() + source]);
         }
@@ -79,6 +96,49 @@ impl ControlBank {
 
     pub(crate) fn enable_envelope_callbacks(&mut self) {
         self.callback_initial.resize(self.context_states.len(), 0.0);
+    }
+
+    pub(crate) fn prepare_callback_depths(
+        &mut self,
+        inputs: Vec<CallbackControlInput>,
+        frames: usize,
+        rate: f32,
+    ) -> NativeResult<()> {
+        if !inputs.is_empty() {
+            self.callback_depths = Some(CallbackControls::prepare(
+                inputs,
+                &self.control_definitions,
+                self.context_kinds.len(),
+                frames,
+                rate,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_callback_depths(&self, other: &Self) -> bool {
+        match (&self.callback_depths, &other.callback_depths) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_definition(b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn start_callback_depths(
+        &mut self,
+        frames: usize,
+        actions: &[f64],
+    ) -> NativeResult<()> {
+        if let Some(callback) = &mut self.callback_depths {
+            callback.start(
+                frames,
+                actions,
+                &self.control_definitions,
+                &self.context_kinds,
+                &self.context_states,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn start_envelope_callback(&mut self) {
@@ -125,6 +185,9 @@ impl ControlBank {
     }
 
     pub(crate) fn advance(&mut self) {
+        if let Some(callback) = &mut self.callback_depths {
+            callback.advance();
+        }
         for (source, state) in self.control_states.iter_mut().enumerate() {
             if self.control_definitions[source].scope == 0 {
                 state.advance();

@@ -3173,6 +3173,7 @@ PersistentModulation = tuple[
     tuple[list[int], list[int], list[int]],
     list[tuple[int, int, int]],
     list[tuple[int, int]],
+    list[tuple[int, str, list[float], float, float]],
 ]
 
 

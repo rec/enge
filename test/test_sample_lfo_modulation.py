@@ -461,7 +461,7 @@ def test_envelope_route_depth_tracks_controls_through_release(
     document = instrument.SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, {"asset": np.full((rate, 2), 0.125)})
     note_on = 1038 if callback else 0
-    release, change_in_release = 2000, 3001
+    release, change_in_release = 2000, 3080 if callback else 3001
     actions = sample_instrument.prepare_trace(
         prepared,
         [
@@ -549,6 +549,22 @@ def test_envelope_route_depth_tracks_controls_through_release(
         )
 
     if callback:
+        engine = live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared)}, 257
+        )
+        actual = np.empty_like(expected)
+        replay_after = {1000 // 257 * 257 + 257, change_in_release // 257 * 257 + 257}
+        for start in range(0, rate, 257):
+            end = min(start + 257, rate)
+            queued = {"sample": [a for a in actions if start <= a.tick < end]}
+            saved = engine.snapshot() if start in replay_after else None
+            engine.advance_into(queued, [], start, end, actual[start:end])
+            if saved is not None:
+                engine.restore(saved)
+                replay = np.empty_like(actual[start:end])
+                engine.advance_into(queued, [], start, end, replay)
+                np.testing.assert_array_equal(replay, actual[start:end])
+        check_audio(tmp_path / "envelope-depth-live.wav", actual, expected, atol=2e-7)
         return
     engine = live.NativeLiveEngine(
         {"sample": sample_instrument.PersistentSampler(prepared)}, rate

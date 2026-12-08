@@ -167,7 +167,8 @@ Sampler route-depth control bindings with `callback` use the same complete
 action batches and `callback_end` in both offline backends. Their curves
 are stored in the score and need no MIDI controller map. A snapshot retains
 the smoother state and enough information to rebuild the remainder of an
-in-progress callback. Native live support for these bindings is pending.
+in-progress callback. Native live takes the same complete action batches and
+preserves the smoother at callback boundaries.
 
 For incremental preparation, call
 `sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`
