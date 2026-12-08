@@ -577,7 +577,7 @@ rendering, synth, FM, noise, sampler, modulation, Patches, and offline and
 persistent effects. The follow-up restores compilation and strict Clippy with
 the workflow's Rust 1.87 compiler. After rebuilding with the updated uFor pin,
 426 tuning, modulation, Patch, sampler generator, and persistent effect tests
-passed on macOS. Hosted verification of these revisions remains open.
+passed on macOS.
 
 The shared effect kernel migration used the installed macOS allocation-audit
 build across 209 focused cases. The run measured zero callback heap operations
@@ -606,3 +606,33 @@ deliberately failed callbacks.
 Shared mixing passed 44 macOS cases covering channel routing, mixer selector
 retiming, matrix feedback, and sampler effect buses. The audit recorded zero
 heap operations in 3,158 successful and seven deliberately failed callbacks.
+
+The sampler trace continuation added in `a3b7e12` saves Rust admission and
+selection state at an exclusive end frame. Save the JSON checkpoint with the
+enge renderer snapshot and the source event cursor. The checkpoint holds
+pending grid starts, sustain, trigger state, and take choices. The renderer
+snapshot carries the sounding audio state. The macOS allocation-audited
+sampler and modulation suite passed 141 tests, including continuation across
+a grid start.
+
+The offline arrangement renderer added in `38c69a6` uses Rust uFor to
+resolve score references, deliver stored events, and determine placement
+windows and bus order. Enge renders these windows with independent sampler
+or synth instances and writes the selected stereo mix atomically to FLAC.
+The [arrangement profile](../README.md#offline-arrangements) lists the available
+inputs and host asset responsibilities. The installed macOS core suite passed
+3,826 tests with 29 skips, including two block sizes for both the sampler and
+synth arrangement regressions.
+
+## Port qualification
+
+The [hosted core run at `bf703bb`](https://github.com/rec/enge/actions/runs/48074599731)
+passed 227 tests each on Ubuntu 24.04 and Windows Server 2025 using the
+uFor `d60a9cb` pin. Both built the installed
+package with the callback allocation audit enabled and checked MIDI conversion,
+modulation, offline rendering, and sampler playback and continuation. The
+full macOS core run above covers the same code. The optional Rubber Band
+profile was checked by the earlier full matrix.
+
+Use the workflow's `port_qualification` input for this two-platform check.
+The default workflow still tests both the core and Rubber Band profiles.
