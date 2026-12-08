@@ -2,6 +2,11 @@ name: Cross-platform tests
 
 on:
   workflow_dispatch:
+    inputs:
+      port_qualification:
+        description: Run Rust port integration checks on Linux and Windows
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -12,12 +17,12 @@ jobs:
   test:
     name: ${{ matrix.os }} / ${{ matrix.profile }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.port_qualification && 30 || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
-        profile: [core, rubberband]
+        os: ${{ fromJSON(inputs.port_qualification && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04","windows-2025","macos-15"]') }}
+        profile: ${{ fromJSON(inputs.port_qualification && '["core"]' || '["core","rubberband"]') }}
     defaults:
       run:
         shell: bash
@@ -68,15 +73,22 @@ jobs:
         run: |
           "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build and install
-        run: uv sync --frozen ${{ matrix.profile == 'rubberband' && '--config-settings-package enge:build-args=--features=rubberband' || '' }}
+        run: uv sync --frozen ${{ inputs.port_qualification && '--no-editable --config-settings-package enge:build-args=--features=allocation-audit' || matrix.profile == 'rubberband' && '--config-settings-package enge:build-args=--features=rubberband' || '' }}
       - name: Check Rust
         run: |
           cargo fmt --all --check
-          if ! uv run --no-sync cargo clippy --locked --all-targets --message-format=short ${{ matrix.profile == 'rubberband' && '--workspace --features rubberband' || '' }} -- -D warnings 2> "$RUNNER_TEMP/clippy.log"; then
+          if ! uv run --no-sync cargo clippy --locked --all-targets --message-format=short ${{ inputs.port_qualification && '--features allocation-audit' || matrix.profile == 'rubberband' && '--workspace --features rubberband' || '' }} -- -D warnings 2> "$RUNNER_TEMP/clippy.log"; then
             sed -n '/error/s/^/::error::/p' "$RUNNER_TEMP/clippy.log"
             exit 1
           fi
       - name: Check FLAC availability
         run: flac --version
       - name: Test both renderers
+        if: ${{ !inputs.port_qualification }}
         run: uv run --no-sync pytest ${{ matrix.profile == 'rubberband' && '--require-rubberband' || '' }}
+      - name: Qualify Rust port integration
+        if: inputs.port_qualification
+        run: >-
+          uv run --no-sync pytest -q -n 2 --require-callback-no-allocations
+          test/test_midi.py test/test_live_midi.py test/test_modulation_preparation.py
+          test/test_render.py test/test_sample_instrument.py test/test_sample_lfo_modulation.py
