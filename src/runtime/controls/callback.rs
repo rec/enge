@@ -2,7 +2,15 @@ use crate::control::callback::{CallbackControlState, fill_callback_control, map_
 use crate::error::{NativeError, NativeResult};
 use ufor::samples::controls::FrameRamp;
 
-pub(crate) type CallbackControlInput = (usize, String, Vec<f64>, f32, f32, Option<f32>);
+pub(crate) type CallbackControlInput = (
+    usize,
+    String,
+    Vec<f64>,
+    f32,
+    f32,
+    Option<f32>,
+    Option<String>,
+);
 
 #[derive(Clone, PartialEq)]
 struct Lane {
@@ -12,6 +20,7 @@ struct Lane {
     step: f32,
     smooth_frames: usize,
     initial: Option<f32>,
+    key_pressure_group: Option<String>,
 }
 
 #[derive(Clone)]
@@ -37,7 +46,7 @@ impl CallbackControls {
         let invalid = NativeError::Message("Invalid callback depth control");
         let mut routes = vec![None; definitions.len()];
         let mut lanes: Vec<Lane> = Vec::new();
-        for (source, control, points, step, smoothing, initial) in inputs {
+        for (source, control, points, step, smoothing, initial, key_pressure_group) in inputs {
             let d = definitions.get(source).ok_or(invalid)?;
             if routes[source].is_some()
                 || d.scope != 1
@@ -63,6 +72,7 @@ impl CallbackControls {
                         && l.step == step
                         && l.smooth_frames == smooth_frames
                         && l.initial == initial
+                        && l.key_pressure_group == key_pressure_group
                 })
                 .unwrap_or_else(|| {
                     lanes.push(Lane {
@@ -72,6 +82,7 @@ impl CallbackControls {
                         step,
                         smooth_frames,
                         initial,
+                        key_pressure_group,
                     });
                     lanes.len() - 1
                 });

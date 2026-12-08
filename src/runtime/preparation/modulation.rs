@@ -381,9 +381,13 @@ pub(crate) fn prepare_modulation(
                         "Persistent synth source must cover its control declaration",
                     ));
                 }
+                let key_pressure_group = callback.and_then(|r| r.key_pressure_group());
+                // The live sampler resolves the requesting key before rendering.
+                // Every voice in the part then reads the same callback lane.
                 let scope_index = match source.scope() {
                     SourceScope::Instrument => 0,
                     SourceScope::Part => 1,
+                    SourceScope::Trigger if key_pressure_group.is_some() => 1,
                     SourceScope::Trigger => 2,
                     SourceScope::Voice => return Err(invalid("Control cannot have voice scope")),
                 };
@@ -399,6 +403,7 @@ pub(crate) fn prepare_modulation(
                         response.step() as f32,
                         (duration.numerator() as f64 / duration.denominator() as f64) as f32,
                         response.initial().map(|value| value as f32),
+                        key_pressure_group.map(|name| name.as_str().to_owned()),
                     ));
                     (0, 1)
                 } else {
@@ -427,7 +432,13 @@ pub(crate) fn prepare_modulation(
                     },
                 ]);
                 prepared.smoothing.push(smoothing);
-                prepared.control_scopes.push(scope.to_owned());
+                prepared
+                    .control_scopes
+                    .push(if key_pressure_group.is_some() {
+                        "part".to_owned()
+                    } else {
+                        scope.to_owned()
+                    });
                 prepared
                     .source_controls
                     .push(binding.control().as_str().to_owned());

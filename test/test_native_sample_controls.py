@@ -16,10 +16,10 @@ from enge import _native, live, sample_instrument
 from enge.synth import EngineError
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
 @pytest.mark.parametrize("shared", [True, False], ids=["shared", "separate"])
-def test_offline_key_pressure_shares_one_callback_through_voice_handover(
-    backend: Literal["numpy", "native"], shared: bool, tmp_path: Path
+def test_key_pressure_shares_one_callback_through_voice_handover(
+    backend: Literal["numpy", "native", "live"], shared: bool, tmp_path: Path
 ) -> None:
     rate = 48000
     block = 256
@@ -109,11 +109,24 @@ def test_offline_key_pressure_shares_one_callback_through_voice_handover(
         ),
     ]
     actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
-    renderer = sample_instrument.OfflineSampler(prepared, backend)
     actual = np.empty((rate, 2))
+    if backend == "live":
+        engine = live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+        )
+    else:
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
     for start, end in [(n, n + block) for n in range(0, 1280, block)] + [(1280, rate)]:
         batch = [a for a in actions if start <= a.tick < end]
-        if start == 768:
+        if backend == "live":
+            saved = engine.snapshot() if start == 768 else None
+            engine.advance_into({"sample": batch}, [], start, end, actual[start:end])
+            if saved is not None:
+                engine.restore(saved)
+                replay = np.empty_like(actual[start:end])
+                engine.advance_into({"sample": batch}, [], start, end, replay)
+                np.testing.assert_array_equal(replay, actual[start:end])
+        elif start == 768:
             split = 800
             actual[start:split] = renderer.advance(
                 batch, start, split, callback_end=end

@@ -1,5 +1,6 @@
 """Offline sample instruments driven by prepared uFor actions."""
 
+from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
 from json import dumps
@@ -155,6 +156,7 @@ class NativeSampleControls(Model, frozen=True):
     scopes: list[str]
     events: dict[int, str]
     callback_depths: bool
+    key_pressure_controls: dict[int, control.CallbackControlKey]
 
 
 class NativeSampleGenerators(Model, frozen=True):
@@ -173,6 +175,7 @@ class NativeSampleVoice(Model, frozen=True):
     slot: int
     started_frame: int
     trigger: enums.TriggerKind
+    key: int | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class _EffectBus:
@@ -674,7 +677,7 @@ class OfflineSampler:
                     carried=carried,
                 )
                 if self._key_pressure_lanes:
-                    self._capture_callback_pressure(callback)
+                    self._capture_callback_pressure(callback.actions)
                 self.envelope_callback = callback
             elif actions or callback_end is not None or end > callback.end:
                 raise synth.EngineError(
@@ -1374,11 +1377,13 @@ class OfflineSampler:
             bus.mix_returns(sends[name], output, start)
         return output
 
-    def _capture_callback_pressure(self, callback: EnvelopeCallback) -> None:
+    def _capture_callback_pressure(
+        self, actions: Sequence[instrument_trace.TraceAction]
+    ) -> None:
         control_name = self.definition.document.body.settings.key_pressure_control
         assert control_name is not None
         pressures = {part: keys.copy() for part, keys in self._key_pressures.items()}
-        for action in sorted(callback.actions, key=lambda a: (a.tick, a.ordinal)):
+        for action in sorted(actions, key=lambda a: (a.tick, a.ordinal)):
             if (
                 isinstance(action, instrument_trace.KeyPressureObservation)
                 and action.control == control_name
@@ -1686,10 +1691,6 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
-        if self._key_pressure_lanes:
-            raise synth.EngineError(
-                "Callback key pressure requires offline sampler playback"
-            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")
@@ -1762,8 +1763,9 @@ class PersistentSampler(OfflineSampler):
             scopes = []
             events: dict[int, str] = {}
             callback_controls: list[
-                tuple[int, str, list[float], float, float, float | None]
+                tuple[int, str, list[float], float, float, float | None, str | None]
             ] = []
+            key_pressure_controls: dict[int, control.CallbackControlKey] = {}
             lfo_parameter_count = 0
             lfo_parameters: dict[int, dict[str, int]] = {}
             route_depth_parameters: list[tuple[int, int, int]] = []
@@ -1871,10 +1873,28 @@ class PersistentSampler(OfflineSampler):
                 )
                 rows.append(controls)
                 events.update({len(names) + i: k for i, k in prepared[19].items()})
-                callback_controls.extend(
-                    (len(names) + i, name, points, step, duration, initial)
-                    for i, name, points, step, duration, initial in prepared[24]
-                )
+                for (
+                    i,
+                    name,
+                    points,
+                    step,
+                    duration,
+                    initial,
+                    pressure_group,
+                ) in prepared[24]:
+                    index = len(names) + i
+                    callback_controls.append(
+                        (index, name, points, step, duration, initial, pressure_group)
+                    )
+                    if pressure_group is not None:
+                        key_pressure_controls[index] = (
+                            name,
+                            tuple(points),
+                            step,
+                            Fraction(duration),
+                            initial,
+                            pressure_group,
+                        )
                 smoothing.extend(prepared[1])
                 parameters[group * 6 : group * 6 + 6] = prepared[2][:6]
                 parameters.extend(prepared[2][6:])
@@ -2030,6 +2050,7 @@ class PersistentSampler(OfflineSampler):
                 scopes=scopes,
                 events=events,
                 callback_depths=bool(callback_controls),
+                key_pressure_controls=key_pressure_controls,
             )
             if generator_groups:
                 bank = _native.GeneratorBank(
@@ -2183,6 +2204,13 @@ class PersistentSampler(OfflineSampler):
         encoded: dict[int, list[list[float]]] = {
             source: [] for source in self.native_sources.values()
         }
+        pressure_voices = (
+            {name: (voice, end) for name, voice in self.native_voices.items()}
+            if self._key_pressure_lanes
+            else {}
+        )
+        if self._key_pressure_lanes:
+            self._capture_callback_pressure(ordered)
         for action in ordered:
             offset = action.tick - start
             if isinstance(action, instrument_trace.Diagnostic):
@@ -2207,7 +2235,7 @@ class PersistentSampler(OfflineSampler):
                             None,
                             contexts[source],
                             encoded[source],
-                            offset,
+                            0 if controls.key_pressure_controls else offset,
                         )
             if isinstance(action, instrument_trace.TriggerContext):
                 declarations = self.definition.document.body.settings.controls
@@ -2262,6 +2290,7 @@ class PersistentSampler(OfflineSampler):
                             zip(controls.names, controls.scopes, strict=True)
                         )
                         if (n, s) == (action.control, scope)
+                        and i not in controls.key_pressure_controls
                     ]
                     if not indices:
                         continue
@@ -2395,6 +2424,8 @@ class PersistentSampler(OfflineSampler):
                         encoded[voice.source].append([offset, 2, voice.slot, 0, 0, 0])
                         active[voice.source][voice.slot] = False
                         del self.native_voices[name]
+                        if name in pressure_voices:
+                            pressure_voices[name] = (voice, action.tick)
                 continue
             if isinstance(action, trace.VoiceStart):
                 if action.voice_id in self.native_voices:
@@ -2435,14 +2466,18 @@ class PersistentSampler(OfflineSampler):
                     raise synth.EngineError(
                         "Native sample source window is not exactly representable"
                     )
-                self.native_voices[action.voice_id] = NativeSampleVoice(
+                voice_entry = NativeSampleVoice(
                     source=source,
                     slot=voice,
                     part=action.part,
                     trigger_id=action.trigger_id,
                     started_frame=action.tick + delay,
                     trigger=slot.trigger,
+                    key=action.key if self._key_pressure_lanes else None,
                 )
+                self.native_voices[action.voice_id] = voice_entry
+                if self.native_controls[source].key_pressure_controls:
+                    pressure_voices[action.voice_id] = (voice_entry, end)
                 if source in self.native_generators:
                     encoded[source].append(
                         [
@@ -2526,6 +2561,8 @@ class PersistentSampler(OfflineSampler):
                     if kind == 2:
                         active[voice.source][voice.slot] = False
                         del self.native_voices[action.voice_id]
+                        if action.voice_id in pressure_voices:
+                            pressure_voices[action.voice_id] = (voice, action.tick)
             elif (
                 isinstance(action, instrument_trace.EnvelfoObservation)
                 and action.target == "envelope"
@@ -2567,12 +2604,48 @@ class PersistentSampler(OfflineSampler):
                     f"Unsupported native live sampler action at frame {action.tick}: "
                     f"{type(action).__name__}"
                 )
+        if self._key_pressure_lanes:
+            self._encode_callback_pressure(pressure_voices, encoded, start)
         if any(len(r) > self.action_capacity for r in encoded.values()):
             raise synth.EngineError("Persistent sampler action capacity exceeded")
         return {
             source: np.asarray(rows, dtype=np.float64).reshape(-1, 6)
             for source, rows in encoded.items()
         }
+
+    def _encode_callback_pressure(
+        self,
+        voices: dict[str, tuple[NativeSampleVoice, int]],
+        encoded: dict[int, list[list[float]]],
+        start: int,
+    ) -> None:
+        chosen: dict[tuple[str, control.CallbackControlKey], tuple[int, float]] = {}
+        for voice, end in voices.values():
+            at = max(start, voice.started_frame)
+            routes = self.native_controls[voice.source].key_pressure_controls
+            if at >= end or not routes:
+                continue
+            if voice.key is None:
+                raise synth.EngineError("Callback key pressure requires a note key")
+            pressure = self._key_pressures.get(voice.part, {}).get(voice.key, 0.0)
+            for lane in routes.values():
+                request = (voice.part, lane)
+                previous = chosen.get(request)
+                if previous is None or at < previous[0]:
+                    chosen[request] = (at, pressure)
+        for context in self.native_contexts:
+            if context.trigger_id is not None:
+                continue
+            routes = self.native_controls[context.source].key_pressure_controls
+            for index, lane in routes.items():
+                _, pressure = chosen.get((context.part, lane), (start, 0.0))
+                # Offset zero holds the selected raw value for the whole callback.
+                encoded[context.source].append(
+                    [0, 7, index, pressure, context.index, 0]
+                )
+        for source, rows in encoded.items():
+            if self.native_controls[source].key_pressure_controls:
+                rows.sort(key=lambda row: row[0])
 
     def finish_native_live_block(self, end: int, runtime: object) -> None:
         if not isinstance(runtime, _native.LiveRuntime):

@@ -85,7 +85,7 @@ def prepare_modulation(
     tuple[list[int], list[int], list[int]],
     list[tuple[int, int, int]],
     list[tuple[int, int]],
-    list[tuple[int, str, list[float], float, float, float | None]],
+    list[tuple[int, str, list[float], float, float, float | None, str | None]],
 ]: ...
 
 class RubberBandLiveShifter:
@@ -239,7 +239,7 @@ class LiveRuntime:
         lfo_parameter_count: int = 0,
         named_stage_controls: int = 0,
         callback_controls: list[
-            tuple[int, str, list[float], float, float, float | None]
+            tuple[int, str, list[float], float, float, float | None, str | None]
         ]
         | None = None,
     ) -> None: ...
