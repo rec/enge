@@ -342,9 +342,9 @@ pub(crate) fn prepare_modulation(
                 .collect(),
         );
         let scope = scope_name(source.scope());
-        prepared.scopes.insert(scope.to_owned());
         match binding {
             Binding::Event(binding) => {
+                prepared.scopes.insert(scope.to_owned());
                 prepared.event_bindings.insert(
                     prepared.controls.len(),
                     match binding.kind() {
@@ -432,19 +432,20 @@ pub(crate) fn prepare_modulation(
                     },
                 ]);
                 prepared.smoothing.push(smoothing);
-                prepared
-                    .control_scopes
-                    .push(if key_pressure_group.is_some() {
-                        "part".to_owned()
-                    } else {
-                        scope.to_owned()
-                    });
+                let context_scope = if key_pressure_group.is_some() {
+                    "part"
+                } else {
+                    scope
+                };
+                prepared.scopes.insert(context_scope.to_owned());
+                prepared.control_scopes.push(context_scope.to_owned());
                 prepared
                     .source_controls
                     .push(binding.control().as_str().to_owned());
                 prepared.push_map(0, mapping);
             }
             Binding::Generator(binding) => {
+                prepared.scopes.insert(scope.to_owned());
                 if let Some(kind) = prepared.generator(
                     &declarations,
                     &documents,
