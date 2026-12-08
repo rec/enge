@@ -87,6 +87,13 @@ struct NamedEnvelopeDefinition {
     release_with_voice: bool,
     beat_clock: bool,
     event_started: bool,
+    capture: Option<CapturedEnvelope>,
+}
+
+#[derive(Clone, PartialEq)]
+struct CapturedEnvelope {
+    definition: engelfo::stage_capture::StageEntryEnvelope,
+    controls: Vec<usize>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -340,7 +347,8 @@ impl SynthRuntime {
         let filter_definitions = filter_definitions(filters)?;
         let invalid = || PyValueError::new_err("Invalid synth runtime definition");
         let waveform = crate::oscillator_waveform(waveform).ok_or_else(invalid)?;
-        if !rate.is_finite()
+        if generators.has_stage_capture()
+            || !rate.is_finite()
             || rate <= 0.0
             || !duty.is_finite()
             || !(0.0..=1.0).contains(&duty)

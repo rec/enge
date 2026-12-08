@@ -18,6 +18,7 @@ use crate::amplitude::{frame_position, frame_time};
 use crate::error::{NativeError, NativeResult};
 use engelfo::lfo::Command;
 use engelfo::patch::{ChildCommand, PatchState, PatchStorage};
+use engelfo::stage_capture::StageEntryState;
 use engelfo::{lfo, time::Time};
 use numpy::PyReadonlyArray2;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -65,6 +66,7 @@ pub(crate) struct GeneratorBank {
     pub(crate) audio_lfos: Vec<Option<PreparedAudioLfo>>,
     pub(super) named_envelopes: Vec<NamedEnvelopeDefinition>,
     pub(super) named_owners: Vec<usize>,
+    pub(super) captured_states: Vec<Vec<Option<(StageEntryState, lfo::Value)>>>,
     pub(super) patch_events: Vec<PatchEventConnection>,
     pub(super) patch_stage_starts: Vec<PatchStageStartConnection>,
     pub(super) envelfo_keys: Vec<u64>,
@@ -76,6 +78,17 @@ pub(crate) struct GeneratorBank {
 }
 
 impl GeneratorBank {
+    pub(crate) fn has_stage_capture(&self) -> bool {
+        self.named_envelopes.iter().any(|d| d.capture.is_some())
+    }
+
+    pub(crate) fn capture_indices_valid(&self, range: std::ops::Range<usize>) -> bool {
+        self.named_envelopes
+            .iter()
+            .filter_map(|d| d.capture.as_ref())
+            .all(|capture| capture.controls.iter().all(|index| range.contains(index)))
+    }
+
     pub(crate) fn prepare_audio_lfos(
         &mut self,
         bindings: Vec<(usize, Option<usize>, Option<usize>)>,
@@ -295,6 +308,11 @@ impl GeneratorBank {
                 }
                 if self.named_envelopes[source].sample_hold.is_some() {
                     return Ok(());
+                }
+                if self.named_envelopes[source].capture.is_some() {
+                    return Err(NativeError::Message(
+                        "Stage-controlled envelopes do not accept authored commands",
+                    ));
                 }
                 let command = match command {
                     0 => ChildCommand::Playback(Command::Pause),
@@ -594,7 +612,7 @@ impl GeneratorBank {
 
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rate, slots, parameter_count, lfo_routes, lfo_documents, envelope_documents, envelope_routes, *, max_records=10000))]
+    #[pyo3(signature = (rate, slots, parameter_count, lfo_routes, lfo_documents, envelope_documents, envelope_routes, *, max_records=10000, stage_controls=None))]
     fn new(
         rate: f64,
         slots: usize,
@@ -604,6 +622,7 @@ impl GeneratorBank {
         envelope_documents: Vec<GeneratorInput<'_>>,
         envelope_routes: Vec<super::preparation::EnvelopeRoute>,
         max_records: usize,
+        stage_controls: Option<std::collections::BTreeMap<String, usize>>,
     ) -> PyResult<Self> {
         if !rate.is_finite()
             || rate <= 0.0
@@ -616,8 +635,13 @@ impl GeneratorBank {
         let (lfos, envelopes) =
             super::preparation::definitions(&lfo_documents, &envelope_documents, max_records)?;
         let lfo_definitions = super::preparation::lfos(&lfos, lfo_routes, rate, parameter_count)?;
-        let named_envelopes =
-            super::preparation::envelopes(&envelopes, envelope_routes, rate, parameter_count)?;
+        let named_envelopes = super::preparation::envelopes(
+            &envelopes,
+            envelope_routes,
+            rate,
+            parameter_count,
+            &stage_controls.unwrap_or_default(),
+        )?;
         let named_count = named_envelopes.len();
         let lfo_states = lfo_definitions
             .iter()
@@ -640,6 +664,7 @@ impl GeneratorBank {
             audio_lfos: Vec::new(),
             named_envelopes,
             named_owners: (0..named_count).collect(),
+            captured_states: Vec::new(),
             patch_events: Vec::new(),
             patch_stage_starts: Vec::new(),
             envelfo_keys: vec![0; slots],
@@ -740,6 +765,13 @@ impl GeneratorBank {
             || !valid_envelfo_owners(&lfos)
             || !valid_envelfo_owners(&envelopes)
             || !valid_envelfo_owners(&stages)
+            || envelopes.iter().enumerate().any(|(i, &owner)| {
+                let source = &self.named_envelopes[i];
+                let shared = &self.named_envelopes[owner];
+                source.capture != shared.capture
+                    || (source.capture.is_some()
+                        && source.release_with_voice != shared.release_with_voice)
+            })
         {
             return Err(PyValueError::new_err("Invalid shared Envelfo state owners"));
         }

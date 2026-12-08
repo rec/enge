@@ -5,7 +5,9 @@ pub(crate) mod modulation;
 pub(crate) mod patch;
 mod patch_expansion;
 
-use super::{LfoDefinition, NamedEnvelopeDefinition, StagedEnvelfoDefinition, core_error};
+use super::{
+    CapturedEnvelope, LfoDefinition, NamedEnvelopeDefinition, StagedEnvelfoDefinition, core_error,
+};
 use crate::amplitude::{Amplitude, frame_time};
 use engelfo::envelope;
 use engelfo::lfo;
@@ -151,13 +153,24 @@ pub(crate) fn stage_amplitude(
     let Body::Envelope(body) = generator.body() else {
         return Err(invalid("Stage-controlled amplitude requires an Envelope"));
     };
-    let envelfo::Initial::Number(initial) = body.initial() else {
+    let referenced = stage_control_names(body);
+    if !referenced.into_iter().eq(names.iter().map(String::as_str))
+        || first_control.checked_add(names.len()).is_none()
+    {
         return Err(invalid(
-            "Stage-controlled amplitude requires a numeric initial level",
+            "Stage-controlled amplitude requires its ordered part controls",
         ));
-    };
-    let referenced: BTreeSet<_> = body
-        .stage_controls()
+    }
+    let indices = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), first_control + index))
+        .collect();
+    stage_envelope(body, sample_rate, &indices)
+}
+
+fn stage_control_names(body: &envelfo::Envelope) -> BTreeSet<&str> {
+    body.stage_controls()
         .iter()
         .flat_map(|stage| {
             stage
@@ -166,19 +179,19 @@ pub(crate) fn stage_amplitude(
                 .chain(stage.target_depths.keys())
         })
         .map(|name| name.as_str())
-        .collect();
-    if !referenced.into_iter().eq(names.iter().map(String::as_str))
-        || first_control.checked_add(names.len()).is_none()
-    {
+        .collect()
+}
+
+fn stage_envelope(
+    body: &envelfo::Envelope,
+    sample_rate: i64,
+    indices: &BTreeMap<&str, usize>,
+) -> PyResult<StageEntryEnvelope> {
+    let envelfo::Initial::Number(initial) = body.initial() else {
         return Err(invalid(
-            "Stage-controlled amplitude requires its ordered part controls",
+            "Stage-controlled envelope requires a numeric initial level",
         ));
-    }
-    let indices: BTreeMap<_, _> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.as_str(), first_control + index))
-        .collect();
+    };
     let stages = |parts| {
         segments(parts, Time::ONE).map(|parts| {
             parts
@@ -295,6 +308,7 @@ pub(super) fn envelopes(
     routes: Vec<EnvelopeRoute>,
     sample_rate: f64,
     parameter_count: usize,
+    stage_controls: &BTreeMap<String, usize>,
 ) -> PyResult<Vec<NamedEnvelopeDefinition>> {
     if definitions.len() != routes.len() {
         return Err(invalid("Invalid named Envelope route metadata"));
@@ -311,12 +325,27 @@ pub(super) fn envelopes(
                 return Err(invalid("Invalid named Envelope route metadata or scope"));
             }
             let beat_clock = generator.settings().clock() == Clock::Beats;
+            let mut capture = None;
             let (body, sample_hold) = match generator.body() {
                 Body::Envelope(value) => {
                     if !value.stage_controls().is_empty() {
-                        return Err(invalid(
-                            "Named envelope stage controls require the offline sampler",
-                        ));
+                        if sample_rate.fract() != 0.0 || sample_rate >= i64::MAX as f64 {
+                            return Err(invalid("Stage capture requires an integer sample rate"));
+                        }
+                        let indices = stage_control_names(value)
+                            .into_iter()
+                            .map(|name| {
+                                stage_controls
+                                    .get(name)
+                                    .copied()
+                                    .map(|index| (name, index))
+                                    .ok_or_else(|| invalid("Missing named envelope stage control"))
+                            })
+                            .collect::<PyResult<BTreeMap<_, _>>>()?;
+                        capture = Some(CapturedEnvelope {
+                            definition: stage_envelope(value, sample_rate as i64, &indices)?,
+                            controls: indices.into_values().collect(),
+                        });
                     }
                     if sample_hold_key.is_some() {
                         return Err(invalid("SampleHold key requires a SampleHold definition"));
@@ -369,6 +398,7 @@ pub(super) fn envelopes(
                 release_with_voice,
                 beat_clock,
                 event_started,
+                capture,
             })
         })
         .collect()

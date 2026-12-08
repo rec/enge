@@ -4,7 +4,7 @@ use super::controls::ControlBank;
 use super::generators::GeneratorBank;
 use super::{BeatPoint, core_error};
 use crate::amplitude::frame_position;
-use crate::error::NativeResult;
+use crate::error::{NativeError, NativeResult};
 use engelfo::envelope::Marker;
 use engelfo::lfo;
 use engelfo::lfo::Command;
@@ -194,7 +194,9 @@ impl PatchHost {
                 continue;
             }
             clocks.insert(named[i].clone(), u8::from(definition.beat_clock));
-            let node = if let Some((key, minimum, maximum)) = definition.sample_hold {
+            let node = if definition.capture.is_some() {
+                Node::Input
+            } else if let Some((key, minimum, maximum)) = definition.sample_hold {
                 keys.samples.insert(named[i].clone(), key);
                 Node::SampleHold(SampleHold { minimum, maximum })
             } else {
@@ -392,6 +394,10 @@ impl GeneratorBank {
                 );
             }
             self.patch_host = PatchHost::prepare(self)?;
+            if self.has_stage_capture() {
+                self.captured_states =
+                    vec![vec![None; self.named_envelopes.len()]; self.patch_states.len()];
+            }
         }
         if let Some(host) = &self.patch_host {
             let clock = Clocks {
@@ -477,6 +483,9 @@ impl GeneratorBank {
             }
         }
         self.pending_releases[voice].fill(None);
+        if let Some(states) = self.captured_states.get_mut(voice) {
+            states.fill(None);
+        }
         Ok(())
     }
 
@@ -536,6 +545,7 @@ impl GeneratorBank {
             while let Some((t, source)) = self.pending_releases[voice]
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| self.named_envelopes[*i].capture.is_none())
                 .filter_map(|(i, t)| {
                     t.filter(|t| if inclusive { *t <= at } else { *t < at })
                         .map(|t| (t, i))
@@ -605,6 +615,44 @@ impl GeneratorBank {
         let state = self.patch_states[voice]
             .as_mut()
             .expect("active voice owns its Patch state");
+        if let Some(captured) = self.captured_states.get_mut(voice) {
+            let frame = i64::try_from(frame)
+                .map_err(|_| NativeError::Message("Envelope capture frame overflow"))?;
+            for (index, definition) in self.named_envelopes.iter().enumerate() {
+                if self.named_owners[index] != index {
+                    continue;
+                }
+                let Some(capture) = &definition.capture else {
+                    continue;
+                };
+                let observe = |index, entry| {
+                    if entry != frame {
+                        return Err(engelfo::Error::InvalidSignal);
+                    }
+                    controls
+                        .value(voice, index)
+                        .map_err(|_| engelfo::Error::InvalidSignal)
+                };
+                let envelope = &capture.definition;
+                let current = match captured[index] {
+                    Some((current, _)) => current,
+                    None => envelope.start(frame, observe).map_err(core_error)?,
+                };
+                let pending = &mut self.pending_releases[voice][index];
+                let current = if pending.is_some_and(|release| release <= at) {
+                    *pending = None;
+                    envelope.note_off(current, frame, observe)
+                } else {
+                    envelope.settle(current, frame, observe)
+                }
+                .map_err(core_error)?;
+                let value = envelope.value(current, frame).map_err(core_error)?;
+                captured[index] = Some((current, value));
+                host.body
+                    .set_input(state, &host.named[index], value.value * value.weight)
+                    .map_err(core_error)?;
+            }
+        }
         let storage = self.patch_storage[voice]
             .as_mut()
             .expect("prepared Patch storage");
@@ -634,6 +682,11 @@ impl GeneratorBank {
         source: usize,
         frame: usize,
     ) -> NativeResult<lfo::Value> {
+        if kind == 1 && self.named_envelopes[source].capture.is_some() {
+            return self.captured_states[voice][self.named_owners[source]]
+                .map(|(_, value)| value)
+                .ok_or(NativeError::Message("Missing captured envelope value"));
+        }
         let host = self
             .patch_host
             .as_ref()

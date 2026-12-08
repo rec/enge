@@ -1259,10 +1259,6 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
-        if any(self.controls.stage_envelopes):
-            raise synth.EngineError(
-                "Named envelope stage controls require the offline sampler"
-            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")
@@ -1502,8 +1498,22 @@ class PersistentSampler(OfflineSampler):
                 fades.append(shape)
             stage_names = self.stage_control_names.get(slot.name, [])
             stage_controls = (len(names), stage_names) if stage_names else None
+            named_stage_names = sorted(
+                {
+                    name
+                    for template in (common, settings)
+                    for stage in template.modulation_stage_controls()
+                    for name in stage.duration_depths.keys()
+                    | stage.target_depths.keys()
+                }
+                - set(stage_names)
+            )
+            stage_indices = {
+                name: len(names) + i
+                for i, name in enumerate((*stage_names, *named_stage_names))
+            }
             declarations = self.definition.document.body.settings.controls
-            for name in stage_names:
+            for name in stage_indices:
                 # Raw stage inputs occupy a suffix without modulation routes.
                 rows.append(np.array([[declarations[name].default, 1, 0, 0, 0, 1]]))
                 smoothing.append((0, 1))
@@ -1564,6 +1574,7 @@ class PersistentSampler(OfflineSampler):
                 ),
                 spatial_pair_start=spatial.pair_start if spatial is not None else 0,
                 lfo_parameter_count=lfo_parameter_count,
+                named_stage_controls=len(named_stage_names),
             )
             self.native_controls[source] = NativeSampleControls(
                 names=names, scopes=scopes, events=events
@@ -1606,6 +1617,7 @@ class PersistentSampler(OfflineSampler):
                         template,
                         prepared,
                         self.controls.tempo_map,
+                        stage_controls=stage_indices,
                     )
                     lfo, envelope, stage, _ = bank.append(generators, parameter_map)
                     offsets = [control_offset, *(len(m) for m in generator_maps)]

@@ -220,6 +220,7 @@ class LiveRuntime:
         spatial: tuple[str, list[tuple[int, int]]] | None = None,
         spatial_pair_start: int = 0,
         lfo_parameter_count: int = 0,
+        named_stage_controls: int = 0,
     ) -> None: ...
     def set_sample_generators(
         self,
@@ -285,6 +286,7 @@ class GeneratorBank:
         envelope_routes: list[tuple[int, int, bool, int | None]],
         *,
         max_records: int = 10000,
+        stage_controls: dict[str, int] | None = None,
     ) -> None: ...
     def set_beat_clock(self, document: str, *, max_records: int = 10000) -> None: ...
     def set_staged_envelfos(

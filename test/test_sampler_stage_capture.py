@@ -9,7 +9,7 @@ from test_synth import check_audio
 from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import live, sample_instrument, synth
+from enge import live, sample_instrument
 
 
 @pytest.mark.parametrize(
@@ -23,6 +23,8 @@ from enge import live, sample_instrument, synth
         ("live", True, False),
         ("numpy", False, True),
         ("native", False, True),
+        ("live", False, True),
+        ("live", True, True),
     ],
     ids=[
         "numpy-file",
@@ -33,6 +35,8 @@ from enge import live, sample_instrument, synth
         "live-sine",
         "numpy-named-envelope",
         "native-named-envelope",
+        "live-named-envelope",
+        "live-named-envelope-sine",
     ],
 )
 def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
@@ -119,12 +123,6 @@ def test_sampler_captures_part_controls_at_envelope_boundaries_and_restores(
         }
     document = SampleInstrumentScore.model_validate(raw)
     prepared = sample_instrument.prepare(document, audio)
-    if named and backend == "native":
-        with pytest.raises(synth.EngineError, match="require the offline sampler"):
-            live.NativeLiveEngine(
-                {"sample": sample_instrument.PersistentSampler(prepared, voices=2)},
-                rate,
-            )
     events: list[PerformanceEvent] = [
         Trigger(tick=100, ordinal=0, part="main", trigger_id="a", key=60),
         Trigger(tick=100, ordinal=1, part="other", trigger_id="b", key=60),

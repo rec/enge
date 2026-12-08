@@ -3117,6 +3117,8 @@ def _prepare_native_generators(
     template: processing.ModulationSettings,
     prepared: PersistentModulation,
     tempo_map: TempoMap | None = None,
+    *,
+    stage_controls: dict[str, int] | None = None,
 ) -> tuple[
     _native.GeneratorBank,
     dict[tuple[str, str], int],
@@ -3141,6 +3143,7 @@ def _prepare_native_generators(
         lfo_documents,
         envelope_documents,
         envelope_parameters,
+        stage_controls=stage_controls,
     )
     if tempo_map is not None:
         generators.set_beat_clock(tempo_map.model_dump_json())

@@ -444,6 +444,7 @@ impl LiveRuntime {
             .collect();
         if self.frame != 0
             || effects.generators.is_some()
+            || generators.has_stage_capture()
             || generators.rate != self.rate
             || generators.patch_states.len() != 1
             || generators.parameter_count != targets.len()
@@ -602,7 +603,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0, named_stage_controls=0))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -617,6 +618,7 @@ impl LiveRuntime {
         spatial: Option<(&str, Vec<(usize, usize)>)>,
         spatial_pair_start: usize,
         lfo_parameter_count: usize,
+        named_stage_controls: usize,
     ) -> PyResult<()> {
         let Some(Source {
             runtime: SourceRuntime::Sample(runtime),
@@ -736,7 +738,10 @@ impl LiveRuntime {
             .stage_controls()
             .unwrap_or((maps.len(), 0));
         if first_stage != maps.len()
-            || first_stage.checked_add(stages) != Some(definitions.len())
+            || first_stage
+                .checked_add(stages)
+                .and_then(|n| n.checked_add(named_stage_controls))
+                != Some(definitions.len())
             || definitions[first_stage..]
                 .iter()
                 .zip(&smoothing[first_stage..])
@@ -830,6 +835,13 @@ impl LiveRuntime {
             .map(|(kind, maps)| generators.prepare_route_maps(kind + 1, maps))
             .collect::<PyResult<Vec<_>>>()?;
         let route_depth_parameters = route_depth_parameters.unwrap_or_default();
+        if !generators.capture_indices_valid(
+            runtime.route_maps[0].len()..runtime.controls.control_definitions.len(),
+        ) {
+            return Err(PyValueError::new_err(
+                "Invalid live modulation envelope controls",
+            ));
+        }
         for &(_, _, parameter) in &route_depth_parameters {
             if parameter >= generators.parameter_count
                 || runtime.parameters[3 * parameter + 1] < -1.0
