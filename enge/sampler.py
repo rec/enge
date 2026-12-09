@@ -46,6 +46,16 @@ class PreparedSample(Model, frozen=True):
     end_hold_release_time_constant_seconds: float | None = Field(
         default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
     )
+    loop_exit_release_time_constant_seconds: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
+    terminal_frame: int | None = Field(default=None, ge=0, strict=True)
+
+    @property
+    def terminal_release_time_constant_seconds(self) -> float | None:
+        if self.terminal_frame is not None:
+            return self.loop_exit_release_time_constant_seconds
+        return self.end_hold_release_time_constant_seconds
 
     @cached_property
     def native_buffer(self) -> "SampleBuffer":
@@ -67,10 +77,23 @@ class PreparedSample(Model, frozen=True):
             self.end_fade_seconds,
             self.end_hold_release_time_constant_seconds,
             self.repeat_span_frames,
+            self.loop_exit_release_time_constant_seconds,
         )
 
-    def narrowed(self, selection: Slice, backend: Literal["numpy", "native"]) -> Self:
-        if selection == self.slice:
+    def narrowed(
+        self,
+        selection: Slice,
+        backend: Literal["numpy", "native"],
+        terminal_frame: int | None = None,
+    ) -> Self:
+        if (terminal_frame is not None) != (
+            self.loop_exit_release_time_constant_seconds is not None
+        ) or (
+            terminal_frame is not None
+            and not self.slice.start_frame <= terminal_frame < self.slice.end_frame
+        ):
+            raise EngineError("Invalid held loop exit window")
+        if selection == self.slice and terminal_frame is None:
             return self
         if (
             selection.name != self.slice.name
@@ -91,13 +114,15 @@ class PreparedSample(Model, frozen=True):
             raise EngineError("Invalid captured sample source window")
         native_traversal = (
             self.native_traversal.with_source_window(
-                selection.start_frame, selection.end_frame
+                selection.start_frame, selection.end_frame, terminal_frame
             )
             if backend == "native"
             else None
         )
         # The view shares immutable decoded audio and the Rust-owned buffer.
-        result = self.model_copy(update={"slice": selection})
+        result = self.model_copy(
+            update={"slice": selection, "terminal_frame": terminal_frame}
+        )
         result.__dict__.pop("native_traversal", None)
         if native_traversal is not None:
             result.__dict__["native_traversal"] = native_traversal
@@ -283,12 +308,16 @@ class SampleState(Model, frozen=True):
             if definition.slice.loop is None
             else definition.slice.loop.repeat_count,
         )
-        if definition.end_hold_release_time_constant_seconds is None:
+        if definition.terminal_release_time_constant_seconds is None:
             return state
         cursor = _Cursor(definition, state)
         cursor.settle(0)
         return state.model_copy(
-            update={"index": cursor.index, "terminal_at": cursor.terminal_at}
+            update={
+                "index": cursor.index,
+                "looping": cursor.looping,
+                "terminal_at": cursor.terminal_at,
+            }
         )
 
 
@@ -315,6 +344,7 @@ class PreparedSampleVoice(_PreparedSamplerVoice, frozen=True):
     """Resolved file voice; decoded audio stays in the prepared sample."""
 
     slice: Slice
+    terminal_frame: int | None = Field(default=None, ge=0, strict=True)
 
 
 class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
@@ -534,6 +564,7 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
     ) -> Self:
         if (
             definition.slice != sample.slice
+            or definition.terminal_frame != sample.terminal_frame
             or definition.sample_rate != sample.sample_rate
         ):
             raise EngineError("Sample voice must match its prepared source")
@@ -565,6 +596,7 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         )
         exhausted = source.exhaustion_frame is not None or (
             source.plays_remaining == 0
+            and self.definition.terminal_frame is None
             and not looping
             and not source.overlap
             and not self.definition.slice.start_frame
@@ -596,8 +628,28 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         return cursor.active_prefix(state.frame, maximum_step, frames)
 
     def _settle_terminal_release(self, sample: PreparedSample) -> None:
+        if sample.terminal_frame is not None and self.source.terminal_at is None:
+            release_now = (
+                self.release_frame is not None
+                and self.release_frame <= self.source.frame
+                and not self.source.released
+            )
+            frame = self.source.frame
+            if self.backend == "native":
+                self.source = SampleState.from_native(
+                    frame,
+                    sample.native_traversal.settle(
+                        self.source.native_state(), frame, release_now
+                    ),
+                )
+            else:
+                cursor = _Cursor(sample, self.source)
+                if release_now:
+                    cursor.release()
+                cursor.settle(frame)
+                self.source = cursor.snapshot(frame)
         if self.source.terminal_at == self.source.frame == self.frame_count:
-            time_constant = sample.end_hold_release_time_constant_seconds
+            time_constant = sample.terminal_release_time_constant_seconds
             assert time_constant is not None
             self.choke_release(time_constant)
 
@@ -616,7 +668,7 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         arrays replace the prepared ratio; gain arrays multiply prepared gain.
         Filter parameters have shape (active frames, filters, 2): cutoff Hz, Q.
         """
-        if sample.end_hold_release_time_constant_seconds is None:
+        if sample.terminal_release_time_constant_seconds is None:
             return self._render_span(
                 sample,
                 frames,
@@ -999,9 +1051,17 @@ class _Cursor:
                 - phase
                 - self.position / self.definition.sample_rate
             )
-        if self.end_hold_entry is not None:
+        if (entry := self.active_terminal_entry) is not None:
             return (
-                self.direction * (self.end_hold_entry - self.index)
+                self.direction * (entry - self.index)
+                - self.position / self.definition.sample_rate
+            )
+        if self.definition.terminal_frame is not None and (
+            self.overlap or self.repeats_remaining is not None
+        ):
+            boundary, _ = self.boundary()
+            return (
+                self.direction * (boundary - self.index)
                 - self.position / self.definition.sample_rate
             )
         loop = selection.loop
@@ -1164,6 +1224,16 @@ class _Cursor:
             and selection.end_frame - selection.start_frame > 1
         ):
             self.direction = -1
+        if (
+            terminal := self.definition.terminal_frame
+        ) is not None and not self.overlap:
+            if self.repeats_remaining == 0:
+                self.looping = False
+            if not self.looping and self.direction * (terminal - self.index) <= 1:
+                self.index = terminal
+                self.position = self.error = 0
+                self.terminal_at = frame
+                return
         if not selection.start_frame <= self.index < selection.end_frame:
             if self.plays_remaining:
                 self.plays_remaining -= 1
@@ -1202,7 +1272,7 @@ class _Cursor:
         following = copy(self)
         following.index += following.direction
         following.position = 0
-        if self.end_hold_entry is None and self.pending_repeat_span is None:
+        if self.active_terminal_entry is None and self.pending_repeat_span is None:
             following.settle(frame)
         if following.exhaustion_frame is not None:
             return first
@@ -1272,7 +1342,12 @@ class _Cursor:
                     2 if self.definition.playback.direction == Direction.mirror else 1
                 )
                 if self.repeats_remaining is not None:
-                    skipped = min(skipped, self.repeats_remaining // traversals)
+                    skippable = max(
+                        0,
+                        self.repeats_remaining
+                        - int(self.definition.terminal_frame is not None),
+                    )
+                    skipped = min(skipped, skippable // traversals)
                     self.repeats_remaining -= skipped * traversals
                 count -= skipped * period
                 if skipped and self.repeats_remaining == 0:
@@ -1284,7 +1359,7 @@ class _Cursor:
             if (
                 count
                 or self.position
-                or self.end_hold_entry is not None
+                or self.active_terminal_entry is not None
                 or self.pending_repeat_span is not None
             ):
                 self.settle(frame)
@@ -1294,8 +1369,10 @@ class _Cursor:
     def boundary(self) -> tuple[int, int]:
         if (span := self.pending_repeat_span) is not None:
             return self.directional_start + self.direction * span, 0
-        if self.end_hold_entry is not None:
-            return self.end_hold_entry, 0
+        if (entry := self.active_terminal_entry) is not None:
+            return (
+                self.index if self.direction * (entry - self.index) < 0 else entry
+            ), 0
         selection = self.definition.slice
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror
@@ -1334,6 +1411,18 @@ class _Cursor:
             selection.end_frame if self.direction == 1 else selection.start_frame - 1,
             0,
         )
+
+    @property
+    def active_terminal_entry(self) -> int | None:
+        if self.end_hold_entry is not None:
+            return self.end_hold_entry
+        if (
+            not self.looping
+            and not self.overlap
+            and self.definition.terminal_frame is not None
+        ):
+            return self.definition.terminal_frame - self.direction
+        return None
 
     @property
     def pending_repeat_span(self) -> int | None:

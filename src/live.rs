@@ -1926,11 +1926,11 @@ impl SampleRuntime {
                         "Generated sources do not use source windows",
                     ));
                 };
-                let [start, end] = [action[3], action[4]];
+                let [start, end, terminal] = [action[3], action[4], action[5]];
                 if !self.active[voice]
                     || self.ages[voice] != 0
-                    || action[5] != 0.0
-                    || ![start, end]
+                    || (terminal != 0.0) != file.end_hold_release_time_constant_seconds.is_some()
+                    || ![start, end, terminal]
                         .iter()
                         .all(|v| (0.0..=9007199254740992.0).contains(v) && v.fract() == 0.0)
                 {
@@ -1940,7 +1940,7 @@ impl SampleRuntime {
                     .with_source_window(SourceWindow {
                         start_frame: start as i64,
                         end_frame: end as i64,
-                        terminal_frame: None,
+                        terminal_frame: (terminal != 0.0).then_some(terminal as i64 - 1),
                     })
                     .ok_or(NativeError::Message("Invalid live sample source window"))?;
             }

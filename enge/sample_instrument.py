@@ -14,6 +14,7 @@ from envelfo.callback_envelope import CallbackControl, CallbackEnvelope
 from envelfo.stage_capture import StageEntryEnvelope
 from pydantic import ConfigDict, Field, TypeAdapter
 from ufor import audio_effects, instrument_trace
+from ufor.approach import ExponentialApproach
 from ufor.base import Model
 from ufor.control import TempoMap
 from ufor.envelfo import LFO, Envelope, Patch
@@ -407,7 +408,23 @@ def prepare(
         slot_playback[slot.name] = traversal
         if selection is None:
             continue
+        assert isinstance(slot, instrument.SampleSlot)
         resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
+        exit_hold = (
+            slot.source_window.loop_exit_release_time_constant_seconds
+            if slot.source_window is not None
+            else None
+        )
+        envelope = settings[slot.name].envelope or score.body.settings.envelope
+        if exit_hold is not None and (
+            envelope is None
+            or envelope.stage_controls
+            or not envelope.release
+            or not isinstance(envelope.release[0], ExponentialApproach)
+        ):
+            raise synth.EngineError(
+                "A held loop exit requires a fixed captured exponential release"
+            )
         samples[slot.name] = sampler.PreparedSample(
             samples=decoded[selection.asset],
             native_rate=native_rates[selection.asset],
@@ -417,6 +434,7 @@ def prepare(
             repeat_span_frames=traversal.repeat_span_frames,
             end_fade_seconds=end_fade_seconds,
             end_hold_release_time_constant_seconds=end_hold,
+            loop_exit_release_time_constant_seconds=exit_hold,
             playback=playback.Playback.model_validate_json(resolved),
         )
     return PreparedSampler(
@@ -918,7 +936,16 @@ class OfflineSampler:
             else:
                 sample = self.definition.samples[slot.name]
                 selection = renderer.definition.slice
-                if selection != sample.slice:
+                if (renderer.definition.terminal_frame is not None) != (
+                    sample.loop_exit_release_time_constant_seconds is not None
+                ):
+                    raise synth.EngineError(
+                        "Snapshot has an incompatible held loop exit"
+                    )
+                if (
+                    selection != sample.slice
+                    or renderer.definition.terminal_frame is not None
+                ):
                     if (
                         slot.source_window is None
                         or not slot.source_window.captures_onset
@@ -927,7 +954,7 @@ class OfflineSampler:
                             "Snapshot voice does not support a source window"
                         )
                     window_samples[voice.voice_id] = sample.narrowed(
-                        selection, self.backend
+                        selection, self.backend, renderer.definition.terminal_frame
                     )
         snapshot = snapshot.model_copy(deep=True)
         if snapshot.effect_buses.keys() != self.effect_buses.keys() or any(
@@ -1070,7 +1097,9 @@ class OfflineSampler:
             renderer = sampler.GeneratedVoiceRenderer.start(definition, self.backend)
         else:
             assert sample is not None and isinstance(slot, instrument.SampleSlot)
-            narrowed = sample.narrowed(definition.slice, self.backend)
+            narrowed = sample.narrowed(
+                definition.slice, self.backend, definition.terminal_frame
+            )
             renderer = sampler.SampleVoiceRenderer.start(
                 definition,
                 narrowed,
@@ -1211,6 +1240,7 @@ class OfflineSampler:
             return slot, None, definition
         assert sample is not None
         selection = sample.slice
+        terminal_frame = None
         if (window := action.window) is not None:
             if (
                 action.variation.offset_frames
@@ -1220,11 +1250,26 @@ class OfflineSampler:
                 <= selection.end_frame
             ):
                 raise synth.EngineError("Invalid captured sample source window")
-            selection = selection.model_copy(update=window.model_dump())
+            selection = selection.model_copy(
+                update={
+                    "start_frame": window.start_frame,
+                    "end_frame": window.end_frame,
+                }
+            )
+            terminal_frame = window.terminal_frame
+        if (terminal_frame is not None) != (
+            sample.loop_exit_release_time_constant_seconds is not None
+        ) or (
+            terminal_frame is not None
+            and not sample.slice.start_frame <= terminal_frame < sample.slice.end_frame
+        ):
+            raise synth.EngineError("Invalid held loop exit window")
         return (
             slot,
             sample,
-            sampler.PreparedSampleVoice.model_validate(voice | {"slice": selection}),
+            sampler.PreparedSampleVoice.model_validate(
+                voice | {"slice": selection, "terminal_frame": terminal_frame}
+            ),
         )
 
     def _render(self, start: int, frames: int) -> np.ndarray:
@@ -2598,7 +2643,13 @@ class PersistentSampler(OfflineSampler):
                         "Native sample offset is not exactly representable"
                     )
                 window = action.window
-                if window is not None and window.end_frame > 2**53:
+                if window is not None and (
+                    window.end_frame > 2**53
+                    or (
+                        window.terminal_frame is not None
+                        and window.terminal_frame >= 2**53
+                    )
+                ):
                     raise synth.EngineError(
                         "Native sample source window is not exactly representable"
                     )
@@ -2634,7 +2685,16 @@ class PersistentSampler(OfflineSampler):
                 )
                 if window is not None:
                     encoded[source].append(
-                        [offset, 18, voice, window.start_frame, window.end_frame, 0]
+                        [
+                            offset,
+                            18,
+                            voice,
+                            window.start_frame,
+                            window.end_frame,
+                            0
+                            if window.terminal_frame is None
+                            else window.terminal_frame + 1,
+                        ]
                     )
                 scopes = set(self.native_controls[source].scopes)
                 if source in self.native_generators:

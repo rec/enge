@@ -351,6 +351,70 @@ def test_continuous_source_window_keeps_the_authored_loop(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.parametrize("terminal", [31, 191], ids=["before-onset", "inside-loop"])
+def test_live_loop_exit_holds_the_terminal_sample_at_the_release_tick(
+    tmp_path: Path,
+    terminal: int,
+) -> None:
+    rate = 48000
+    raw = sample_score(frames=512).model_dump(mode="json")
+    raw["body"]["slices"][0]["loop"] = {
+        "start_frame": 128,
+        "end_frame": 256,
+        "mode": "until_release",
+    }
+    raw["body"]["settings"]["controls"] = {"end": {}}
+    raw["body"]["settings"]["envelope"] = {
+        "segments": [{"duration": "0 s", "to": 1}],
+        "release": [
+            {
+                "kind": "exponential_approach",
+                "asymptote": 0,
+                "time_constant": "1/20 s",
+                "threshold": 0.001,
+                "transition_to": 0,
+                "transition_seconds": "0 s",
+            }
+        ],
+    }
+    raw["body"]["slots"][0]["source_window"] = {
+        "loop_policy": "capture_containing_loop",
+        "offset_frames": 64,
+        "end_depths": {"end": terminal + 1 - 512},
+        "loop_exit_release_time_constant_seconds": "1/1000 s",
+    }
+    audio = np.zeros((512, 2))
+    audio[128:256, 1] = 0.125
+    audio[terminal] = (0.25, 0)
+    events: list[PerformanceEvent] = [
+        onset(pitch=440).model_copy(update={"controls": {"end": 1}}),
+        Release(tick=192, ordinal=0, part="main", trigger_id="note"),
+    ]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {"asset": audio}
+    )
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    active = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    output = np.empty((rate, 2))
+    active.advance_into({"sample": actions}, [], 0, rate, output)
+    expected = sample_instrument.OfflineSampler(prepared, "numpy").advance(
+        actions, 0, rate
+    )
+    check_audio(tmp_path / "loop-exit-terminal.wav", output, expected)
+    np.testing.assert_array_equal(output[64:120], np.tile([0, 0.125], (56, 1)))
+    np.testing.assert_array_equal(output[192], [0.25, 0.0625])
+    assert 0 < output[193, 0] < output[192, 0]
+    raw["body"]["settings"]["envelope"]["release"] = [{"duration": "1/4 s", "to": 0}]
+    with pytest.raises(
+        EngineError, match="requires a fixed captured exponential release"
+    ):
+        sample_instrument.prepare(
+            instrument.SampleInstrumentScore.model_validate(raw), {"asset": audio}
+        )
+
+
 @pytest.mark.parametrize(
     ("shape", "fallback"), [("triangle", 3), ("square", 0), ("square", (1 << 63) - 1)]
 )

@@ -479,7 +479,7 @@ pub(crate) struct SampleTraversal {
 impl SampleTraversal {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0, end_hold_release_time_constant_seconds=None, repeat_span_frames=None))]
+    #[pyo3(signature = (buffer, slice, playback, rate, additional_plays=0, end_fade_seconds=0.0, end_hold_release_time_constant_seconds=None, repeat_span_frames=None, loop_exit_release_time_constant_seconds=None))]
     fn new(
         buffer: &SampleBuffer,
         slice: &str,
@@ -489,6 +489,7 @@ impl SampleTraversal {
         end_fade_seconds: f64,
         end_hold_release_time_constant_seconds: Option<f64>,
         repeat_span_frames: Option<i64>,
+        loop_exit_release_time_constant_seconds: Option<f64>,
     ) -> PyResult<Self> {
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let slice = codec::parse_sample_slice(slice, Format::Json).map_err(invalid)?;
@@ -502,6 +503,14 @@ impl SampleTraversal {
                 || end_fade_seconds != 0.0
         }) {
             return Err(PyValueError::new_err("Invalid held sample end settings"));
+        }
+        if loop_exit_release_time_constant_seconds.is_some_and(|time_constant| {
+            !time_constant.is_finite()
+                || time_constant <= 0.0
+                || end_hold_release_time_constant_seconds.is_some()
+                || slice.loop_settings().is_none()
+        }) {
+            return Err(PyValueError::new_err("Invalid held loop exit settings"));
         }
         let cursor = if let Some(span) = repeat_span_frames {
             if end_fade_seconds != 0.0 {
@@ -534,7 +543,8 @@ impl SampleTraversal {
         Ok(Self {
             buffer: buffer.clone(),
             cursor,
-            end_hold_release_time_constant_seconds,
+            end_hold_release_time_constant_seconds: end_hold_release_time_constant_seconds
+                .or(loop_exit_release_time_constant_seconds),
             repeat_span_frames,
         })
     }
@@ -545,19 +555,28 @@ impl SampleTraversal {
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
-    fn with_source_window(&self, start_frame: i64, end_frame: i64) -> PyResult<Self> {
+    #[pyo3(signature = (start_frame, end_frame, terminal_frame=None))]
+    fn with_source_window(
+        &self,
+        start_frame: i64,
+        end_frame: i64,
+        terminal_frame: Option<i64>,
+    ) -> PyResult<Self> {
+        if terminal_frame.is_some() != self.end_hold_release_time_constant_seconds.is_some() {
+            return Err(PyValueError::new_err("Invalid held loop exit window"));
+        }
         let cursor = self
             .cursor
             .with_source_window(SourceWindow {
                 start_frame,
                 end_frame,
-                terminal_frame: None,
+                terminal_frame,
             })
             .ok_or_else(|| PyValueError::new_err("Invalid captured sample source window"))?;
         Ok(Self {
             buffer: self.buffer.clone(),
             cursor,
-            end_hold_release_time_constant_seconds: None,
+            end_hold_release_time_constant_seconds: self.end_hold_release_time_constant_seconds,
             repeat_span_frames: None,
         })
     }
@@ -584,6 +603,15 @@ impl SampleTraversal {
             maximum_step,
             requested,
         ))
+    }
+
+    fn settle(&self, state: State, frame: i64, release_now: bool) -> PyResult<State> {
+        let mut cursor = restore_cursor(self.cursor, state, frame)?;
+        if release_now {
+            cursor.release();
+        }
+        cursor.settle(frame);
+        Ok(state_tuple(cursor.state()))
     }
 }
 

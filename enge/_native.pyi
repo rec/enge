@@ -781,10 +781,11 @@ class SampleTraversal:
         end_fade_seconds: float = 0,
         end_hold_release_time_constant_seconds: float | None = None,
         repeat_span_frames: int | None = None,
+        loop_exit_release_time_constant_seconds: float | None = None,
     ) -> None: ...
     def start_offset(self, alignment: int, variation: int) -> int: ...
     def with_source_window(
-        self, start_frame: int, end_frame: int
+        self, start_frame: int, end_frame: int, terminal_frame: int | None = None
     ) -> SampleTraversal: ...
     def initial_state(self, alignment: int, variation: int) -> SampleState: ...
     def active_prefix(
@@ -795,6 +796,9 @@ class SampleTraversal:
         maximum_step: float,
         requested: int,
     ) -> int: ...
+    def settle(
+        self, state: SampleState, frame: int, release_now: bool
+    ) -> SampleState: ...
 
 type SampleState = tuple[
     int,
