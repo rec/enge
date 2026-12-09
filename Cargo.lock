@@ -790,7 +790,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ufor"
 version = "0.1.0"
-source = "git+ssh://git@github.com/rec/ufor.git?rev=585853818109f47fa32db7c7c8c2a58907941100#585853818109f47fa32db7c7c8c2a58907941100"
+source = "git+ssh://git@github.com/rec/ufor.git?rev=3d80528a3f9775ec54581501bdf09b9994a2b4ef#3d80528a3f9775ec54581501bdf09b9994a2b4ef"
 dependencies = [
  "serde",
  "serde_json",
