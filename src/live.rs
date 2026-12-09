@@ -1940,6 +1940,7 @@ impl SampleRuntime {
                     .with_source_window(SourceWindow {
                         start_frame: start as i64,
                         end_frame: end as i64,
+                        terminal_frame: None,
                     })
                     .ok_or(NativeError::Message("Invalid live sample source window"))?;
             }

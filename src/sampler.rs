@@ -551,6 +551,7 @@ impl SampleTraversal {
             .with_source_window(SourceWindow {
                 start_frame,
                 end_frame,
+                terminal_frame: None,
             })
             .ok_or_else(|| PyValueError::new_err("Invalid captured sample source window"))?;
         Ok(Self {
