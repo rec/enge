@@ -258,3 +258,91 @@ def test_callback_loops_keep_separate_captured_onsets_for_held_voices(
     restored_live.advance_into({"sample": []}, [], end, rate, actual[end:])
     np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=0)
     check_audio(tmp_path / "callback-loop-captured-onsets.wav", actual, expected)
+
+
+def test_callback_loops_keep_separate_terminal_frames_for_held_voices(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    raw = sample_score(frames=1024).model_dump(mode="json")
+    raw["body"]["slices"][0]["loop"] = {
+        "start_frame": 128,
+        "end_frame": 512,
+        "mode": "through_release",
+        "direction": "forward",
+        "repeat_count": 1,
+    }
+    raw["body"]["settings"]["controls"] = {"end": {"default": 1}, "loop": {}}
+    raw["body"]["settings"]["envelope"] = {
+        "segments": [{"duration": "0 s", "to": 1}],
+        "release": [
+            {
+                "kind": "exponential_approach",
+                "asymptote": 0,
+                "time_constant": "1/20 s",
+                "threshold": 0.001,
+                "transition_to": 0,
+                "transition_seconds": "0 s",
+            }
+        ],
+    }
+    slot = raw["body"]["slots"][0]
+    slot["source_window"] = {
+        "offset_frames": 16,
+        "end_depths": {"end": -960},
+        "loop_policy": "capture_containing_loop",
+        "loop_exit_release_time_constant_seconds": 0.001,
+    }
+    slot["loop_point_controls"] = {
+        "start_depths": {"loop": 64},
+        "end_depths": {"loop": -256},
+    }
+    source = np.tile([0, 0.125], (1024, 1))
+    source[63] = (0.25, 0)
+    source[159] = (0, 0.5)
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw), {"asset": source}
+    )
+    events: list[PerformanceEvent] = [
+        onset(pitch=440).model_copy(update={"controls": {}}),
+        ControlChange(
+            tick=144, ordinal=0, scope="part", part="main", control="end", value=0.9
+        ),
+        onset(frame=160, trigger_id="second", pitch=440).model_copy(
+            update={"controls": {}}
+        ),
+        ControlChange(
+            tick=200, ordinal=0, scope="part", part="main", control="loop", value=1
+        ),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    initial = [a for a in actions if a.tick < 128]
+    changed = [a for a in actions if a.tick >= 128]
+    end = 256
+    outputs = {}
+    for backend in ("numpy", "native"):
+        sampler = sample_instrument.OfflineSampler(prepared, backend)
+        prefix = sampler.advance(initial, 0, 128, callback_end=128)
+        moved = sampler.advance(changed, 128, end, callback_end=end)
+        restored = sample_instrument.OfflineSampler(prepared, backend)
+        restored.restore(sampler.snapshot())
+        tail = restored.advance([], end, rate, callback_end=rate)
+        outputs[backend] = np.concatenate((prefix, moved, tail))
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    audio = np.empty((rate, 2))
+    engine.advance_into({"sample": initial}, [], 0, 128, audio[:128])
+    engine.advance_into({"sample": changed}, [], 128, end, audio[128:end])
+    restored_live = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    restored_live.restore(engine.snapshot())
+    restored_live.advance_into({"sample": []}, [], end, rate, audio[end:])
+    for actual in (*outputs.values(), audio):
+        np.testing.assert_allclose(actual, outputs["numpy"], rtol=0, atol=1e-14)
+        assert actual[239, 0] == 0
+        assert actual[240, 0] == pytest.approx(0.25)
+        assert actual[399, 1] - actual[399, 0] * 0.25 == pytest.approx(0.125)
+        assert actual[400, 1] - actual[400, 0] * 0.25 == pytest.approx(0.5)
+    check_audio(tmp_path / "callback-loop-terminal-frames.wav", audio, outputs["numpy"])

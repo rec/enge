@@ -571,7 +571,7 @@ class OfflineSampler:
             and slot.loop_point_controls is not None
         }
         self._callback_loop_samples: dict[
-            tuple[str, str, int, int], sampler.PreparedSample
+            tuple[str, str, int, int, int | None], sampler.PreparedSample
         ] = {}
         self._loop_control_names = {
             name
@@ -1730,7 +1730,13 @@ class OfflineSampler:
         part: str,
         sample: sampler.PreparedSample,
     ) -> sampler.PreparedSample:
-        key = (template, part, sample.slice.start_frame, sample.slice.end_frame)
+        key = (
+            template,
+            part,
+            sample.slice.start_frame,
+            sample.slice.end_frame,
+            sample.terminal_frame,
+        )
         if key not in self._callback_loop_samples:
             controls = self._callback_loop_controls[template]
             tracks = self._part_callback_tracks(part)
