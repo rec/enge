@@ -186,3 +186,75 @@ def test_native_live_note_uses_carried_and_late_ccs_for_its_own_part(
     assert actual[270, 0] == levels[3] + levels[10]
     np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=0)
     check_audio(tmp_path / "callback-loop-points-parts.wav", actual, expected)
+
+
+def test_callback_loops_keep_separate_captured_onsets_for_held_voices(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    raw = sample_score(frames=1024).model_dump(mode="json")
+    raw["body"]["slices"][0]["loop"] = {
+        "start_frame": 128,
+        "end_frame": 512,
+        "mode": "through_release",
+        "direction": "forward",
+    }
+    raw["body"]["settings"]["controls"] = {"offset": {}, "loop": {}}
+    slot = raw["body"]["slots"][0]
+    slot["source_window"] = {
+        "offset_frames": 16,
+        "offset_depths": {"offset": 64},
+        "loop_policy": "preserve_continuous",
+    }
+    slot["loop_point_controls"] = {
+        "start_depths": {"loop": -124},
+        "end_depths": {"loop": -256},
+    }
+    levels = (np.arange(1024, dtype=np.float64) + 1) / 2048
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw),
+        {"asset": np.column_stack((levels, np.zeros(1024)))},
+    )
+    events: list[PerformanceEvent] = [
+        onset(pitch=440).model_copy(update={"controls": {}}),
+        ControlChange(
+            tick=144, ordinal=0, scope="part", part="main", control="offset", value=1
+        ),
+        onset(frame=160, trigger_id="second", pitch=440).model_copy(
+            update={"controls": {}}
+        ),
+        ControlChange(
+            tick=200, ordinal=0, scope="part", part="main", control="loop", value=1
+        ),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    initial = [a for a in actions if a.tick < 128]
+    changed = [a for a in actions if a.tick >= 128]
+    end = 242
+    first = np.arange(rate) + 16
+    second = np.arange(rate - 160) + 80
+    mixed = levels[np.where(first < 256, first, 4 + (first - 256) % 252)]
+    mixed[160:] += levels[np.where(second < 256, second, 4 + (second - 256) % 252)]
+    expected = np.column_stack((mixed, mixed * 0.25))
+    for backend in ("numpy", "native"):
+        sampler = sample_instrument.OfflineSampler(prepared, backend)
+        prefix = sampler.advance(initial, 0, 128, callback_end=128)
+        moved = sampler.advance(changed, 128, end, callback_end=end)
+        restored = sample_instrument.OfflineSampler(prepared, backend)
+        restored.restore(sampler.snapshot())
+        tail = restored.advance([], end, rate, callback_end=rate)
+        actual = np.concatenate((prefix, moved, tail))
+        np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=0)
+    engine = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    actual = np.empty_like(expected)
+    engine.advance_into({"sample": initial}, [], 0, 128, actual[:128])
+    engine.advance_into({"sample": changed}, [], 128, end, actual[128:end])
+    restored_live = live.NativeLiveEngine(
+        {"sample": sample_instrument.PersistentSampler(prepared)}, rate
+    )
+    restored_live.restore(engine.snapshot())
+    restored_live.advance_into({"sample": []}, [], end, rate, actual[end:])
+    np.testing.assert_allclose(actual, expected, atol=1e-14, rtol=0)
+    check_audio(tmp_path / "callback-loop-captured-onsets.wav", actual, expected)
