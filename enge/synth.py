@@ -853,7 +853,8 @@ class ControlRenderer:
         self.control_interval = control_interval
         self.cached_span: tuple[int, int] | None = None
         self.cached_values: dict[
-            tuple[int, tuple[tuple[str, int], ...]], dict[tuple[str, str], np.ndarray]
+            tuple[int, tuple[tuple[str, int], ...], int | None],
+            dict[tuple[str, str], np.ndarray],
         ] = {}
         self.cached_lfos: dict[int, np.ndarray] = {}
         self.cached_controls: dict[tuple[int, str, Fraction], np.ndarray] = {}
@@ -929,7 +930,7 @@ class ControlRenderer:
             tuple[int, Callable[[str], dict[str, CallbackControl]]] | None
         ) = None
         self.callback_control_signal: (
-            Callable[[ControlBinding, str, int, int], np.ndarray] | None
+            Callable[[ControlBinding, ControlContext, int, int], np.ndarray] | None
         ) = None
         self.stage_envelopes = [
             {
@@ -1504,6 +1505,8 @@ class ControlRenderer:
         start: int,
         frames: int,
         defaults: dict[tuple[str, str], np.ndarray] | None = None,
+        *,
+        callback_rate_start: int | None = None,
     ) -> dict[tuple[str, str], np.ndarray]:
         """Resolve every declared target once, independently of its DSP consumer."""
         if frames == 0:
@@ -1515,10 +1518,11 @@ class ControlRenderer:
         if self.cached_span != span:
             self.clear_cache()
             self.cached_span = span
-        key = (id(settings), tuple(sorted(sources.items())))
+        key = (id(settings), tuple(sorted(sources.items())), callback_rate_start)
         if defaults is None and key in self.cached_values:
             return {n: v.copy() for n, v in self.cached_values[key].items()}
         signals: dict[str, np.ndarray] = {}
+        rate_signals: dict[str, np.ndarray] = {}
         for binding in settings.bindings:
             if isinstance(binding, processing.GeneratorBinding):
                 continue
@@ -1537,8 +1541,17 @@ class ControlRenderer:
                 if context.part is None or self.callback_control_signal is None:
                     raise EngineError("Missing callback-timed sampler control")
                 signals[binding.name] = self.callback_control_signal(
-                    binding, context.part, start, frames
+                    binding, context, start, frames
                 )
+                if (
+                    context.scope == "trigger"
+                    and binding.callback.key_pressure_group is None
+                    and callback_rate_start is not None
+                    and callback_rate_start != start
+                ):
+                    rate_signals[binding.name] = self.callback_control_signal(
+                        binding, context, callback_rate_start, frames
+                    )
                 continue
             source_key = (context_id, binding.control, binding.smoothing)
             if source_key not in self.cached_controls:
@@ -1565,6 +1578,14 @@ class ControlRenderer:
             if lfo is not None
             else {}
         )
+        if lfo is not None and rate_signals:
+            shifted = control.modulation_samples(
+                lfo,
+                signals | rate_signals,
+                frames,
+                prepared=self.native_modulation.get(id(lfo)),
+            )
+            lfo_values.update({k: v for k, v in shifted.items() if k[1] == "rate"})
         signals.update(self._graph_values(settings, sources, start, frames, lfo_values))
         audio = self.audio_modulation[id(settings)]
         output = control.modulation_samples(
