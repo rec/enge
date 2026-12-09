@@ -561,6 +561,18 @@ class OfflineSampler:
         self.envelope_controller_numbers = dict(envelope_controller_numbers or {})
         self.envelope_callback: EnvelopeCallback | None = None
         self._callback_tracks: dict[str, dict[str, CallbackControl]] = {}
+        self._callback_loop_controls = {
+            slot.name: slot.loop_point_controls
+            for slot in definition.document.body.slots
+            if isinstance(slot, instrument.SampleSlot)
+            and slot.loop_point_controls is not None
+        }
+        self._callback_loop_samples: dict[tuple[str, str], sampler.PreparedSample] = {}
+        loop_controls = {
+            name
+            for points in self._callback_loop_controls.values()
+            for name in points.start_depths.keys() | points.end_depths.keys()
+        }
         self._callback_depth_lanes = {
             key: index
             for index, key in enumerate(
@@ -636,6 +648,7 @@ class OfflineSampler:
                 for name in stage.duration_depths.keys() | stage.target_depths.keys()
             }
             | {key[0] for key in self._callback_depth_lanes}
+            | loop_controls
         )
         self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
         if backend == "native":
@@ -671,7 +684,8 @@ class OfflineSampler:
                 ("part", name, Fraction(0))
                 for names in self.stage_control_names.values()
                 for name in names
-            ],
+            ]
+            + [("part", name, Fraction(0)) for name in sorted(loop_controls)],
             allow_stopped_transport=True,
             envelope_controller_numbers=self.envelope_controller_numbers,
         )
@@ -698,7 +712,7 @@ class OfflineSampler:
             if callback is None:
                 if type(callback_end) is not int or callback_end < end:
                     raise synth.EngineError(
-                        "Callback envelope timing requires a complete callback"
+                        "Callback timing requires a complete callback"
                     )
                 if any(not start <= a.tick < callback_end for a in actions):
                     raise synth.EngineError(
@@ -735,7 +749,7 @@ class OfflineSampler:
                 )
             actions = [a for a in callback.actions if start <= a.tick < end]
         elif callback_end is not None:
-            raise synth.EngineError("Callback bounds require a callback-timed envelope")
+            raise synth.EngineError("Callback bounds require a callback-timed sampler")
         if self.envelope_callback is not None:
             if self._callback_depth_lanes and not self._callback_depth_samples:
                 self._prepare_callback_depths(self.envelope_callback)
@@ -763,6 +777,7 @@ class OfflineSampler:
         if self.envelope_callback is not None and end == self.envelope_callback.end:
             self.envelope_callback = None
             self._callback_tracks.clear()
+            self._callback_loop_samples.clear()
             self._callback_depth_states = self._callback_depth_next
             self._callback_depth_default = self._callback_depth_next_default
             self._callback_depth_next_default = []
@@ -936,6 +951,12 @@ class OfflineSampler:
             else:
                 sample = self.definition.samples[slot.name]
                 selection = renderer.definition.slice
+                if renderer.definition.callback_loop != (
+                    slot.name in self._callback_loop_controls
+                ):
+                    raise synth.EngineError(
+                        "Snapshot has incompatible callback loop timing"
+                    )
                 if (renderer.definition.terminal_frame is not None) != (
                     sample.loop_exit_release_time_constant_seconds is not None
                 ):
@@ -994,6 +1015,7 @@ class OfflineSampler:
         self.controls.audio_lfos = audio_lfos
         self.envelope_callback = snapshot.envelope_callback
         self._callback_tracks.clear()
+        self._callback_loop_samples.clear()
         self._callback_depth_states = snapshot.callback_depth_states
         self._callback_depth_default = snapshot.callback_depth_default
         self._key_pressures = snapshot.key_pressures
@@ -1268,7 +1290,12 @@ class OfflineSampler:
             slot,
             sample,
             sampler.PreparedSampleVoice.model_validate(
-                voice | {"slice": selection, "terminal_frame": terminal_frame}
+                voice
+                | {
+                    "slice": selection,
+                    "terminal_frame": terminal_frame,
+                    "callback_loop": slot.name in self._callback_loop_controls,
+                }
             ),
         )
 
@@ -1307,6 +1334,8 @@ class OfflineSampler:
             sample = self._window_samples.get(
                 voice.voice_id, self.definition.samples.get(voice.template)
             )
+            if sample is not None and voice.template in self._callback_loop_controls:
+                sample = self._callback_loop_sample(voice.template, voice.part, sample)
             pitch_ratio = renderer.definition.pitch_ratio
             maximum_step = 0.0
             if sample is not None and self.backend == "native":
@@ -1688,6 +1717,28 @@ class OfflineSampler:
         lane = self._callback_depth_lanes[control.callback_control_key(binding)]
         return self._callback_depth_samples[part][lane][offset : offset + frames]
 
+    def _callback_loop_sample(
+        self,
+        template: str,
+        part: str,
+        sample: sampler.PreparedSample,
+    ) -> sampler.PreparedSample:
+        key = (template, part)
+        if key not in self._callback_loop_samples:
+            controls = self._callback_loop_controls[template]
+            tracks = self._part_callback_tracks(part)
+            values = {}
+            for name in controls.start_depths.keys() | controls.end_depths.keys():
+                track = tracks[name]
+                values[name] = track.events[-1][1] if track.events else track.initial
+            points = controls.resolve(
+                sample.slice, sample.playback.direction, len(sample.samples), values
+            )
+            self._callback_loop_samples[key] = sample.for_callback_loop(
+                points, self.backend
+            )
+        return self._callback_loop_samples[key]
+
     def _part_callback_tracks(self, part: str) -> dict[str, CallbackControl]:
         if part in self._callback_tracks:
             return self._callback_tracks[part]
@@ -1872,6 +1923,10 @@ class PersistentSampler(OfflineSampler):
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
+        if self._callback_loop_controls:
+            raise synth.EngineError(
+                "Native live playback does not support callback loop points"
+            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")

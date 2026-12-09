@@ -16,6 +16,7 @@ from ufor.envelfo import EnvelopeState
 from ufor.instrument_trace import EnvelfoObservation
 from ufor.oscillator import Oscillator, Waveform
 from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackMode
+from ufor.samples.loop_points import ResolvedLoopPoints
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
 from ufor.samples.source import BandLimitedSource, GeneratedSource, SineSource
@@ -50,6 +51,42 @@ class PreparedSample(Model, frozen=True):
         default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
     )
     terminal_frame: int | None = Field(default=None, ge=0, strict=True)
+    loop_points: ResolvedLoopPoints | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
+    @cached_property
+    def playback_slice(self) -> Slice:
+        selection = self.slice
+        if (points := self.loop_points) is None:
+            return selection
+        assert selection.loop is not None
+        loop = selection.loop.model_copy(
+            update={
+                "start_frame": points.start_frame,
+                "end_frame": points.end_frame,
+                "crossfade_frames": points.pre_entry_fade_frames,
+                "crossfade_mode": LoopCrossfadeMode.pre_entry,
+            }
+        )
+        if self.playback.direction == Direction.backward:
+            return selection.model_copy(
+                update={"end_frame": len(self.samples), "loop": loop}
+            )
+        return selection.model_copy(update={"start_frame": 0, "loop": loop})
+
+    def for_callback_loop(
+        self, points: ResolvedLoopPoints, backend: Literal["numpy", "native"]
+    ) -> Self:
+        view = self.model_copy(update={"loop_points": points})
+        view.__dict__.pop("playback_slice", None)
+        if backend == "native":
+            view.__dict__["native_traversal"] = self.native_traversal.with_loop_points(
+                points.start_frame,
+                points.end_frame,
+                points.pre_entry_fade_frames,
+            )
+        return view
 
     @property
     def terminal_release_time_constant_seconds(self) -> float | None:
@@ -124,6 +161,7 @@ class PreparedSample(Model, frozen=True):
             update={"slice": selection, "terminal_frame": terminal_frame}
         )
         result.__dict__.pop("native_traversal", None)
+        result.__dict__.pop("playback_slice", None)
         if native_traversal is not None:
             result.__dict__["native_traversal"] = native_traversal
         return result
@@ -345,6 +383,7 @@ class PreparedSampleVoice(_PreparedSamplerVoice, frozen=True):
 
     slice: Slice
     terminal_frame: int | None = Field(default=None, ge=0, strict=True)
+    callback_loop: bool = Field(default=False, exclude_if=lambda v: not v)
 
 
 class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
@@ -597,6 +636,7 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         exhausted = source.exhaustion_frame is not None or (
             source.plays_remaining == 0
             and self.definition.terminal_frame is None
+            and not self.definition.callback_loop
             and not looping
             and not source.overlap
             and not self.definition.slice.start_frame
@@ -987,7 +1027,8 @@ def pitch_steps(
 class _Cursor:
     def __init__(self, definition: PreparedSample, state: SampleState) -> None:
         self.definition = definition
-        loop = definition.slice.loop
+        self.selection = definition.playback_slice
+        loop = self.selection.loop
         self.overlap_width = 0
         self.pre_entry_width = 0
         if loop is not None:
@@ -1040,7 +1081,7 @@ class _Cursor:
     def remaining(self) -> float | None:
         if self.terminal_at is not None:
             return None
-        selection = self.definition.slice
+        selection = self.selection
         length = selection.end_frame - selection.start_frame
         if (span := self.definition.repeat_span_frames) is not None:
             final_distance = length if self.end_hold_entry is None else length - 2
@@ -1148,7 +1189,7 @@ class _Cursor:
 
     def release(self) -> None:
         self.released = True
-        loop = self.definition.slice.loop
+        loop = self.selection.loop
         if loop is not None and loop.mode == LoopMode.until_release:
             self.looping = False
 
@@ -1170,7 +1211,7 @@ class _Cursor:
             self.position = self.error = 0
             self.terminal_at = frame
             return
-        selection = self.definition.slice
+        selection = self.selection
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror
         if loop is not None:
@@ -1205,6 +1246,22 @@ class _Cursor:
                         )
                         and self.take_repeat()
                     )
+                elif self.definition.loop_points is not None:
+                    excess = (
+                        self.index - loop.end_frame
+                        if self.direction == 1
+                        else loop.start_frame - 1 - self.index
+                    )
+                    if excess >= 0:
+                        length = loop.end_frame - loop.start_frame
+                        wraps = excess // length + 1
+                        allowed = wraps
+                        if self.repeats_remaining is not None:
+                            allowed = min(wraps, self.repeats_remaining)
+                            self.repeats_remaining -= allowed
+                            if allowed < wraps:
+                                self.looping = False
+                        self.index -= self.direction * allowed * length
                 elif (
                     self.direction == 1
                     and self.index == loop.end_frame
@@ -1248,7 +1305,7 @@ class _Cursor:
 
     def read(self) -> np.ndarray:
         audio = self.definition.samples
-        loop = self.definition.slice.loop
+        loop = self.selection.loop
         if not self.overlap:
             return audio[self.index]
         assert loop is not None
@@ -1282,7 +1339,7 @@ class _Cursor:
         width = self.pre_entry_width
         if not width or not self.looping or self.repeats_remaining == 0:
             return None
-        selection = self.definition.slice
+        selection = self.selection
         loop = selection.loop
         assert loop is not None
         if not loop.start_frame <= self.index < loop.end_frame:
@@ -1373,7 +1430,7 @@ class _Cursor:
             return (
                 self.index if self.direction * (entry - self.index) < 0 else entry
             ), 0
-        selection = self.definition.slice
+        selection = self.selection
         loop = selection.loop
         mirror = self.definition.playback.direction == Direction.mirror
         if loop is not None and (self.looping or self.overlap):

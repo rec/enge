@@ -20,7 +20,7 @@ use ufor::samples::playback::{Mapping, ResolvedSlotPlayback, onset_gain};
 use ufor::samples::regions::{self, Tail};
 use ufor::samples::slots::PreparedSlots;
 use ufor::samples::trace;
-use ufor::samples::window::SourceWindow;
+use ufor::samples::{loop_points::ResolvedLoopPoints, window::SourceWindow};
 use ufor::score::Score;
 
 #[pyfunction]
@@ -587,6 +587,23 @@ impl SampleTraversal {
             .offset_start(self.start_offset(alignment, variation)?, 0)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(state_tuple(cursor.state()))
+    }
+
+    fn with_loop_points(&self, start_frame: i64, end_frame: i64, fade: i64) -> PyResult<Self> {
+        let mut cursor = self.cursor;
+        cursor
+            .update_loop_points(ResolvedLoopPoints {
+                start_frame,
+                end_frame,
+                pre_entry_fade_frames: fade,
+            })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self {
+            buffer: self.buffer.clone(),
+            cursor,
+            end_hold_release_time_constant_seconds: self.end_hold_release_time_constant_seconds,
+            repeat_span_frames: self.repeat_span_frames,
+        })
     }
 
     fn active_prefix(

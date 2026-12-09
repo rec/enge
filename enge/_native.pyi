@@ -788,6 +788,9 @@ class SampleTraversal:
         self, start_frame: int, end_frame: int, terminal_frame: int | None = None
     ) -> SampleTraversal: ...
     def initial_state(self, alignment: int, variation: int) -> SampleState: ...
+    def with_loop_points(
+        self, start_frame: int, end_frame: int, fade: int
+    ) -> SampleTraversal: ...
     def active_prefix(
         self,
         state: SampleState,

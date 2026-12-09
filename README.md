@@ -170,6 +170,12 @@ the smoother state and enough information to rebuild the remainder of an
 in-progress callback. Native live takes the same complete action batches and
 preserves the smoother at callback boundaries.
 
+File slots with `loop_point_controls` also use complete action batches
+and `callback_end` in both offline backends. They resolve loop bounds and
+the pre-entry fade from the last queued value of each part control in
+the callback. Split renders and snapshots retain that geometry for the
+rest of the callback. Native live support for these controls is pending.
+
 For incremental preparation, call
 `sample_instrument.prepare_trace_window(prepared, events, seed, start, end)`
 with that window's events. It returns actions and a JSON continuation at the
