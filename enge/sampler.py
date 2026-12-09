@@ -75,8 +75,14 @@ class PreparedSample(Model, frozen=True):
         if (
             selection.name != self.slice.name
             or selection.asset != self.slice.asset
-            or selection.loop is not None
-            or self.slice.loop is not None
+            or selection.loop != self.slice.loop
+            or (
+                selection.loop is not None
+                and (
+                    selection.start_frame > selection.loop.start_frame
+                    or selection.end_frame < selection.loop.end_frame
+                )
+            )
             or not self.slice.start_frame
             <= selection.start_frame
             < selection.end_frame
