@@ -26,6 +26,7 @@ use ufor::modulation::math::Mapping;
 use ufor::oscillator::{advance_phase, sample_at_angle};
 use ufor::samples::crossfade::weight_at_position;
 use ufor::samples::cursor::Cursor;
+use ufor::samples::loop_points::ResolvedLoopPoints;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
@@ -1943,6 +1944,29 @@ impl SampleRuntime {
                         terminal_frame: (terminal != 0.0).then_some(terminal as i64 - 1),
                     })
                     .ok_or(NativeError::Message("Invalid live sample source window"))?;
+            }
+            19 => {
+                let SampleSignal::File(file) = &mut self.signal else {
+                    return Err(NativeError::Message(
+                        "Generated sources do not use callback loop points",
+                    ));
+                };
+                let [start, end, fade] = [action[3], action[4], action[5]];
+                if ![start, end, fade]
+                    .iter()
+                    .all(|v| (0.0..=9007199254740992.0).contains(v) && v.fract() == 0.0)
+                {
+                    return Err(NativeError::Message("Invalid live sample loop points"));
+                }
+                if self.active[voice] {
+                    file.cursors[voice]
+                        .update_loop_points(ResolvedLoopPoints {
+                            start_frame: start as i64,
+                            end_frame: end as i64,
+                            pre_entry_fade_frames: fade as i64,
+                        })
+                        .map_err(|_| NativeError::Message("Invalid live sample loop points"))?;
+                }
             }
             1 | 17 => {
                 let time_constant = (kind == 17).then_some(action[3]);

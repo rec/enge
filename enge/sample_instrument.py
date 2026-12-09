@@ -154,6 +154,9 @@ class PersistentSamplerSnapshot(Model, frozen=True):
     native_voices: dict[str, "NativeSampleVoice"]
     context_capacity: int
     native_contexts: list["NativeSampleContext"]
+    native_loop_values: dict[str, dict[str, float]] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
 
 
 class NativeSampleContext(Model, frozen=True):
@@ -568,7 +571,7 @@ class OfflineSampler:
             and slot.loop_point_controls is not None
         }
         self._callback_loop_samples: dict[tuple[str, str], sampler.PreparedSample] = {}
-        loop_controls = {
+        self._loop_control_names = {
             name
             for points in self._callback_loop_controls.values()
             for name in points.start_depths.keys() | points.end_depths.keys()
@@ -648,7 +651,7 @@ class OfflineSampler:
                 for name in stage.duration_depths.keys() | stage.target_depths.keys()
             }
             | {key[0] for key in self._callback_depth_lanes}
-            | loop_controls
+            | self._loop_control_names
         )
         self.native_equalizers: dict[str, _native.PreparedSampleEqualizer] = {}
         if backend == "native":
@@ -685,7 +688,9 @@ class OfflineSampler:
                 for names in self.stage_control_names.values()
                 for name in names
             ]
-            + [("part", name, Fraction(0)) for name in sorted(loop_controls)],
+            + [
+                ("part", name, Fraction(0)) for name in sorted(self._loop_control_names)
+            ],
             allow_stopped_transport=True,
             envelope_controller_numbers=self.envelope_controller_numbers,
         )
@@ -1858,6 +1863,8 @@ class PersistentSampler(OfflineSampler):
         self.native_controls: dict[int, NativeSampleControls] = {}
         self.native_generators: dict[int, NativeSampleGenerators] = {}
         self.native_contexts: list[NativeSampleContext] = []
+        self._native_loop_values: dict[str, dict[str, float]] = {}
+        self._pending_native_loop_values: dict[str, dict[str, float]] = {}
         self._native_bus_owner = False
 
     def advance(
@@ -1903,6 +1910,9 @@ class PersistentSampler(OfflineSampler):
             native_voices=self.native_voices.copy(),
             context_capacity=self.context_capacity,
             native_contexts=self.native_contexts.copy(),
+            native_loop_values={
+                p: v.copy() for p, v in self._native_loop_values.items()
+            },
         )
 
     def restore(  # ty: ignore[invalid-method-override]
@@ -1917,16 +1927,16 @@ class PersistentSampler(OfflineSampler):
         super().restore(snapshot.state)
         self.native_voices = snapshot.native_voices.copy()
         self.native_contexts = snapshot.native_contexts.copy()
+        self._native_loop_values = {
+            p: v.copy() for p, v in snapshot.native_loop_values.items()
+        }
+        self._pending_native_loop_values = {}
 
     def add_to_native_live(
         self, runtime: object, batch_capacity: int, maximum_block_frames: int
     ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
-        if self._callback_loop_controls:
-            raise synth.EngineError(
-                "Native live playback does not support callback loop points"
-            )
         authored_buses = self.definition.document.body.effect_buses
         if authored_buses and (self.frame or self._native_bus_owner):
             raise synth.EngineError("Live sampler effect buses require a fresh sampler")
@@ -2442,6 +2452,54 @@ class PersistentSampler(OfflineSampler):
         encoded: dict[int, list[list[float]]] = {
             source: [] for source in self.native_sources.values()
         }
+        # A late controller event also changes the loop geometry for earlier frames.
+        loop_values = {p: v.copy() for p, v in self._native_loop_values.items()}
+        declarations = self.common_settings.controls
+        if self._loop_control_names:
+            for action in ordered:
+                if (
+                    isinstance(action, instrument_trace.ControlObservation)
+                    and action.scope == "part"
+                    and action.control in self._loop_control_names
+                ):
+                    assert action.part is not None
+                    declarations[action.control].validate_value(action.value)
+                    loop_values.setdefault(action.part, {})[action.control] = (
+                        action.value
+                    )
+        loop_templates = {
+            self.native_sources[name]: name for name in self._callback_loop_controls
+        }
+        loop_points: dict[tuple[str, str], tuple[int, int, int]] = {}
+
+        def append_loop_points(source: int, voice: int, part: str, offset: int) -> None:
+            if (template := loop_templates.get(source)) is None:
+                return
+            key = (template, part)
+            if key not in loop_points:
+                controls = self._callback_loop_controls[template]
+                carried = loop_values.get(part, {})
+                sample = self.definition.samples[template]
+                points = controls.resolve(
+                    sample.slice,
+                    sample.playback.direction,
+                    len(sample.samples),
+                    {
+                        n: carried.get(n, declarations[n].default)
+                        for n in controls.start_depths.keys()
+                        | controls.end_depths.keys()
+                    },
+                )
+                loop_points[key] = (
+                    points.start_frame,
+                    points.end_frame,
+                    points.pre_entry_fade_frames,
+                )
+            encoded[source].append([offset, 19, voice, *loop_points[key]])
+
+        for voice in self.native_voices.values():
+            if loop_values.get(voice.part) != self._native_loop_values.get(voice.part):
+                append_loop_points(voice.source, voice.slot, voice.part, 0)
         pressures = (
             self._prepare_callback_pressure(
                 ordered, end, self._native_pressure_voices()
@@ -2751,6 +2809,7 @@ class PersistentSampler(OfflineSampler):
                             else window.terminal_frame + 1,
                         ]
                     )
+                append_loop_points(source, voice, action.part, offset)
                 scopes = set(self.native_controls[source].scopes)
                 if source in self.native_generators:
                     scopes.update(self.native_generators[source].scopes)
@@ -2854,6 +2913,7 @@ class PersistentSampler(OfflineSampler):
             self._encode_callback_pressure(pressures, encoded)
         if any(len(r) > self.action_capacity for r in encoded.values()):
             raise synth.EngineError("Persistent sampler action capacity exceeded")
+        self._pending_native_loop_values = loop_values
         return {
             source: np.asarray(rows, dtype=np.float64).reshape(-1, 6)
             for source, rows in encoded.items()
@@ -2903,6 +2963,8 @@ class PersistentSampler(OfflineSampler):
             for name, voice in self.native_voices.items()
             if active[voice.source][voice.slot]
         }
+        self._native_loop_values = self._pending_native_loop_values
+        self._pending_native_loop_values = {}
         self.frame = end
 
     def _native_context(
