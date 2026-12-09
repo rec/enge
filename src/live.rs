@@ -7,7 +7,7 @@ use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
 use crate::queue::{ActionBatch, BATCH_ACTIONS};
 use crate::runtime::controls::{
-    CallbackControlInput, CallbackFrame, ControlBank, control_definitions,
+    CallbackControlInput, CallbackFrame, ControlBank, KEY_PRESSURE_ACTION, control_definitions,
 };
 use crate::runtime::generators::GeneratorBank;
 use crate::runtime::preparation;
@@ -1497,7 +1497,12 @@ impl SampleRuntime {
         Ok(())
     }
 
-    fn observe_audio_lfos(&mut self, voice: usize, frame: usize) -> NativeResult<()> {
+    fn observe_audio_lfos(
+        &mut self,
+        voice: usize,
+        frame: usize,
+        offset: usize,
+    ) -> NativeResult<()> {
         let Some(generators) = &self.generators else {
             return Ok(());
         };
@@ -1507,7 +1512,14 @@ impl SampleRuntime {
             };
             let (rate, depth) = (lfo.rate, lfo.depth);
             let rate = match rate.0 {
-                Some(parameter) => self.parameter(voice, parameter, frame)?,
+                Some(parameter) => {
+                    let rate_offset = offset.min(self.ages[voice]);
+                    self.controls
+                        .set_key_pressure_rate_offset(Some(rate_offset));
+                    let value = self.parameter(voice, parameter, frame);
+                    self.controls.set_key_pressure_rate_offset(None);
+                    value?
+                }
                 None => rate.1,
             };
             let depth = match depth.0 {
@@ -1638,7 +1650,7 @@ impl SampleRuntime {
                     self.active[voice] = false;
                     continue;
                 }
-                self.observe_audio_lfos(voice, frame)?;
+                self.observe_audio_lfos(voice, frame, offset)?;
                 self.observe_route_depths(voice, frame)?;
                 let mut level =
                     value * self.parameter(voice, 0, frame)? * self.parameter(voice, 2, frame)?;
@@ -1837,6 +1849,10 @@ impl SampleRuntime {
 
     fn apply_action(&mut self, action: &[f64], frame: usize) -> NativeResult<()> {
         let kind = action[1] as usize;
+        if action[1] == KEY_PRESSURE_ACTION as f64 {
+            // These events were consumed when preparing the full callback.
+            return Ok(());
+        }
         if (7..=11).contains(&kind) {
             let mut control_action = [0.0; 6];
             control_action.copy_from_slice(action);

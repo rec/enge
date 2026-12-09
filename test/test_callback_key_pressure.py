@@ -9,12 +9,12 @@ from test_synth import check_audio
 from ufor.events import KeyPressure, PerformanceEvent, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import sample_instrument
+from enge import live, sample_instrument
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native"])
+@pytest.mark.parametrize("backend", ["numpy", "native", "live"])
 def test_callback_pressure_uses_its_own_key_and_the_lfo_rate_onset_offset(
-    backend: Literal["numpy", "native"],
+    backend: Literal["numpy", "native", "live"],
     tmp_path: Path,
 ) -> None:
     rate = 48000
@@ -126,12 +126,25 @@ def test_callback_pressure_uses_its_own_key_and_the_lfo_rate_onset_offset(
         KeyPressure(tick=1700, ordinal=0, part="main", key=61, value=0),
     ]
     actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
-    renderer = sample_instrument.OfflineSampler(prepared, backend)
+    if backend != "live":
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+    else:
+        engine = live.NativeLiveEngine(
+            {"sample": sample_instrument.PersistentSampler(prepared)}, 256
+        )
     actual = np.zeros((rate, 2))
     for start in range(0, rate, 256):
         end = min(start + 256, rate)
         batch = [a for a in actions if start <= a.tick < end]
-        if start == 768:
+        if backend == "live":
+            saved_live = engine.snapshot() if start == 768 else None
+            engine.advance_into({"sample": batch}, [], start, end, actual[start:end])
+            if saved_live is not None:
+                replay = np.empty_like(actual[start:end])
+                engine.restore(saved_live)
+                engine.advance_into({"sample": batch}, [], start, end, replay)
+                np.testing.assert_array_equal(replay, actual[start:end])
+        elif start == 768:
             actual[start:1000] = renderer.advance(batch, start, 1000, callback_end=end)
             saved = sample_instrument.SamplerSnapshot.model_validate_json(
                 renderer.snapshot().model_dump_json()

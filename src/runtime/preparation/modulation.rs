@@ -392,8 +392,10 @@ pub(crate) fn prepare_modulation(
                     SourceScope::Voice => return Err(invalid("Control cannot have voice scope")),
                 };
                 let smoothing = if let Some(response) = callback {
-                    if control.polarity() != Polarity::Unipolar || scope_index != 1 {
-                        return Err(invalid("Callback depth requires a unipolar part control"));
+                    if control.polarity() != Polarity::Unipolar || !matches!(scope_index, 1 | 2) {
+                        return Err(invalid(
+                            "Callback depth requires a unipolar part or key control",
+                        ));
                     }
                     let duration = binding.smoothing();
                     prepared.callback_controls.push((

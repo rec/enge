@@ -5,8 +5,8 @@ use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use ufor::samples::controls::{FrameRamp, FrameSmoothing};
 
 mod callback;
-pub(crate) use callback::CallbackControlInput;
 use callback::CallbackControls;
+pub(crate) use callback::{CallbackControlInput, KEY_PRESSURE_ACTION};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct ControlDefinition {
@@ -75,10 +75,14 @@ impl ControlBank {
         if let Some(callback) = self
             .callback_depths
             .as_ref()
-            .filter(|_| definition.scope == 1)
+            .filter(|_| matches!(definition.scope, 1 | 2))
         {
-            let context = self.voice_part_contexts[voice];
-            self.context_kind(context, 1)?;
+            let context = if definition.scope == 1 {
+                self.voice_part_contexts[voice]
+            } else {
+                self.voice_trigger_contexts[voice]
+            };
+            self.context_kind(context, definition.scope)?;
             if let Some(value) = callback.value(context, source) {
                 return Ok(value);
             }
@@ -121,6 +125,12 @@ impl ControlBank {
             (None, None) => true,
             (Some(a), Some(b)) => a.same_definition(b),
             _ => false,
+        }
+    }
+
+    pub(crate) fn set_key_pressure_rate_offset(&mut self, offset: Option<usize>) {
+        if let Some(callback) = &mut self.callback_depths {
+            callback.set_key_pressure_rate_offset(offset);
         }
     }
 

@@ -2,6 +2,8 @@ use crate::control::callback::{CallbackControlState, fill_callback_control, map_
 use crate::error::{NativeError, NativeResult};
 use ufor::samples::controls::FrameRamp;
 
+pub(crate) const KEY_PRESSURE_ACTION: usize = 20;
+
 pub(crate) type CallbackControlInput = (
     usize,
     String,
@@ -21,6 +23,7 @@ struct Lane {
     smooth_frames: usize,
     initial: Option<f32>,
     key_pressure_group: Option<String>,
+    scope: usize,
 }
 
 #[derive(Clone)]
@@ -33,6 +36,7 @@ pub(super) struct CallbackControls {
     samples: Vec<f64>,
     maximum_frames: usize,
     offset: usize,
+    key_pressure_rate_offset: Option<usize>,
 }
 
 impl CallbackControls {
@@ -49,7 +53,7 @@ impl CallbackControls {
         for (source, control, points, step, smoothing, initial, key_pressure_group) in inputs {
             let d = definitions.get(source).ok_or(invalid)?;
             if routes[source].is_some()
-                || d.scope != 1
+                || !matches!(d.scope, 1 | 2)
                 || d.minimum != 0.0
                 || d.maximum != 1.0
                 || !(2..=128).contains(&points.len())
@@ -60,6 +64,12 @@ impl CallbackControls {
                 || !smoothing.is_finite()
                 || smoothing < 0.0
                 || initial.is_some_and(|v| !v.is_finite() || v.abs() > f32::MAX / 4.0)
+                || (d.scope == 2
+                    && (points != [0.0, 1.0]
+                        || step != 0.0
+                        || smoothing != 0.0
+                        || initial.is_some()
+                        || key_pressure_group.is_some()))
             {
                 return Err(invalid);
             }
@@ -73,6 +83,7 @@ impl CallbackControls {
                         && l.smooth_frames == smooth_frames
                         && l.initial == initial
                         && l.key_pressure_group == key_pressure_group
+                        && l.scope == d.scope
                 })
                 .unwrap_or_else(|| {
                     lanes.push(Lane {
@@ -83,6 +94,7 @@ impl CallbackControls {
                         smooth_frames,
                         initial,
                         key_pressure_group,
+                        scope: d.scope,
                     });
                     lanes.len() - 1
                 });
@@ -112,6 +124,7 @@ impl CallbackControls {
             samples,
             maximum_frames,
             offset: 0,
+            key_pressure_rate_offset: None,
         })
     }
 
@@ -135,27 +148,45 @@ impl CallbackControls {
             ));
         }
         self.offset = 0;
+        self.key_pressure_rate_offset = None;
         for (context, &kind) in contexts.iter().enumerate() {
-            let new_part = kind == 0
-                && actions
+            let pending = if kind == 0 {
+                actions
                     .chunks_exact(6)
-                    .any(|a| a[1] == 9.0 && a[2] == context as f64 && a[3] == 1.0);
-            if kind != 1 && !new_part {
+                    .find(|a| a[1] == 9.0 && a[2] == context as f64)
+                    .map_or(0, |a| a[3] as usize)
+            } else {
+                kind
+            };
+            if pending == 0 {
                 continue;
             }
             for (index, lane) in self.lanes.iter().enumerate() {
+                if lane.scope != pending {
+                    continue;
+                }
                 let d = &definitions[lane.source];
-                let initial = if new_part {
+                let per_key = lane.scope == 2;
+                let initial = if kind == 0 || per_key {
                     d.default
                 } else {
                     held[context * definitions.len() + lane.source].value(d.smoothing)
                 } as f32;
+                let event_kind = if per_key {
+                    KEY_PRESSURE_ACTION as f64
+                } else {
+                    7.0
+                };
                 let events = actions.chunks_exact(6).filter_map(|a| {
-                    (a[1] == 7.0 && a[2] == lane.source as f64 && a[4] == context as f64)
+                    (a[1] == event_kind && a[2] == lane.source as f64 && a[4] == context as f64)
                         .then(|| (a[0] as usize, a[3] as f32))
                 });
                 let slot = context * self.lanes.len() + index;
-                let mut state = self.states[slot].unwrap_or(self.default_states[index]);
+                let mut state = if per_key {
+                    self.default_states[index]
+                } else {
+                    self.states[slot].unwrap_or(self.default_states[index])
+                };
                 let start = slot * self.maximum_frames;
                 fill_callback_control(
                     &lane.points,
@@ -185,7 +216,16 @@ impl CallbackControls {
 
     pub(super) fn value(&self, context: usize, source: usize) -> Option<f64> {
         let lane = self.routes[source]?;
-        Some(self.samples[(context * self.lanes.len() + lane) * self.maximum_frames + self.offset])
+        let offset = if self.lanes[lane].scope == 2 {
+            self.key_pressure_rate_offset.unwrap_or(self.offset)
+        } else {
+            self.offset
+        };
+        Some(self.samples[(context * self.lanes.len() + lane) * self.maximum_frames + offset])
+    }
+
+    pub(super) fn set_key_pressure_rate_offset(&mut self, offset: Option<usize>) {
+        self.key_pressure_rate_offset = offset;
     }
 
     pub(super) fn advance(&mut self) {
