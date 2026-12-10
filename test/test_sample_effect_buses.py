@@ -9,30 +9,30 @@ from test_synth import check_audio
 from ufor import audio_effects, instrument_trace
 from ufor.events import PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
-from ufor.samples.processing import FilterResponse, ResonantFilter
+from ufor.samples.processing import EqualizerBand, FilterResponse, ResonantFilter
 
 from enge import effects, live, sample_instrument
 from enge.synth import EngineError
 
 
 @pytest.mark.parametrize(
-    ("gain_db", "generated", "matrix", "filter_bus"),
+    ("gain_db", "generated", "processor_kind"),
     [
-        (0.0, False, False, False),
-        (-6.0, False, False, False),
-        (-6.0, True, False, False),
-        (0.0, False, True, False),
-        (0.0, False, False, True),
+        (0.0, False, "gain"),
+        (-6.0, False, "gain"),
+        (-6.0, True, "gain"),
+        (0.0, False, "matrix"),
+        (0.0, False, "filter"),
+        (0.0, False, "equalizer"),
     ],
-    ids=["identity", "gain", "generated-shaped", "matrix", "filter"],
+    ids=["identity", "gain", "generated-shaped", "matrix", "filter", "equalizer"],
 )
 def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     backend: Literal["numpy", "native"],
     tmp_path: Path,
     gain_db: float,
     generated: bool,
-    matrix: bool,
-    filter_bus: bool,
+    processor_kind: Literal["gain", "matrix", "filter", "equalizer"],
 ) -> None:
     rate = 48000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -85,10 +85,10 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
             output_channels=["left", "right"],
             coefficients=[[0.25, 0.125], [0.5, 0.75]],
         )
-        if matrix
+        if processor_kind == "matrix"
         else audio_effects.Gain(name="gain", gain_db=gain_db)
     )
-    if filter_bus:
+    if processor_kind == "filter":
         trim = audio_effects.Filter(
             name="filter",
             filters=[
@@ -98,6 +98,19 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
                     cutoff_hz=rate / 4,
                     q=0.5,
                 )
+            ],
+        )
+    if processor_kind == "equalizer":
+        trim = audio_effects.Equalizer(
+            name="equalizer",
+            bands=[
+                EqualizerBand(
+                    name=f"band-{i}",
+                    frequency_hz=rate / 4,
+                    gain_db=level,
+                    resonance=0.5 * 10 ** (-level / 40),
+                )
+                for i, level in enumerate((6, -3))
             ],
         )
     raw["body"]["effect_buses"] = [
@@ -148,16 +161,22 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         age = np.arange(64)
         level = np.interp(age, [0, 8, 16], [0, 0.25, 1])
         second = level * np.cos(2 * pi * age * 440 / rate)
-    trim_level = 0.5 * (0.25 if matrix else 10 ** (gain_db / 20))
+    trim_level = 0.5 * (0.25 if processor_kind == "matrix" else 10 ** (gain_db / 20))
     expected[:file_frames, 3] += 0.25 * trim_level * 0.5
     expected[4 : 4 + len(second), 3] += second * trim_level * 0.25
-    if matrix:
+    if processor_kind == "matrix":
         expected[:file_frames, 2] += 0.25 * 0.5 * 0.5 * 0.5
         expected[4 : 4 + len(second), 2] += second * 0.5 * 0.5 * 0.25
-    if filter_bus:
+    if processor_kind == "filter":
         # A lowpass at one quarter of the sample rate with Q=1/2 has
         # denominator [1, 0, 0] and numerator [1/4, 1/2, 1/4].
         expected[:, 3] = np.convolve(expected[:, 3], [0.25, 0.5, 0.25])[:rate]
+    if processor_kind == "equalizer":
+        # With this Q and center frequency, each band's denominator is unity.
+        for level in (6, -3):
+            gain = 10 ** (level / 20)
+            kernel = [(1 + gain) / 2, 0, (1 - gain) / 2]
+            expected[:, 3] = np.convolve(expected[:, 3], kernel)[:rate]
     for frame in range(48, rate, 48):
         decay = 0.5 ** (frame // 48 - 1)
         expected[frame : frame + file_frames, 0] += 0.25 * decay * 0.75

@@ -225,6 +225,7 @@ class PreparedEffects(BaseModel, frozen=True):
     tempo_map: TempoMap | None = None
     audio: dict[str, np.ndarray] = Field(default_factory=dict)
     audio_digests: dict[str, str] = Field(default_factory=dict)
+    equalizer: dict[str, list[processing.BiquadCoefficients]] = Field(exclude=True)
 
     @cached_property
     def parameter_slots(self) -> dict[str, dict[str, int]]:
@@ -869,6 +870,10 @@ class OfflineEffects:
             )
         elif isinstance(action, audio_effects.ParameterAction):
             state = self._processors[action.processor]
+            if action.parameter not in state.parameters and isinstance(
+                _processor(graph, action.processor), audio_effects.Equalizer
+            ):
+                raise ValueError("Equalizer bands require static parameters")
             current = state.parameters[action.parameter]
             state.parameters[action.parameter] = ParameterRamp(
                 at=action.tick,
@@ -1433,30 +1438,37 @@ class OfflineEffects:
                 and all(abs(v) < processor.tail_threshold for v in reverb.damping)
             )
             return (np.zeros(2) if drained else _mix(dry, wet, mix), drained)
-        if isinstance(processor, audio_effects.Filter):
+        if isinstance(processor, (audio_effects.Filter, audio_effects.Equalizer)):
             dry = ports["input"]
-            values = np.array(
-                [
+            rate = self.definition.sample_rate
+            if isinstance(processor, audio_effects.Filter):
+                values = np.array(
                     [
-                        self._value(processor, f"{f.name}-cutoff_hz", frame),
-                        self._value(processor, f"{f.name}-q", frame),
+                        [
+                            [
+                                self._value(processor, f"{f.name}-cutoff_hz", frame),
+                                self._value(processor, f"{f.name}-q", frame),
+                            ]
+                            for f in processor.filters
+                        ]
                     ]
-                    for f in processor.filters
-                ]
-            )[None, :, :]
-            wet, filter_states = filters.filter_samples(
-                processor.filters,
-                state.filter_states,
-                dry[None, :],
-                filters.parameters(
+                )
+                wet, filter_states = filters.filter_samples(
                     processor.filters,
-                    self.definition.sample_rate,
-                    1,
-                    values,
-                    frame,
-                ),
-                self.definition.sample_rate,
-            )
+                    state.filter_states,
+                    dry[None, :],
+                    filters.parameters(processor.filters, rate, 1, values, frame),
+                    rate,
+                )
+            else:
+                wet, filter_states = filters.filter_samples(
+                    [],
+                    state.filter_states,
+                    dry[None, :],
+                    np.empty((1, 0, 2)),
+                    rate,
+                    equalizer=self.definition.equalizer[processor.name],
+                )
             state.filter_states = [
                 s.model_copy(
                     update={
@@ -1780,6 +1792,7 @@ def prepare(
         g.clock == "beats" for g in definition.envelfos.values()
     ):
         raise EngineError("Beat-clock Envelfo requires a host tempo map")
+    equalizer: dict[str, list[processing.BiquadCoefficients]] = {}
     for processor in definition.processors:
         if isinstance(processor, audio_effects.CapturedBuffer):
             captured_buffer.window_frames(processor.window_seconds, sample_rate)
@@ -1802,6 +1815,18 @@ def prepare(
                         filters.parameters([band], sample_rate, 1, np.array([[row]]))
         elif isinstance(processor, audio_effects.Filter):
             filters.parameters(processor.filters, sample_rate, 1)
+        elif isinstance(processor, audio_effects.Equalizer):
+            if any(
+                p.target.name == processor.name and p.target.parameter != "mix"
+                for p in definition.modulation.parameters
+            ):
+                raise EngineError("Equalizer bands require static parameters")
+            coefficients = [b.biquad_coefficients(sample_rate) for b in processor.bands]
+            if any(abs(c.a2) >= 1.0 or abs(c.a1) >= 1.0 + c.a2 for c in coefficients):
+                raise EngineError(
+                    f"Unstable coefficients for equalizer {processor.name}"
+                )
+            equalizer[processor.name] = coefficients
         elif isinstance(processor, audio_effects.ModulatedDelay):
             _channel_phase_offsets(processor, len(layouts[processor.name]))
         elif isinstance(processor, audio_effects.Reverb):
@@ -1880,6 +1905,7 @@ def prepare(
         tempo_map=tempo_map,
         audio=buffers,
         audio_digests=digests,
+        equalizer=equalizer,
     )
     _ = prepared.convolutions
     _ = prepared.multiband_coefficients
@@ -1938,6 +1964,8 @@ def native_live_graph(
         if isinstance(p, audio_effects.ChannelMatrix)
         else 3 + 2 * len(p.filters)
         if isinstance(p, audio_effects.Filter)
+        else 3 + 5 * len(p.bands)
+        if isinstance(p, audio_effects.Equalizer)
         else 10
         if isinstance(p, (audio_effects.Granulator, audio_effects.SpectralFreeze))
         else 16
@@ -2237,6 +2265,18 @@ def native_live_graph(
                     ]
                     for _ in range(filter_definition.stages)
                 )
+        elif isinstance(processor, audio_effects.Equalizer):
+            kinds.append(2)
+            for index, band in enumerate(definition.equalizer[processor.name]):
+                parameter = 3 + 5 * index
+                parameters[node, parameter : parameter + 5] = [
+                    band.b0,
+                    band.b1,
+                    band.b2,
+                    band.a1,
+                    band.a2,
+                ]
+                filter_rows.append([node, 4, parameter, processor.state_floor, 0, 0, 0])
         elif isinstance(processor, audio_effects.Granulator):
             kinds.append(3)
             parameters[node, 3:8] = [
@@ -2333,6 +2373,7 @@ def native_live_graph(
                 p,
                 (
                     audio_effects.Filter,
+                    audio_effects.Equalizer,
                     audio_effects.TapDelay,
                     audio_effects.MatrixDelay,
                     audio_effects.ResonantDelay,
@@ -2569,6 +2610,8 @@ def _initial_state(
         for definition in processor.filters:
             values[f"{definition.name}-cutoff_hz"] = definition.cutoff_hz
             values[f"{definition.name}-q"] = definition.q
+    elif isinstance(processor, audio_effects.Equalizer):
+        filter_states = filters.initial_states([], channels, len(processor.bands))
     elif isinstance(processor, audio_effects.Granulator):
         values.update(
             duration_seconds=processor.duration_seconds,

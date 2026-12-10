@@ -36,6 +36,14 @@ pub(crate) fn response_code(response: FilterResponse) -> u8 {
     }
 }
 
+pub(crate) fn biquad_step(input: f64, state: [f64; 2], coefficients: [f64; 5]) -> (f64, [f64; 2]) {
+    let [b0, b1, b2, a1, a2] = coefficients;
+    let output = b0 * input + state[0];
+    let first = b1 * input - a1 * output + state[1];
+    let second = b2 * input - a2 * output;
+    (output, [first, second])
+}
+
 #[pyclass(frozen)]
 pub(crate) struct PreparedSampleEqualizer {
     slot: Vec<PreparedBand>,
@@ -445,15 +453,16 @@ impl FilterBank {
         sources: &mut [f64],
     ) -> NativeResult<()> {
         for j in self.resonant_stages..self.responses.len() {
-            let [b0, b1, b2, a1, a2] = self.voice_equalizer[j - self.resonant_stages].map_or_else(
+            let coefficients = self.voice_equalizer[j - self.resonant_stages].map_or_else(
                 || std::array::from_fn(|k| self.values[[values_frame, j, k]]),
                 |(_, c)| c,
             );
             for (c, sample) in sources.iter_mut().enumerate() {
-                let input = *sample;
-                let output = b0 * input + self.states[[j, c, 0]];
-                let first = b1 * input - a1 * output + self.states[[j, c, 1]];
-                let second = b2 * input - a2 * output;
+                let (output, [first, second]) = biquad_step(
+                    *sample,
+                    [self.states[[j, c, 0]], self.states[[j, c, 1]]],
+                    coefficients,
+                );
                 if !output.is_finite() || !first.is_finite() || !second.is_finite() {
                     return Err(NativeError::FilterOutput(output_frame));
                 }

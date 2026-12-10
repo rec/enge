@@ -130,6 +130,7 @@ struct EffectFilter {
     minimum: f64,
     maximum: f64,
     boundary: FilterBoundary,
+    fixed_biquad: Option<[f64; 5]>,
 }
 
 #[derive(Clone)]
@@ -922,18 +923,36 @@ impl EffectRuntime {
                 || node >= nodes
                 || !matches!(kinds[node], 2 | 25)
                 || row[1] != response as f64
-                || response > 3
+                || response > 4
                 || row[2] != parameter as f64
-                || parameter + 1 >= parameters.shape()[1]
+                || parameter >= parameters.shape()[1]
                 || row[3] < 0.0
                 || row[3] >= tail_thresholds[node]
-                || row[4] <= 0.0
-                || row[5] < row[4]
-                || row[5] >= rate / 2.0
-                || !matches!(row[6], 0.0 | 1.0)
             {
                 return Err(PyValueError::new_err("Invalid live effect filter"));
             }
+            let fixed_biquad = if response == 4 {
+                if kinds[node] != 2 || parameter + 4 >= parameters.shape()[1] {
+                    return Err(PyValueError::new_err("Invalid live effect equalizer"));
+                }
+                let coefficients =
+                    std::array::from_fn(|i| parameters.as_array()[[node, parameter + i]]);
+                let [_, _, _, a1, a2] = coefficients;
+                if a2.abs() >= 1.0 || a1.abs() >= 1.0 + a2 {
+                    return Err(PyValueError::new_err("Unstable live effect equalizer"));
+                }
+                Some(coefficients)
+            } else {
+                if parameter + 1 >= parameters.shape()[1]
+                    || row[4] <= 0.0
+                    || row[5] < row[4]
+                    || row[5] >= rate / 2.0
+                    || !matches!(row[6], 0.0 | 1.0)
+                {
+                    return Err(PyValueError::new_err("Invalid live effect filter"));
+                }
+                None
+            };
             filter_rows.push(EffectFilter {
                 node,
                 response,
@@ -946,6 +965,7 @@ impl EffectRuntime {
                 } else {
                     FilterBoundary::Error
                 },
+                fixed_biquad,
             });
         }
         for (node, kind) in kinds.iter().enumerate() {
@@ -1367,6 +1387,7 @@ impl EffectRuntime {
                                     0 => parameter == 0,
                                     2 => filter_rows.iter().any(|filter| {
                                         filter.node == node
+                                            && filter.fixed_biquad.is_none()
                                             && (parameter == filter.parameter
                                                 || parameter == filter.parameter + 1)
                                     }),
@@ -2314,33 +2335,45 @@ impl EffectRuntime {
             if filter.node != node {
                 continue;
             }
-            let cutoff = self.resolved[[node, filter.parameter]];
-            let q = self.resolved[[node, filter.parameter + 1]];
-            if q <= 0.0 {
-                return Err(NativeError::Message("Invalid live filter cutoff/Q"));
-            }
-            let cutoff = filter
-                .boundary
-                .resolve(cutoff, filter.minimum, filter.maximum)
-                .ok_or(NativeError::Message("Invalid live filter cutoff/Q"))?;
-            let coefficients = self.filter_coefficients[stage]
-                .get(cutoff, q, rate)
-                .map_err(|_| NativeError::Message("Invalid live filter cutoff/Q"))?;
+            let coefficients = if filter.fixed_biquad.is_none() {
+                let cutoff = self.resolved[[node, filter.parameter]];
+                let q = self.resolved[[node, filter.parameter + 1]];
+                if q <= 0.0 {
+                    return Err(NativeError::Message("Invalid live filter cutoff/Q"));
+                }
+                let cutoff = filter
+                    .boundary
+                    .resolve(cutoff, filter.minimum, filter.maximum)
+                    .ok_or(NativeError::Message("Invalid live filter cutoff/Q"))?;
+                Some(
+                    self.filter_coefficients[stage]
+                        .get(cutoff, q, rate)
+                        .map_err(|_| NativeError::Message("Invalid live filter cutoff/Q"))?,
+                )
+            } else {
+                None
+            };
             for (channel, input) in self.wet[..channels].iter_mut().enumerate() {
-                let step = coefficients.step(
-                    *input,
-                    [
-                        self.filter_states[[stage, channel, 0]],
-                        self.filter_states[[stage, channel, 1]],
-                    ],
-                );
-                *input = match filter.response {
-                    0 => step.low,
-                    1 => *input - step.band - step.low,
-                    2 => step.band,
-                    _ => *input - step.band,
+                let state = [
+                    self.filter_states[[stage, channel, 0]],
+                    self.filter_states[[stage, channel, 1]],
+                ];
+                let (output, updated) = if let Some(coefficients) = filter.fixed_biquad {
+                    crate::filters::biquad_step(*input, state, coefficients)
+                } else {
+                    let step = coefficients
+                        .expect("prepared resonant filter")
+                        .step(*input, state);
+                    let output = match filter.response {
+                        0 => step.low,
+                        1 => *input - step.band - step.low,
+                        2 => step.band,
+                        _ => *input - step.band,
+                    };
+                    (output, step.state)
                 };
-                for (state, value) in step.state.into_iter().enumerate() {
+                *input = output;
+                for (state, value) in updated.into_iter().enumerate() {
                     self.filter_states[[stage, channel, state]] =
                         if value.abs() < filter.state_floor {
                             0.0
@@ -2348,7 +2381,7 @@ impl EffectRuntime {
                             value
                         };
                 }
-                if !input.is_finite() || step.state.iter().any(|value| !value.is_finite()) {
+                if !input.is_finite() || updated.iter().any(|value| !value.is_finite()) {
                     return Err(NativeError::Message("Non-finite live filter state"));
                 }
             }
