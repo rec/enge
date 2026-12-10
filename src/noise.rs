@@ -2,8 +2,7 @@
 use crate::{envelope_amplitudes, envelope_spans, filters};
 use numpy::ndarray::Array2;
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
-    PyUntypedArrayMethods,
+    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -14,12 +13,7 @@ use ufor::synth::NoiseKind;
 
 type RenderedNoise<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>, f64);
 
-pub(crate) fn sampler_sample(
-    distribution: NoiseDistribution,
-    peak: f64,
-    key: u64,
-    index: u64,
-) -> f64 {
+fn sampler_sample(distribution: NoiseDistribution, peak: f64, key: u64, index: u64) -> f64 {
     let value = match distribution {
         NoiseDistribution::Uniform => white_sample(key, index),
         NoiseDistribution::SumOfFourUniforms => {
@@ -33,6 +27,19 @@ pub(crate) fn sampler_sample(
     value * peak
 }
 
+pub(crate) fn sampler_frame(
+    distribution: NoiseDistribution,
+    peak: f64,
+    key: u64,
+    index: u64,
+    output: &mut [f64],
+) {
+    let first = index.wrapping_mul(output.len() as u64);
+    for (channel, sample) in output.iter_mut().enumerate() {
+        *sample = sampler_sample(distribution, peak, key, first.wrapping_add(channel as u64));
+    }
+}
+
 #[pyfunction]
 pub(crate) fn sampler_noise_samples<'py>(
     py: Python<'py>,
@@ -41,16 +48,26 @@ pub(crate) fn sampler_noise_samples<'py>(
     key: u64,
     start: u64,
     count: usize,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    stereo: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let distribution = serde_json::from_value(serde_json::Value::String(distribution.into()))
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     if !(peak > 0.0 && peak <= 1.0) || start.checked_add(count.saturating_sub(1) as u64).is_none() {
         return Err(PyValueError::new_err("Invalid sampler noise range"));
     }
     let samples = py.detach(|| {
-        (0..count)
-            .map(|frame| sampler_sample(distribution, peak, key, start + frame as u64))
-            .collect::<Vec<_>>()
+        let channels = 1 + usize::from(stereo);
+        let mut samples = Array2::zeros((count, channels));
+        for (frame, mut row) in samples.rows_mut().into_iter().enumerate() {
+            sampler_frame(
+                distribution,
+                peak,
+                key,
+                start + frame as u64,
+                row.as_slice_mut().expect("contiguous noise samples"),
+            );
+        }
+        samples
     });
     Ok(samples.into_pyarray(py))
 }

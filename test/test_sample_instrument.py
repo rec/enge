@@ -965,19 +965,33 @@ def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
 
 
 @pytest.mark.parametrize("distribution", ["uniform", "sum_of_four_uniforms"])
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
 def test_generated_noise_replays_seeded_overlapping_voices(
-    distribution: str, tmp_path: Path
+    distribution: str, stereo: bool, tmp_path: Path
 ) -> None:
     rate = 48000
     raw = sample_score().model_dump(mode="json")
     raw["assets"] = []
     raw["body"]["slices"] = []
+    channels = (
+        [
+            {"input": "left", "output": "left", "gain": 1},
+            {"input": "right", "output": "right", "gain": 0.5},
+        ]
+        if stereo
+        else [{"input": "mono", "output": "left", "gain": 1}]
+    )
     raw["body"]["slots"] = [
         {
             "name": "wind",
-            "source": {"kind": "noise", "distribution": distribution, "peak": 0.5},
+            "source": {
+                "kind": "noise",
+                "distribution": distribution,
+                "peak": 0.5,
+                "stereo": stereo,
+            },
             "mapping": {"lowest_key": 0, "highest_key": 127, "pitch_tracking": False},
-            "channels": [{"input": "mono", "output": "left", "gain": 1}],
+            "channels": channels,
             "envelope": {
                 "initial": 1,
                 "segments": [{"duration": 0, "to": 1}],
@@ -1005,16 +1019,16 @@ def test_generated_noise_replays_seeded_overlapping_voices(
     draws = 1 if distribution == "uniform" else 4
     for (first, last, key), start in zip(notes, starts, strict=True):
         assert start.noise_key is not None and start.key == key
-        expected[first:last, 0] += np.array(
-            [
-                0.5
-                * sum(
-                    white_sample(start.noise_key, i * draws + j) for j in range(draws)
-                )
-                / draws
-                for i in range(last - first)
-            ]
-        )
+        key = start.noise_key
+        for channel, route in enumerate(channels):
+            expected[first:last, channel] += np.array(
+                [
+                    sum(white_sample(key, i * draws + j) for j in range(draws)) / draws
+                    for i in range(
+                        channel, (last - first) * len(channels), len(channels)
+                    )
+                ]
+            ) * (0.5 * route["gain"])
 
     bounds = (0, 127, 2700, 5617, rate)
     for backend in ("numpy", "native"):

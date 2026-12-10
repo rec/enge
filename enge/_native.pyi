@@ -746,7 +746,7 @@ def band_limited_samples(
     sample_rate: int,
 ) -> tuple[np.ndarray, tuple[float, float]]: ...
 def sampler_noise_samples(
-    distribution: str, peak: float, key: int, start: int, count: int
+    distribution: str, peak: float, key: int, start: int, count: int, stereo: bool
 ) -> np.ndarray: ...
 
 class PreparedSynthScore:

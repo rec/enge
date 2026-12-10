@@ -85,6 +85,7 @@ enum SampleSignal {
     Noise {
         distribution: NoiseDistribution,
         peak: f64,
+        stereo: bool,
         keys: Vec<u64>,
     },
 }
@@ -122,14 +123,16 @@ impl SampleSignal {
                 Self::Noise {
                     distribution: a,
                     peak: a_peak,
+                    stereo: a_stereo,
                     ..
                 },
                 Self::Noise {
                     distribution: b,
                     peak: b_peak,
+                    stereo: b_stereo,
                     ..
                 },
-            ) => a == b && a_peak == b_peak,
+            ) => a == b && a_peak == b_peak && a_stereo == b_stereo,
             _ => false,
         }
     }
@@ -553,9 +556,14 @@ impl LiveRuntime {
                 phase_cycles,
             } => oscillator(phase_cycles, Some(waveform))?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
-            GeneratedSource::Noise { distribution, peak, .. } => SampleSignal::Noise {
+            GeneratedSource::Noise {
                 distribution,
                 peak,
+                stereo,
+            } => SampleSignal::Noise {
+                distribution,
+                peak,
+                stereo,
                 keys: Vec::new(),
             },
         };
@@ -1091,6 +1099,7 @@ impl LiveRuntime {
     ) -> PyResult<usize> {
         let source_channels = match &signal {
             SampleSignal::File(file) => file.buffer.audio.ncols(),
+            SampleSignal::Noise { stereo, .. } => 1 + usize::from(*stereo),
             _ => 1,
         };
         if self.frame != 0
@@ -1750,12 +1759,14 @@ impl SampleRuntime {
                         distribution,
                         peak,
                         keys,
+                        ..
                     } => {
-                        self.source_values[0] = crate::noise::sampler_sample(
+                        crate::noise::sampler_frame(
                             *distribution,
                             *peak,
                             keys[voice],
                             self.ages[voice] as u64,
+                            &mut self.source_values,
                         );
                         1.0
                     }

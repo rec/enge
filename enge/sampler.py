@@ -24,6 +24,7 @@ from ufor.samples.source import (
     GeneratedSource,
     NoiseSource,
     SineSource,
+    generated_input_channels,
 )
 from ufor.segments import Segment
 
@@ -401,8 +402,8 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
 
     @model_validator(mode="after")
     def generated_profile(self) -> Self:
-        if len(self.routes) != 1:
-            raise EngineError("Generated voices require mono routing")
+        if len(self.routes) != len(generated_input_channels(self.generator)):
+            raise EngineError("Generated voice routes must match its source channels")
         if isinstance(self.generator, NoiseSource) != (self.noise_key is not None):
             raise EngineError("Generated noise requires a stream key")
         if self.oscillator_phase_cycles is not None and not (
@@ -878,7 +879,7 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
             ),
             backend=backend,
             filter_states=filters.initial_states(
-                definition.filters, 1, len(definition.equalizer)
+                definition.filters, len(definition.routes), len(definition.equalizer)
             ),
         )
 
@@ -921,14 +922,20 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                     self.oscillator = synth.OscillatorState(
                         position=position, error=error
                     )
+                audio = samples[:, None]
             elif isinstance(generator, NoiseSource):
                 key = self.definition.noise_key
                 assert key is not None
-                samples = _native.sampler_noise_samples(
-                    generator.distribution, generator.peak, key, self.frame_count, count
+                audio = _native.sampler_noise_samples(
+                    generator.distribution,
+                    generator.peak,
+                    key,
+                    self.frame_count,
+                    count,
+                    generator.stereo,
                 )
             else:
-                samples = np.zeros(count)
+                audio = np.zeros((count, 1))
             values = filters.parameters(
                 self.definition.filters,
                 rate,
@@ -938,7 +945,7 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                 backend=self.backend,
             )
             output[:count] = self._process_audio(
-                samples[:, None], count, values, gains[:count], equalizer_coefficients
+                audio, count, values, gains[:count], equalizer_coefficients
             )
         if (fade := self._fade_curve(frames)) is not None:
             output *= fade[:, None]
