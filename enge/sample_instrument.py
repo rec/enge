@@ -86,6 +86,9 @@ class SampleVoiceSnapshot(Model, frozen=True):
     slot_sources: dict[str, int]
     crossfade_sources: list[int]
     key: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    attack: trace.CallbackAttack | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class EnvelopeCallback(Model, frozen=True):
@@ -197,6 +200,9 @@ class NativeSampleVoice(Model, frozen=True):
     started_frame: int
     trigger: enums.TriggerKind
     key: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    attack: trace.CallbackAttack | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class _EffectBus:
@@ -282,11 +288,14 @@ def prepare_trace_window(
     *,
     tempo_map: TempoMap | None = None,
     checkpoint: str | None = None,
+    callback_voices: list[trace.CallbackVoice] | None = None,
 ) -> tuple[list[trace.Action], str]:
     """Prepare actions in [start_frame, end_frame) and save continuation JSON.
 
     Save the continuation alongside the renderer snapshot and the input event
     cursor at end_frame. Resume using the same sampler, seed, and tempo map.
+    For callback attack eligibility, pass the renderer's allocations at
+    start_frame, including an empty list when no voices are allocated.
     """
     clock = (
         (tempo_map.model_dump_json(), definition.sample_rate)
@@ -300,6 +309,11 @@ def prepare_trace_window(
         end_frame,
         clock=clock,
         checkpoint=checkpoint,
+        callback_voices=(
+            dumps([v.model_dump(mode="json") for v in callback_voices])
+            if callback_voices is not None
+            else None
+        ),
     )
     return _TRACE_ACTIONS.validate_json(actions), saved
 
@@ -826,6 +840,19 @@ class OfflineSampler:
             self._callback_key_samples.clear()
         return output
 
+    def callback_voices(self) -> list[trace.CallbackVoice]:
+        """Return the allocations to use for preparing the next callback."""
+        return [
+            trace.CallbackVoice(voice_id=v.voice_id, attack=v.attack)
+            for v in self.voices.values()
+        ] + [
+            trace.CallbackVoice(
+                voice_id=v.voice_id,
+                attack=self._callback_attack(v, self.slots[v.template].trigger),
+            )
+            for v in self.pending.values()
+        ]
+
     def snapshot(self) -> SamplerSnapshot:
         return SamplerSnapshot(
             control_interval=self.controls.control_interval,
@@ -1162,6 +1189,19 @@ class OfflineSampler:
                 f"{type(action).__name__}"
             )
 
+    def _callback_attack(
+        self, action: trace.VoiceStart, trigger: enums.TriggerKind
+    ) -> trace.CallbackAttack | None:
+        if (
+            self.definition.document.body.logical_release_checks_callback_attacks
+            and trigger == enums.TriggerKind.start
+            and action.key is not None
+        ):
+            return trace.CallbackAttack(
+                part=action.part, key=action.key, velocity=action.velocity
+            )
+        return None
+
     def _start_voice(self, action: trace.VoiceStart) -> None:
         slot, sample, definition = self._voice_definition(action)
         narrowed = sample
@@ -1205,6 +1245,7 @@ class OfflineSampler:
             slot_sources=self.controls.sources(settings, action, action.velocity),
             crossfade_sources=crossfade_sources,
             key=action.key if self._key_pressure_lanes else None,
+            attack=self._callback_attack(action, slot.trigger),
         )
         if narrowed is not None and narrowed is not sample:
             self._window_samples[action.voice_id] = narrowed
@@ -2004,6 +2045,14 @@ class PersistentSampler(OfflineSampler):
                 "with shape (frames, channels)"
             )
         output[:] = self.advance(actions, start, end)
+
+    def callback_voices(self) -> list[trace.CallbackVoice]:
+        if not self.native_sources:
+            return super().callback_voices()
+        return [
+            trace.CallbackVoice(voice_id=n, attack=v.attack)
+            for n, v in self.native_voices.items()
+        ]
 
     def snapshot(self) -> PersistentSamplerSnapshot:  # ty: ignore[invalid-method-override]
         return PersistentSamplerSnapshot(
@@ -2893,6 +2942,7 @@ class PersistentSampler(OfflineSampler):
                     started_frame=action.tick + delay,
                     trigger=slot.trigger,
                     key=action.key if self._key_pressure_lanes else None,
+                    attack=self._callback_attack(action, slot.trigger),
                 )
                 if source in self.native_generators:
                     encoded[source].append(

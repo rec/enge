@@ -250,7 +250,7 @@ impl PreparedSampleSlots {
         prepare_trace(&self.slots, &events, seed, clock, self.limits)
     }
 
-    #[pyo3(signature = (events, seed, start_frame, end_frame, *, clock=None, checkpoint=None))]
+    #[pyo3(signature = (events, seed, start_frame, end_frame, *, clock=None, checkpoint=None, callback_voices=None))]
     fn prepare_trace_window(
         &self,
         events: Vec<String>,
@@ -259,6 +259,7 @@ impl PreparedSampleSlots {
         end_frame: i64,
         clock: Option<(&str, i64)>,
         checkpoint: Option<&str>,
+        callback_voices: Option<&str>,
     ) -> PyResult<(String, String)> {
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let clock = clock
@@ -280,7 +281,15 @@ impl PreparedSampleSlots {
             }
         }
         let events = parse_trace_events(&events)?;
-        let actions = session.advance(end_frame, &events).map_err(invalid)?;
+        let actions = match callback_voices {
+            Some(voices) => {
+                let voices: Vec<trace::CallbackVoice> = serde_json::from_str(voices)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                session.advance_callback(end_frame, &events, &voices)
+            }
+            None => session.advance(end_frame, &events),
+        }
+        .map_err(invalid)?;
         let actions = serde_json::to_string(&actions)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let checkpoint = session.checkpoint().to_json().map_err(invalid)?;
