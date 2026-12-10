@@ -47,7 +47,7 @@ pub(crate) fn map_control(points: &[f64], raw: f32) -> f32 {
     let left = position as usize;
     let first = points[left] as f32;
     let last = points.get(left + 1).map_or(first, |&p| p as f32);
-    first + (last - first) * (position - left as f32)
+    (last - first).mul_add(position - left as f32, first)
 }
 
 /// Render ordered callback-relative events into caller-owned storage.
@@ -63,10 +63,11 @@ pub(crate) fn fill_callback_control(
     if output.is_empty() || !(0.0..=1.0).contains(&initial) {
         return Err(NativeError::Message("Invalid callback control interval"));
     }
+    let inverse_step = step.recip();
     let transform = |raw| {
         let value = map_control(points, raw);
         if step > 0.0 {
-            (value / step).trunc() * step
+            (value * inverse_step).trunc() * step
         } else {
             value
         }
@@ -114,7 +115,13 @@ pub(crate) fn fill_callback_control(
             value = next;
             cursor = offset;
         } else {
-            let levels = ((next - value).abs() / step) as usize;
+            // Pinned sfizz reuses the rounded reciprocal for quantizing the
+            // value and counting steps. Division can round before truncation
+            // to a different step count.
+            let levels = ((next - value).abs() * inverse_step) as usize;
+            if levels == 0 {
+                continue;
+            }
             let span = length / levels;
             if span == 0 {
                 value = next;
@@ -164,6 +171,25 @@ fn fill_linear_ramp(output: &mut [f64], mut value: f32, increment: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{CallbackControlState, fill_callback_control};
+
+    #[test]
+    fn fractional_steps_use_the_rounded_reciprocal_for_their_boundaries() {
+        let mut state = CallbackControlState::new(1.0);
+        let mut output = [0.0; 256];
+        let step = 1.0 / 6.0;
+        fill_callback_control(
+            &[1.0, 0.0],
+            step,
+            0,
+            0.0,
+            [(100, 0.75)],
+            &mut state,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output[19], 1.0);
+        assert_eq!(output[20], f64::from(1.0_f32 - step));
+    }
 
     #[test]
     fn a_rounded_step_endpoint_stays_in_the_route_domain() {
