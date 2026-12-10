@@ -24,6 +24,7 @@ from ufor.samples.source import (
     GeneratedSource,
     NoiseSource,
     SineSource,
+    UnisonSource,
     generated_input_channels,
 )
 from ufor.segments import Segment
@@ -402,6 +403,8 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
 
     @model_validator(mode="after")
     def generated_profile(self) -> Self:
+        if isinstance(self.generator, UnisonSource):
+            raise EngineError("Unsupported generated sampler source")
         if len(self.routes) != len(generated_input_channels(self.generator)):
             raise EngineError("Generated voice routes must match its source channels")
         if isinstance(self.generator, NoiseSource) != (self.noise_key is not None):

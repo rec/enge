@@ -556,6 +556,11 @@ impl LiveRuntime {
                 phase_cycles,
             } => oscillator(phase_cycles, Some(waveform))?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
+            GeneratedSource::Unison { .. } => {
+                return Err(PyValueError::new_err(
+                    "Unsupported live generated sampler source",
+                ));
+            }
             GeneratedSource::Noise {
                 distribution,
                 peak,
