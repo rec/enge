@@ -5,6 +5,7 @@ use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use ufor::effects::SPECTRAL_FREEZE_WINDOW_FRAMES;
 use ufor::effects::actions::LooperCommand;
 use ufor::effects::delay::ReadHead;
 use ufor::effects::frequency_shifter::TAIL_FRAMES;
@@ -125,6 +126,27 @@ impl EffectRuntime {
                     }
                     state.set_item("pending", pending)?;
                     value.set_item("looper", state)?;
+                }
+                29 => {
+                    let freeze = self.spectral_freezes[node]
+                        .as_ref()
+                        .expect("prepared spectral freeze");
+                    let state = PyDict::new(py);
+                    for (name, matrix) in [
+                        ("history", &freeze.history),
+                        ("overlap", &freeze.overlap),
+                        ("previous_phase", &freeze.previous_phase),
+                        ("previous_magnitude", &freeze.previous_magnitude),
+                        ("held_phase", &freeze.held_phase),
+                        ("held_magnitude", &freeze.held_magnitude),
+                        ("phase_step", &freeze.phase_step),
+                    ] {
+                        state.set_item(name, rows(matrix.view()))?;
+                    }
+                    state.set_item("frozen", freeze.frozen)?;
+                    state.set_item("end_frame", freeze.end_frame)?;
+                    state.set_item("tail_until", freeze.tail_until)?;
+                    value.set_item("spectral_freeze", state)?;
                 }
                 24 => {
                     let multiband = self.multibands[node].as_ref().expect("prepared multiband");
@@ -891,6 +913,37 @@ impl EffectRuntime {
                         buffer
                             .pending
                             .push_back(looper::ScheduledCommand { frame: at, command });
+                    }
+                }
+                29 => {
+                    let state = field(value, "spectral_freeze")?;
+                    let state = state.cast::<PyDict>()?;
+                    let freeze = snapshot.spectral_freezes[node]
+                        .as_mut()
+                        .expect("prepared spectral freeze");
+                    for (name, matrix) in [
+                        ("history", &mut freeze.history),
+                        ("overlap", &mut freeze.overlap),
+                        ("previous_phase", &mut freeze.previous_phase),
+                        ("previous_magnitude", &mut freeze.previous_magnitude),
+                        ("held_phase", &mut freeze.held_phase),
+                        ("held_magnitude", &mut freeze.held_magnitude),
+                        ("phase_step", &mut freeze.phase_step),
+                    ] {
+                        restore_rows(matrix.view_mut(), field(state, name)?.extract()?)?;
+                    }
+                    freeze.frozen = field(state, "frozen")?.extract()?;
+                    freeze.end_frame = field(state, "end_frame")?.extract()?;
+                    freeze.tail_until = field(state, "tail_until")?.extract()?;
+                    if freeze.end_frame.is_some_and(|end| end >= frame)
+                        || freeze.tail_until > frame.saturating_add(SPECTRAL_FREEZE_WINDOW_FRAMES)
+                        || freeze
+                            .previous_magnitude
+                            .iter()
+                            .chain(freeze.held_magnitude.iter())
+                            .any(|value| *value < 0.0)
+                    {
+                        return Err(PyValueError::new_err("Invalid spectral freeze snapshot"));
                     }
                 }
                 26 => {

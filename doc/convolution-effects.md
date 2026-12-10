@@ -98,6 +98,21 @@ ratio. These finite measurements qualify this machine and profile without
 device I/O; they do not establish deadlines for arbitrary IR lengths, matrix
 sizes, partition sizes or hosts.
 
+## Binaural interpolation between two directions
+
+For a mono source, prepare two convolution branches with the same partition
+size. Each branch uses a caller-supplied left and right head-related impulse
+response for one direction. Feed both stereo outputs to a linear
+`Crossfader`. Its `position` is the host's blend between the two neighboring
+directions, from 0 at the first response to 1 at the second.
+
+Both convolutions run continuously and share the same declared latency.
+Automating position interpolates their outputs at the aligned frame, so the
+input history and pending tails remain intact as the listener turns. The
+host supplies the direction pair, mapping from head motion to position, and
+sample-rate-matched impulse responses. Choosing nearby measured directions
+limits the span over which this linear interpolation is applied.
+
 ## Additional work beyond the prompt
 
 None.

@@ -36,6 +36,7 @@ def matrix_graph(
         "pan",
         "balance",
         "width",
+        "rotation",
         "mid_side",
         "swap",
         "sum_difference",
@@ -65,6 +66,23 @@ def test_named_routing_presets_match_explicit_channel_transforms(
         mid = (source[:, 0] + source[:, 1]) / 2
         side = (source[:, 0] - source[:, 1]) / 2
         expected = np.column_stack([mid + 1.5 * side, mid - 1.5 * side])
+    elif kind == "rotation":
+        cosine, sine = cos(pi / 6), sin(pi / 6)
+        processors = [
+            audio_effects.ChannelMatrix(
+                name="route",
+                input_channels=["left", "right"],
+                output_channels=["left", "right"],
+                coefficients=[[cosine, -sine], [sine, cosine]],
+            )
+        ]
+        left, right = source.T
+        expected = np.column_stack(
+            [cosine * left - sine * right, sine * left + cosine * right]
+        )
+        np.testing.assert_allclose(
+            np.sum(expected**2, axis=1), np.sum(source**2, axis=1), atol=1e-14
+        )
     elif kind == "mid_side":
         processors = [
             audio_effects.mid_side_matrix("encode"),

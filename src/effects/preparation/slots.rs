@@ -69,6 +69,7 @@ pub(super) fn parameters(processor: &Value) -> BTreeMap<String, usize> {
             ("position_jitter_seconds", 7),
             ("freeze", 9),
         ],
+        "spectral_freeze" => &[("freeze", 9)],
         "resonant_delay" => &[("decay_seconds", 3)],
         "tap_delay" | "matrix_delay" => &[("delay_seconds", 0), ("feedback", 3), ("damping_hz", 5)],
         "modulated_delay" => &[

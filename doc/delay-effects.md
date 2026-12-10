@@ -53,6 +53,42 @@ and -12 dB and positions of -1, 1 and 0, respectively. The taps have no
 feedback and the direct path adds no graph latency. Input end still allows
 already recorded reflections to reach their scheduled output frames.
 
+## Doppler and distance from a host trajectory
+
+Use a fully wet `ModulatedDelay` with zero depth and feedback, followed by
+`Gain` and an optional lowpass `Filter`. The host supplies the trajectory.
+At each waypoint, set `base_delay_seconds` to distance in metres divided by
+the chosen speed of sound in metres per second. Prepare
+`maximum_delay_seconds` for the farthest waypoint. A changing fractional
+read position lowers pitch as distance grows and raises it as distance falls.
+
+For inverse-distance gain at the waypoints, send
+`20 log10(reference_distance / distance)` dB to the gain. Distances must
+be positive. For example, with a two-metre reference, six metres gives
+approximately -9.54 dB. Use the same action frames and ramp lengths for the
+delay, gain and lowpass cutoff. Each parameter interpolates in its own unit
+between waypoints. The host can use closer waypoints when it needs a finer
+approximation of the distance and air-absorption curves.
+
+An audio regression checks a receding trajectory against fractional-time
+reads, the authored dB ramp and the resolved filter cutoff in all three
+renderers. Native live restore reproduces a checkpoint inside the trajectory.
+
+## Granular and particle delay
+
+Use `Granulator` with a positive `lookback_seconds` to capture grains from
+the delay history. Each launch reads backward from its history anchor to
+select the sample span, then plays the captured span forward with a periodic
+Hann envelope. The playback ratio sets the spacing of captured source
+samples. Density sets the launch rate. A positive `position_jitter_seconds`
+varies the anchor deterministically to produce a particle delay.
+
+One sparse profile uses 2 ms grains every 256 frames at 48 kHz, a 5 ms
+lookback, at most 0.5 ms of jitter, and a 1.5 playback ratio. A 10 ms history
+and one prepared grain slot cover this profile. With zero jitter, launches
+always use the authored lookback. Unfrozen input end stops new launches and
+lets the active grain finish.
+
 ## State and verification
 
 Python JSON snapshots retain history, write position, all head gains/delays,

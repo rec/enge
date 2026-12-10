@@ -132,6 +132,18 @@ All development source and reproduction procedures are tracked. The helper work
 uses `/Users/tom/code/ufor-effect-profiles`, an isolated detached worktree needed
 to preserve concurrent uFor modulation changes and its separate staging area.
 
+## Auto-pan and rhythmic gate
+
+`auto_pan_graph` uses two static matrices to place a mono signal at the
+stereo extremes. A shared sine oscillator moves the equal-power crossfade
+between them. Depth controls its travel around the center.
+
+`rhythmic_gate_graph` uses a repeating list of linear gains and an exact
+step length in beats. It takes its tempo from the caller-provided
+`TempoMap`. The step changes are immediate. The regressions verify the
+equal-power pan law and the rhythmic-gate boundaries across a tempo change,
+including native live snapshot replay.
+
 ## Additional work beyond the prompt
 
 None. The required helper definitions, dependency pins and profile qualification

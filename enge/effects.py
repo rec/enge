@@ -36,6 +36,7 @@ from . import (
     phaser,
     resonant,
     routing,
+    spectral_freeze,
     synth,
     transient,
     waveshaper,
@@ -54,6 +55,7 @@ from .mixer import MixerState
 from .multiband import MultibandState
 from .octave import OctaveState
 from .phaser import PhaserState
+from .spectral_freeze import SpectralFreezeState
 from .synth import EngineError
 from .transient import TransientState
 from .waveshaper import WaveshaperState
@@ -157,6 +159,9 @@ class ProcessorState(BaseModel):
     granulator: GranulatorState | None = None
     captured_buffer: CapturedBufferState | None = None
     looper: LooperState | None = Field(default=None, exclude_if=lambda v: v is None)
+    spectral_freeze: SpectralFreezeState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     tap_delay: TapDelayState | None = None
     modulated_delay: ModulatedDelayState | None = None
     resonant_delay: ResonantDelayState | None = None
@@ -349,7 +354,11 @@ class OfflineEffects:
                 processor, (audio_effects.ChannelMatrix, audio_effects.Convolution)
             ):
                 continue
-            commands = [("freeze", 0.0)] if state.granulator is not None else []
+            commands = (
+                [("freeze", 0.0)]
+                if state.granulator is not None or state.spectral_freeze is not None
+                else []
+            )
             for name, value in (
                 [(n, r.value(0)) for n, r in state.parameters.items()]
                 + (
@@ -380,6 +389,11 @@ class OfflineEffects:
                     "bypass",
                 }:
                     frames += 512
+                elif isinstance(processor, audio_effects.SpectralFreeze) and name in {
+                    "mix",
+                    "bypass",
+                }:
+                    frames += audio_effects.SPECTRAL_FREEZE_WINDOW_FRAMES
                 elif isinstance(processor, audio_effects.Limiter):
                     frames += audio_effects.processor_latency(
                         processor, definition.sample_rate
@@ -584,6 +598,14 @@ class OfflineEffects:
                     snapshot.frame,
                 )
                 continue
+            if isinstance(processor, audio_effects.SpectralFreeze):
+                state = snapshot.processors[processor.name].spectral_freeze
+                if state is None:
+                    raise EngineError("Missing spectral freeze snapshot")
+                spectral_freeze.validate_state(
+                    state, len(layouts[processor.name]), snapshot.frame
+                )
+                continue
             if isinstance(processor, audio_effects.TransientShaper):
                 state = snapshot.processors[processor.name].transient
                 if state is None:
@@ -672,7 +694,7 @@ class OfflineEffects:
                     for parameter, ramp in state.parameters.items()
                 ]
                 parameters.append((2, state.bypass))
-                if state.granulator is not None:
+                if state.granulator is not None or state.spectral_freeze is not None:
                     frozen = float(state.freeze_target)
                     ramps.append((node, 9, frozen, frozen, 0, 0))
                 for index, ramp in parameters:
@@ -876,9 +898,8 @@ class OfflineEffects:
             )
         elif isinstance(action, audio_effects.FreezeAction):
             state = self._processors[action.processor]
-            granular = state.granulator
-            if granular is None:
-                raise ValueError("Freeze requires the granular processor profile")
+            if state.granulator is None and state.spectral_freeze is None:
+                raise ValueError("Freeze requires a granulator or spectral freeze")
             state.freeze_target = action.frozen
         else:
             raise ValueError("Unknown effect action")
@@ -950,7 +971,12 @@ class OfflineEffects:
                     else:
                         delay.remaining = len(delay.history)
             if not controls_ended and not isinstance(
-                processor, (audio_effects.CapturedBuffer, audio_effects.Looper)
+                processor,
+                (
+                    audio_effects.CapturedBuffer,
+                    audio_effects.Looper,
+                    audio_effects.SpectralFreeze,
+                ),
             ):
                 port_ended = {p: False for p in port_ended}
             processor_audio[name], processor_ended[name] = self._processor_frame(
@@ -1026,7 +1052,7 @@ class OfflineEffects:
                 raise ValueError("Modulated effect parameter is outside its domain")
             self.modulated[(processor.name, name)] = value
         parameters = [*state.parameters, "bypass"]
-        if state.granulator is not None:
+        if state.granulator is not None or state.spectral_freeze is not None:
             parameters.append("freeze")
         for name in parameters:
             index = (
@@ -1218,6 +1244,15 @@ class OfflineEffects:
             assert state.looper is not None
             dry = ports["input"]
             wet, drained = state.looper.process(dry, frame, input_ended=ended["input"])
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SpectralFreeze):
+            assert state.spectral_freeze is not None
+            target = bool(
+                self.delayed.get((processor.name, "freeze"), float(state.freeze_target))
+            )
+            dry, wet, drained = spectral_freeze.process(
+                state.spectral_freeze, ports["input"], frame, target, ended["input"]
+            )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, (audio_effects.Gate, audio_effects.Expander)):
             peak = max(abs(float(v)) for v in ports["detector"])
@@ -1456,10 +1491,8 @@ class OfflineEffects:
             elif not frozen:
                 granular.frozen_history = []
             granular.frozen = frozen
+            drained = ended["input"] and not frozen and not granular.grains
             wet = self._granulator_frame(processor, state, dry, frame, ended["input"])
-            granular = state.granulator
-            assert granular is not None
-            drained = ended["input"] and not granular.frozen and not granular.grains
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.ResonantDelay):
             dry = ports["input"]
@@ -1906,7 +1939,7 @@ def native_live_graph(
         else 3 + 2 * len(p.filters)
         if isinstance(p, audio_effects.Filter)
         else 10
-        if isinstance(p, audio_effects.Granulator)
+        if isinstance(p, (audio_effects.Granulator, audio_effects.SpectralFreeze))
         else 16
         if isinstance(p, audio_effects.Reverb)
         else 6
@@ -2130,6 +2163,8 @@ def native_live_graph(
                 ),
                 processor.maximum_pending_actions,
             ]
+        elif isinstance(processor, audio_effects.SpectralFreeze):
+            kinds.append(29)
         elif isinstance(processor, audio_effects.FrequencyShifter):
             kinds.append(26)
             parameters[node, 0] = processor.shift_hz
@@ -2607,6 +2642,9 @@ def _initial_state(
             ]
         )
         if isinstance(processor, audio_effects.Looper)
+        else None,
+        spectral_freeze=spectral_freeze.initial_state(channels)
+        if isinstance(processor, audio_effects.SpectralFreeze)
         else None,
         phaser=PhaserState(
             stages=[[0.0] * channels for _ in range(6)], feedback=[0.0] * channels

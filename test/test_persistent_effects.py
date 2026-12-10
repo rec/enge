@@ -79,6 +79,62 @@ def callback_audio(
     return actual, replay, drained
 
 
+def test_particle_delay_reads_the_jittered_delay_history(tmp_path: Path) -> None:
+    window, interval, lookback, jitter = 96, 256, 240, 24
+    ratio = 1.5
+    rate = 48000
+    prepared = effects.prepare(
+        effects.serial_graph(
+            audio_effects.AttachmentScope.master,
+            graph_input(),
+            [
+                audio_effects.Granulator(
+                    name="particles",
+                    duration_seconds=window / rate,
+                    maximum_duration_seconds=window / rate,
+                    density_hz=rate / interval,
+                    lookback_seconds=lookback / rate,
+                    position_jitter_seconds=jitter / rate,
+                    playback_ratio=ratio,
+                    history_seconds=0.01,
+                    maximum_grains=1,
+                )
+            ],
+            rate,
+        ),
+        rate,
+    )
+    source = 0.2 * np.sin(
+        2 * np.pi * np.arange(rate)[:, None] * np.array([750, 1200]) / rate
+    )
+    end = 32013
+    source[end:] = 0
+    window_indices = np.arange(window)
+    envelope = (0.5 - 0.5 * np.cos(2 * np.pi * window_indices / window))[:, None]
+    expected = np.zeros_like(source)
+    for counter, launch in enumerate(range(interval - 1, end, interval)):
+        anchor = launch - lookback + jitter * audio_effects.grain_jitter(counter)
+        positions = anchor - (window - 1 - window_indices) * ratio
+        if positions[0] < 0:
+            continue
+        particle = np.column_stack(
+            [np.interp(positions, np.arange(rate), channel) for channel in source.T]
+        )
+        expected[launch : launch + window] += particle * envelope
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
+    ]
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, rate)
+        assert renderer.drained
+        check_audio(tmp_path / f"particle-delay-{backend}.wav", actual, expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained
+    check_audio(tmp_path / "particle-delay-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
 @pytest.mark.parametrize(
     "kind",
     [

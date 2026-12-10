@@ -15,6 +15,7 @@ mod octave;
 mod phaser;
 mod resonant;
 mod reverb;
+mod spectral_freeze;
 mod state;
 mod transient;
 mod waveshaper;
@@ -41,7 +42,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
+use spectral_freeze::SpectralFreeze;
 use std::f64::consts::PI;
+use ufor::effects::SPECTRAL_FREEZE_WINDOW_FRAMES;
 use ufor::effects::actions::LooperCommand;
 use ufor::effects::delay::{self as delay_math, LinearTap, ReadHead};
 use ufor::effects::dynamics::{self, GateState};
@@ -88,6 +91,7 @@ pub(crate) struct EffectRuntime {
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
+    spectral_freezes: Vec<Option<SpectralFreeze>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -157,6 +161,7 @@ pub(crate) struct EffectSnapshot {
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
+    spectral_freezes: Vec<Option<SpectralFreeze>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -548,7 +553,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 28)
+        if kinds.iter().any(|v| *v > 29)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -968,6 +973,20 @@ impl EffectRuntime {
             controls::Controls::new(control_plan, &kinds, &latencies, inputs, parameters.view())?;
         let mut convolutions = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut fft_planner = realfft::RealFftPlanner::new();
+        let mut spectral_freezes = Vec::with_capacity(nodes);
+        for (node, kind) in kinds.iter().enumerate() {
+            spectral_freezes.push(if *kind == 29 {
+                if parameters.ncols() < 10 {
+                    return Err(PyValueError::new_err("Invalid spectral freeze profile"));
+                }
+                Some(SpectralFreeze::new(
+                    &mut fft_planner,
+                    widths[node + inputs],
+                )?)
+            } else {
+                None
+            });
+        }
         for (node, kernels) in impulses {
             if node >= nodes || kinds[node] != 19 || convolutions[node].is_some() {
                 return Err(PyValueError::new_err("Invalid convolution setup node"));
@@ -1381,6 +1400,7 @@ impl EffectRuntime {
                                     25 => matches!(parameter, 0 | 3..=9),
                                     26 => parameter == 0,
                                     27 => parameter == 0 && parameters[[node, 3]] == 1.0,
+                                    29 => parameter == 9,
                                     _ => false,
                                 });
                         let modulated = controls
@@ -1391,7 +1411,7 @@ impl EffectRuntime {
                             + if kinds[node] == 4 {
                                 if matches!(parameter, 0 | 3) { 24 } else { 48 }
                             } else if kinds[node] == 22
-                                || (kinds[node] == 26 && matches!(parameter, 1 | 2))
+                                || (matches!(kinds[node], 26 | 29) && matches!(parameter, 1 | 2))
                             {
                                 intrinsic_latency(kinds[node], parameters.row(node))
                             } else {
@@ -1422,6 +1442,7 @@ impl EffectRuntime {
             frequency_shifters,
             captured_buffers,
             loopers,
+            spectral_freezes,
             phasers,
             highpasses,
             resonants,
@@ -1603,7 +1624,7 @@ impl EffectRuntime {
                         self.port_values[[node, port, channel]] = self.values[[source, channel]];
                     }
                 }
-                if !matches!(self.kinds[node], 27 | 28) {
+                if !matches!(self.kinds[node], 27..=29) {
                     self.port_ended[[node, port]] &= controls_ended;
                 }
             }
@@ -1621,6 +1642,7 @@ impl EffectRuntime {
             let mut waveshaper_drained = false;
             let mut frequency_shifter_drained = false;
             let mut buffered_drained = false;
+            let mut granulator_drained = false;
             let mut convolution_drained = false;
             let mut bitcrusher_drained = false;
             let mut octave_drained = false;
@@ -1660,15 +1682,16 @@ impl EffectRuntime {
                         self.resolved[[node, 6]],
                         self.resolved[[node, 7]],
                     ];
-                    self.granulators[node]
+                    let granular = self.granulators[node]
                         .as_mut()
-                        .expect("validated live granulator")
-                        .process(
-                            &mut self.wet[..channels],
-                            parameters,
-                            rate,
-                            self.port_ended[[node, 0]],
-                        )?;
+                        .expect("validated live granulator");
+                    granulator_drained = !granular.frozen && granular.active_count == 0;
+                    granular.process(
+                        &mut self.wet[..channels],
+                        parameters,
+                        rate,
+                        self.port_ended[[node, 0]],
+                    )?;
                 }
                 4 => {
                     waveshaper_drained = self.waveshapers[node]
@@ -1699,6 +1722,22 @@ impl EffectRuntime {
                         .as_mut()
                         .expect("prepared looper")
                         .process(&mut self.wet[..channels], frame, self.port_ended[[node, 0]])?;
+                }
+                29 => {
+                    let freeze = self.resolved[[node, 9]];
+                    if !matches!(freeze, 0.0 | 1.0) {
+                        return Err(NativeError::Message("Invalid spectral freeze command"));
+                    }
+                    buffered_drained = self.spectral_freezes[node]
+                        .as_mut()
+                        .expect("prepared spectral freeze")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            frame,
+                            freeze == 1.0,
+                            self.port_ended[[node, 0]],
+                        )?;
                 }
                 26 => {
                     frequency_shifter_drained = self.frequency_shifters[node]
@@ -1993,12 +2032,10 @@ impl EffectRuntime {
                                     })
                                 })
                             }),
-                        3 => self.granulators[node]
-                            .as_ref()
-                            .is_some_and(|granular| !granular.frozen && granular.active_count == 0),
+                        3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27 | 28 => buffered_drained,
+                        27..=29 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2138,12 +2175,12 @@ impl EffectRuntime {
                 .enqueue(frame, command);
         }
         if kind == 1 {
-            if self.kinds[node] != 3
+            if !matches!(self.kinds[node], 3 | 29)
                 || action[3] != 0.0
                 || !matches!(action[4], 0.0 | 1.0)
                 || duration != 0
             {
-                return Err(NativeError::Message("Invalid live granulator freeze"));
+                return Err(NativeError::Message("Invalid live freeze action"));
             }
             self.parameters[[node, 9]] = action[4];
             return Ok(());
@@ -2171,8 +2208,10 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if self.kinds[node] == 28 && !matches!(parameter, 1 | 2) {
-            return Err(NativeError::Message("Invalid looper parameter action"));
+        if matches!(self.kinds[node], 28 | 29) && !matches!(parameter, 1 | 2) {
+            return Err(NativeError::Message(
+                "Invalid buffered effect parameter action",
+            ));
         }
         if self.kinds[node] == 18 && !matches!(parameter, 1..=3) {
             return Err(NativeError::Message(
@@ -2516,6 +2555,7 @@ impl EffectRuntime {
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
+            spectral_freezes: self.spectral_freezes.clone(),
             phasers: self.phasers.clone(),
             highpasses: self.highpasses.clone(),
             resonants: self.resonants.clone(),
@@ -2746,6 +2786,7 @@ impl EffectRuntime {
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
         self.loopers.clone_from(&snapshot.loopers);
+        self.spectral_freezes.clone_from(&snapshot.spectral_freezes);
         self.phasers.clone_from(&snapshot.phasers);
         self.highpasses.clone_from(&snapshot.highpasses);
         self.resonants.clone_from(&snapshot.resonants);
@@ -2777,6 +2818,7 @@ fn intrinsic_latency(kind: u8, parameters: numpy::ndarray::ArrayView1<'_, f64>) 
     match kind {
         4 => 48,
         26 => ufor::effects::frequency_shifter::LATENCY,
+        29 => SPECTRAL_FREEZE_WINDOW_FRAMES,
         19 => parameters[0] as usize,
         22 => parameters[4] as usize,
         _ => 0,

@@ -80,9 +80,9 @@ without treating them as complete families.
 | T2 | Frequency shifter | Complete selected fixed 1,025-tap Blackman Hilbert FIR and shared continuous quadrature phase in NumPy/native rendering. Signed shift is bounded to ±2 kHz and accepts scoped modulation through the approved `hz_offset` unit; 512-frame declared latency aligns internal and parallel dry paths. Warm bypass, bounded tail, stop and portable/opaque replay are covered. Shared uFor `9304264` passes 1,973 tests; required enveLFO metadata pin `c649304`. Ten new audio regressions and the full 3,547-test enge suite pass, with 29 optional skips. Zero detached DSP heap operations in 23,734 successful and 62 failed calls. Ordinary timing retains 2/1500 misses at 64 frames and zero at 256/1024, under the agreed shared-machine policy. See [the profile](../doc/frequency-shifter.md). |
 | T3 | Reverse, scrub, stutter | Complete selected triggered CapturedBuffer modes with continuous recording, two prepared captured regions, fixed 64-frame transitions, shortened overlap-repeat period, literal scrub position and latency-aligned bounded command FIFO. Shared contract `d9a0a5c`, required enveLFO metadata pin `0ac7b57`; uFor passes 2,092 tests. Twenty-three new cases and the full 3,570-test enge suite pass, with 29 optional skips, covering traversal, replay, pending commands, capacity errors, maximum two-second capture and audio-end isolation from follower controls. Zero detached DSP heap operations in 24,703 successful and 68 failed calls. All twelve ordinary timing runs have zero misses, including the maximum window at every buffer size. See [the profile](../doc/captured-buffer.md). |
 | T4 | Looper | Prepared frame-timed record, play and stop in both render backends and native live. The focused allocation audit covers exact period, recording capacity, aligned commands, bypass and replay. See [looper](../doc/looper.md). |
-| F1 | Spectral freeze | Pending FFT framing, phase evolution, capture/release and latency. |
+| F1 | Spectral freeze | Verified fixed-hop capture and release, latency-compensated reconstruction and bypass, portable checkpoint exchange and native live replay. The full callback audit passed 3,923 tests with 29 optional skips. See [spectral freeze](../doc/spectral-freeze.md). |
 | F2 | Spectral blur | Pending FFT framing and bounded time/frequency smoothing. |
-| F3 | Vocoder / cross-synthesis | Pending carrier/modulator analysis, band mapping and input-end contract. |
+| F3 | Vocoder / cross-synthesis | Verified the matched bandpass carrier/modulator profile with per-band amplitude followers, independent input endings and native replay. See [follower effects](../doc/follower-effects.md). |
 | F4 | Graphic, parametric and shelving EQ | Resonant kernels exist; explicit EQ gain/response profiles pending. |
 | F5 | Tilt EQ / tone control | Pending complementary/shelving profiles. |
 | F6 | Comb, notch bank, tuned resonator bank | Single notch exists; bank/tuning/decay profiles pending. |
@@ -90,21 +90,21 @@ without treating them as complete families.
 | F8 | Auto-wah / envelope filter | Follower-to-cutoff composition works with a self or host sidechain. The bandpass profile has an analytical cutoff regression, cross-backend offline restore and exact native live replay. See [follower effects](../doc/follower-effects.md). |
 | F9 | Dynamic notch / spectral suppression | Pending detector-driven filtering/masking. |
 | M1 | Ring / cross modulation and generated-carrier amplitude modulation | Multiply exists; generated carrier/DC-removal/depth profiles pending. |
-| M2 | Auto-pan / spatial LFO | Pending matrix processor plus enveLFO routes. |
-| M3 | Step sequencer, rhythmic/trance gate | Pending prepared patterns and supplied transport timing. |
+| M2 | Auto-pan / spatial LFO | Verified the prepared mono-to-stereo equal-power pan with shared oscillator and snapshot replay. See [prepared motion profiles](../doc/vibrato-tremolo.md). |
+| M3 | Step sequencer, rhythmic/trance gate | Verified repeating beat-time gain steps, exact host tempo-change boundaries and live replay. See [prepared motion profiles](../doc/vibrato-tremolo.md). |
 | M4 | Sidechain pump, audio-triggered and event-triggered | Pending follower/event-to-envelope integration; forms remain explicit. |
 | M5 | Sample-and-hold modulation | Shared enveLFO execution exists; audio/control capture profile pending. |
-| M6 | Follower-controlled gain/filter/delay/drive | Pending reusable audio-derived modulation sources. |
-| S1 | Stereo panner, width, rotation, binaural balance | Pending explicit channel matrices and pan laws. |
+| M6 | Follower-controlled gain/filter/delay/drive | Verified declared follower routes for gain, filter cutoff, moving delay and shaper drive, including detector ending and live snapshot replay. See [follower effects](../doc/follower-effects.md). |
+| S1 | Stereo panner, width, rotation, binaural balance | Verified static equal-power mono pan, stereo width, orthogonal rotation and attenuation-only balance. See [utility effects](../doc/utility-effects.md). |
 | S2 | Surround up/down-mix | Verified explicit stereo/5.1/7.1 matrices in NumPy, native offline and native live, with headroom, input end and live snapshot coverage. See [utility effects](../doc/utility-effects.md). |
 | S3 | Ambisonic encode / rotate / decode | Verified first-order ACN/SN3D static encoding, rotation and explicit speaker decoding using prepared channel matrices. See [utility effects](../doc/utility-effects.md). |
-| S4 | Binaural / HRTF | Pending directional assets, interpolation, convolution and head-control contract. |
-| S5 | Doppler / distance | Pending host-supplied trajectory, fractional delay, gain/filter mapping. |
+| S4 | Binaural / HRTF | Verified caller-supplied directional left/right responses and host-controlled interpolation between two prepared directions, with aligned tails and snapshot replay. See [convolution effects](../doc/convolution-effects.md). |
+| S5 | Doppler / distance | Verified a host-supplied receding trajectory via fractional delay, distance gain and a lowpass cutoff ramp. See [delay effects](../doc/delay-effects.md). |
 | S6 | Early reflections | Verified a sparse no-feedback multitap profile with per-reflection arrival, gain and placement, including the tail after input end and native replay. See [delay effects](../doc/delay-effects.md). |
 | R1 | Noise gate, hum/DC remover, click reducer, denoiser | Pending explicit conservative repair profiles; share U1/U6 where applicable. |
 | R2 | Vinyl, tape, radio, telephone, speaker simulation | Pending declared compositions/presets, adding state only where required. |
 | R3 | Glitch, buffer repeat, dropout, slice rearrangement | Pending bounded capture and deterministic scheduling. |
-| R4 | Granular / particle delay | Granulator history exists; named delay profiles pending. |
+| R4 | Granular / particle delay | Verified the jittered delay-history profile and preserved the final sample of each draining grain in both runtimes. See [delay effects](../doc/delay-effects.md). |
 | R5 | Amplitude, pitch, shimmer and resonator freeze | Pending distinct capture/retention/release profiles. |
 | A1 | Spectral morph | Pending F3/FFT infrastructure and morph contract. |
 | A2 | Keyed reverb / ducked delay | The keyed compressor runs on the wet send before the dry/wet mixer. Both profiles have analytical wet-gain and input-end regressions across NumPy, native offline and native live, with live snapshot replay. See [compressor effects](../doc/compressor-effects.md). |

@@ -89,6 +89,90 @@ def test_effect_preparation_checks_authored_impulse_assets_and_capacity() -> Non
         effects.prepare(graph.model_copy(update={"maximum_block_frames": 0}), 48000)
 
 
+def test_binaural_interpolates_two_prepared_directional_responses(
+    tmp_path: Path,
+) -> None:
+    partition = 128
+    raw = convolution_graph(41, partition).model_dump(mode="json")
+    raw["inputs"][0]["channels"] = ["mono"]
+    raw["processors"] = [
+        {
+            "kind": "convolution",
+            "name": name,
+            "partition_frames": partition,
+            "input_channels": ["mono"],
+            "output_channels": ["left", "right"],
+            "kernels": [
+                {
+                    "input_channel": "mono",
+                    "output_channel": ear,
+                    "asset": "ir",
+                    "channel": channel,
+                }
+                for ear, channel in zip(["left", "right"], channels, strict=True)
+            ],
+        }
+        for name, channels in [
+            ("near-left", ["ll", "lr"]),
+            ("near-right", ["rl", "rr"]),
+        ]
+    ] + [{"kind": "crossfader", "name": "head", "position": 0, "law": "linear"}]
+    raw["connections"] = [
+        {
+            "processor": name,
+            "port": "input",
+            "source": {"kind": "input", "input": "main"},
+        }
+        for name in ("near-left", "near-right")
+    ] + [
+        {
+            "processor": "head",
+            "port": port,
+            "source": {"kind": "processor", "processor": name},
+        }
+        for port, name in [("first", "near-left"), ("second", "near-right")]
+    ]
+    raw["output"]["processor"] = "head"
+    graph = audio_effects.EffectGraph.model_validate(raw)
+    impulse = np.zeros((41, 4))
+    impulse[[3, 21, 21, 3], np.arange(4)] = [0.8, 0.4, 0.4, 0.8]
+    impulse[[10, 29, 29, 10], np.arange(4)] = [0.12, -0.07, -0.07, 0.12]
+    prepared = effects.prepare(graph, 48000, audio={"ir": impulse})
+    assert prepared.latency_frames == partition
+    frames = np.arange(48000)
+    source = (0.25 * np.sin(2 * np.pi * 750 * frames / 48000))[:, None]
+    source[31003:] = 0
+    responses = np.zeros((48000, 4))
+    for channel, kernel in enumerate(impulse.T):
+        responses[partition:, channel] = np.convolve(source[:, 0], kernel)[
+            : 48000 - partition
+        ]
+    motion = 23417
+    duration = 1801
+    mix = np.clip((frames - motion - partition) / duration, 0, 1)[:, None]
+    expected = responses[:, :2] + mix * (responses[:, 2:] - responses[:, :2])
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.ParameterAction(
+            tick=motion,
+            ordinal=0,
+            processor="head",
+            parameter="position",
+            value=1,
+            duration_frames=duration,
+        ),
+        audio_effects.InputEndAction(tick=31003, ordinal=0, input="main"),
+    ]
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, 48000)
+        assert renderer.drained
+        check_audio(tmp_path / f"hrtf-{backend}.wav", actual, expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained
+    check_audio(tmp_path / "hrtf-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
 @pytest.mark.parametrize(
     "length,partition", [(1, 1), (255, 256), (256, 256), (257, 256), (513, 128)]
 )

@@ -1,9 +1,15 @@
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
 from test_modulated_multitap import replay_audio
+from test_persistent_effects import callback_audio
+from test_synth import check_audio
 from ufor import audio_effects
+from ufor.control import TempoMap
+
+from enge import effects
 
 
 def input_stream(stereo: bool) -> audio_effects.GraphInput:
@@ -66,6 +72,69 @@ def test_tremolo_matches_linear_amplitude_and_shared_phase_across_replay(
     time = np.arange(48000) / 48000
     gain = 1 - depth / 2 + depth / 2 * np.sin(2 * np.pi * (5 * time + phase))
     expected = source * gain[:, None]
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+    ]
+    replay_audio(tmp_path, graph, source, actions, expected, True)
+
+
+def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
+    tmp_path: Path,
+) -> None:
+    pattern = [1.0, 0.0, 0.6, 0.25]
+    graph = audio_effects.rhythmic_gate_graph(
+        "gate",
+        audio_effects.AttachmentScope.master,
+        input_stream(True),
+        48000,
+        pattern,
+        Fraction(1, 4),
+    )
+    tempo_map = TempoMap.model_validate(
+        {
+            "points": [
+                {"at_seconds": 0, "beat": 0, "bpm": 120},
+                {"at_seconds": "1/2", "beat": 1, "bpm": 240},
+            ]
+        }
+    )
+    prepared = effects.prepare(graph, 48000, tempo_map)
+    source = source_audio(True)
+    frame = np.arange(48000)
+    step = np.where(frame < 24000, frame // 6000, 4 + (frame - 24000) // 3000)
+    expected = source * np.asarray(pattern)[step % len(pattern), None]
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+    ]
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, 48000)
+        assert renderer.drained
+        check_audio(tmp_path / f"rhythmic-gate-{backend}.wav", actual, expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained
+    check_audio(tmp_path / "rhythmic-gate-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
+def test_auto_pan_matches_equal_power_channel_gains_through_replay(
+    tmp_path: Path,
+) -> None:
+    graph = audio_effects.auto_pan_graph(
+        "pan",
+        audio_effects.AttachmentScope.master,
+        input_stream(False),
+        48000,
+        rate_hz=2.5,
+        depth=0.8,
+        phase=0.125,
+    )
+    source = source_audio(False)
+    position = 0.5 + 0.4 * np.sin(
+        2 * np.pi * (2.5 * np.arange(48000) / 48000 + 0.125)
+    )
+    angle = position * np.pi / 2
+    expected = source * np.column_stack([np.cos(angle), np.sin(angle)])
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
     ]

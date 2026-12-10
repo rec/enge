@@ -6,6 +6,7 @@ import pytest
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
+from waveshaper_oracle import waveshaper_audio
 
 from enge import _native, effects, filters
 
@@ -234,6 +235,71 @@ def test_auto_wah_follows_a_sidechain_into_resonant_cutoff(tmp_path: Path) -> No
     actual, replay, drained = callback_audio(prepared, inputs, actions)
     assert not drained
     check_audio(tmp_path / "auto-wah-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
+@pytest.mark.parametrize("target_kind", ["delay", "drive"])
+def test_follower_controls_fractional_delay_or_shaper_drive(
+    tmp_path: Path, target_kind: str
+) -> None:
+    raw = follower_graph().model_dump(mode="json")
+    raw["processors"][1].update(attack_seconds=0, release_seconds=0)
+    if target_kind == "delay":
+        raw["processors"][0] = {
+            "kind": "modulated_delay",
+            "name": "gain",
+            "base_delay_seconds": 0.003,
+            "maximum_delay_seconds": 0.006,
+            "depth_seconds": 0,
+            "rate_hz": 1,
+            "feedback": 0,
+        }
+        name, unit, base, span = "base_delay_seconds", "seconds", 0.003, 0.002
+    else:
+        raw["processors"][0] = {"kind": "waveshaper", "name": "gain", "drive": 2}
+        name, unit, base, span = "drive", "ratio", 2.0, 0.75
+    target = {"name": "gain", "parameter": name}
+    raw["modulation"]["parameters"][0].update(
+        target=target, unit=unit, default=base, minimum=base, maximum=base + span
+    )
+    raw["modulation"]["routes"][0].update(
+        target=target,
+        unit=unit,
+        points=[{"input": 0, "amount": 0}, {"input": 1, "amount": span}],
+    )
+    prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
+    frames = np.arange(48000)
+    source = 0.25 * np.sin(2 * np.pi * frames[:, None] * np.array([750, 1200]) / 48000)
+    source[38003:] = 0
+    level = 0.5 + 0.5 * np.sin(2 * np.pi * 7 * frames / 48000)
+    level[24001:] = 0
+    control = base + span * level
+    inputs = {"main": source, "detector": np.column_stack([-level, level / 2])}
+    if target_kind == "delay":
+        expected = np.column_stack(
+            [
+                np.interp(
+                    frames - 48000 * control,
+                    np.arange(-1, 48000),
+                    np.concatenate([[0], channel]),
+                )
+                for channel in source.T
+            ]
+        )
+    else:
+        expected = waveshaper_audio(source, control)
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=24001, ordinal=0, input="detector"),
+        audio_effects.InputEndAction(tick=38003, ordinal=0, input="main"),
+    ]
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance(inputs, actions, 0, 48000)
+        assert renderer.drained
+        check_audio(tmp_path / f"follow-{target_kind}-{backend}.wav", actual, expected)
+    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    assert drained
+    check_audio(tmp_path / f"follow-{target_kind}-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
 
 

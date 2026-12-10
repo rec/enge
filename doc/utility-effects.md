@@ -47,6 +47,12 @@ mid/side encode/decode. Width 0 folds to mono, 1 preserves stereo, and 2 doubles
 the side signal. Explicit coefficient rows also cover swap, sum/difference and
 arbitrary channel mapping. Time-varying panning is a later profile.
 
+An orthogonal stereo rotation uses rows `[cos(a), -sin(a)]` and
+`[sin(a), cos(a)]` at a fixed angle `a`. It preserves the sum of the
+squared channel amplitudes. Rotation can change the mono fold-down, so use
+the width preset for mid/side width control. The stereo balance preset also
+works as an attenuation-only left/right trim after a binaural decoder.
+
 NumPy uses scalar `fsum` over coefficient/sample products. Native rendering
 reuses the existing compensated accumulator with one preallocated partial per
 input channel. Cancellation retains small terms. Non-finite products and

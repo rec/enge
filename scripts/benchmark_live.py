@@ -47,7 +47,9 @@ class Settings(BaseModel):
     coloration: Literal["none", "tape", "tube"] = "none"
     bitcrusher: bool = False
     motion: Literal["none", "tremolo", "vibrato", "frequency-shift"] = "none"
-    capture: Literal["none", "reverse", "scrub", "stutter", "looper"] = "none"
+    capture: Literal[
+        "none", "reverse", "scrub", "stutter", "looper", "spectral-freeze"
+    ] = "none"
     capture_window_seconds: Annotated[
         PositiveSeconds, tyro.conf.arg(constructor=str)
     ] = Field(default=0.25, le=2)
@@ -199,7 +201,9 @@ def main(settings: Settings) -> None:
         processors.append(audio_effects.Bitcrusher(name="crush", bits=8, hold_frames=1))
     if settings.motion == "frequency-shift":
         processors.append(audio_effects.FrequencyShifter(name="shift", shift_hz=250))
-    if settings.capture == "looper":
+    if settings.capture == "spectral-freeze":
+        processors.append(audio_effects.SpectralFreeze(name="capture"))
+    elif settings.capture == "looper":
         processors.append(
             audio_effects.Looper(
                 name="capture",
@@ -666,7 +670,16 @@ def main(settings: Settings) -> None:
             first = ((start + window - 1) // window) * window
             for tick in range(first, start + settings.block_frames, window):
                 phase = tick // window % 4
-                if settings.capture == "looper":
+                if settings.capture == "spectral-freeze":
+                    commands.append(
+                        audio_effects.FreezeAction(
+                            tick=tick,
+                            ordinal=settings.effect_actions,
+                            processor="capture",
+                            frozen=phase in {1, 2},
+                        )
+                    )
+                elif settings.capture == "looper":
                     commands.append(
                         audio_effects.LooperAction(
                             tick=tick,

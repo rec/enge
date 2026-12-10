@@ -5,8 +5,9 @@ import pytest
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
+from ufor.samples import processing
 
-from enge import _native, effects
+from enge import _native, effects, filters
 from enge.highpass import HighpassState
 
 
@@ -71,6 +72,81 @@ def test_early_reflections_keep_spatially_placed_taps_after_input_end(
     actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
     assert drained
     check_audio(tmp_path / "reflections-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
+def test_doppler_composes_host_trajectory_delay_gain_and_lowpass(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    speed = 343.0
+    near, far = 2.0, 6.0
+    lowpass = processing.ResonantFilter(
+        name="air", response="lowpass", cutoff_hz=6000, q=0.707
+    )
+    graph = effects.serial_graph(
+        audio_effects.AttachmentScope.master,
+        audio_effects.GraphInput(
+            name="main", channels=["left", "right"], source=audio_effects.MainStream()
+        ),
+        [
+            audio_effects.ModulatedDelay(
+                name="propagation",
+                base_delay_seconds=near / speed,
+                maximum_delay_seconds=far / speed,
+                depth_seconds=0,
+                rate_hz=1,
+                feedback=0,
+                mix=1,
+            ),
+            audio_effects.Gain(name="distance"),
+            audio_effects.Filter(name="air", filters=[lowpass]),
+        ],
+        rate,
+    )
+    prepared = effects.prepare(graph, rate)
+    start, duration = 12003, 18751
+    far_gain = 20 * np.log10(near / far)
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.ParameterAction(
+            tick=start,
+            ordinal=i,
+            processor=processor,
+            parameter=parameter,
+            value=value,
+            duration_frames=duration,
+        )
+        for i, (processor, parameter, value) in enumerate(
+            [
+                ("propagation", "base_delay_seconds", far / speed),
+                ("distance", "gain_db", far_gain),
+                ("air", "air-cutoff_hz", 2000),
+            ]
+        )
+    ]
+    frames = np.arange(rate)
+    source = 0.2 * np.sin(2 * np.pi * frames[:, None] * np.array([750, 1200]) / rate)
+    progress = np.clip((frames - start) / duration, 0, 1)
+    distance = near + (far - near) * progress
+    reads = frames - rate * distance / speed
+    delayed = np.column_stack(
+        [
+            np.interp(reads, np.arange(-1, rate), np.concatenate([[0], channel]))
+            for channel in source.T
+        ]
+    )
+    # The host ramps gain in dB and cutoff in Hz between spatial waypoints.
+    scaled = delayed * 10 ** (far_gain * progress[:, None] / 20)
+    values = np.column_stack([6000 - 4000 * progress, np.full(rate, 0.707)])[:, None]
+    expected, _ = filters.filter_samples(
+        [lowpass], filters.initial_states([lowpass], 2), scaled, values, rate
+    )
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, rate)
+        check_audio(tmp_path / f"doppler-{backend}.wav", actual, expected)
+    actual, replay, _ = callback_audio(prepared, {"main": source}, actions)
+    check_audio(tmp_path / "doppler-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
 
 

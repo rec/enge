@@ -61,6 +61,33 @@ This composition has zero intrinsic latency. When the sidechain ends, the
 filter continues processing main audio while the cutoff returns to its base.
 Ordinary filter mix and bypass controls remain available during that release.
 
+## Delay and drive control
+
+A follower can also drive `base_delay_seconds` on a `ModulatedDelay` or
+`drive` on a `Waveshaper`. Use a route in seconds for delay and in ratio
+for drive. A zero built-in delay depth leaves the delay motion entirely
+under follower control. Choose the active delay range inside the prepared
+maximum. The shaper receives the control at its existing oversampling
+stage, including the shaper's internal alignment.
+
+The regression maps detector levels from 0 to 1 into 3 to 5 ms of moving
+delay, or drive ratios from 2 to 2.75. In both graphs the detector can end
+while the signal continues. Independent interpolated reads and oversampled
+waveshaping oracles verify the result in NumPy, native offline and native live.
+
+## Filter-bank vocoder
+
+uFor's `vocoder_graph` uses separate carrier and modulator inputs. Each
+declared band center specifies a matching bandpass on both inputs. A linked
+follower measures the modulator band and drives a linear blend between
+silence and the matching carrier band. The mixer sums the resulting bands
+in the carrier's original channel layout.
+
+The graph has no intrinsic latency. Modulator input end releases its band
+levels through the filter and follower tails, while the carrier retains its
+own filter state. A two-band regression checks the independently calculated
+band signals, staggered input endings and exact native live replay.
+
 ## Verification
 
 Regressions use one-second 48 kHz WAVs and analytical attack/release curves.
