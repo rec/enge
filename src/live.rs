@@ -1949,8 +1949,14 @@ impl SampleRuntime {
                 {
                     return Err(NativeError::Message("Invalid live sample start"));
                 }
-                if !offset.is_finite() || offset.fract() != 0.0 || offset.abs() > 9007199254740992.0
-                {
+                let valid_offset = match self.signal {
+                    SampleSignal::File(_) => {
+                        offset.fract() == 0.0 && offset.abs() <= 9007199254740992.0
+                    }
+                    SampleSignal::Oscillator { .. } => (0.0..1.0).contains(&offset),
+                    SampleSignal::Silence | SampleSignal::Noise { .. } => offset == 0.0,
+                };
+                if !valid_offset {
                     return Err(NativeError::Message("Invalid live sample offset"));
                 }
                 self.active[voice] = true;
@@ -1968,14 +1974,16 @@ impl SampleRuntime {
                             .offset_start(offset as i64, frame as i64)
                             .map_err(|_| NativeError::Message("Live sample offset overflow"))?;
                     }
-                    _ if offset != 0.0 => {
-                        return Err(NativeError::Message("Generated sources do not use offsets"));
-                    }
                     SampleSignal::Oscillator {
                         initial_phase,
                         phases,
                         ..
-                    } => phases[voice] = (*initial_phase, 0.0),
+                    } => {
+                        phases[voice] = (
+                            (*initial_phase + offset * self.rate).rem_euclid(self.rate),
+                            0.0,
+                        );
+                    }
                     SampleSignal::Silence => {}
                     SampleSignal::Noise { keys, .. } => keys[voice] = noise_key,
                 }

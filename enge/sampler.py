@@ -395,6 +395,9 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
     generator: GeneratedSource
     reference_pitch_hz: float | None = Field(default=None, gt=0)
     noise_key: int | None = Field(default=None, strict=True, ge=0, lt=2**64)
+    oscillator_phase_cycles: float | None = Field(
+        default=None, strict=True, ge=0, lt=1, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def generated_profile(self) -> Self:
@@ -402,6 +405,13 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
             raise EngineError("Generated voices require mono routing")
         if isinstance(self.generator, NoiseSource) != (self.noise_key is not None):
             raise EngineError("Generated noise requires a stream key")
+        if self.oscillator_phase_cycles is not None and not (
+            isinstance(self.generator, (SineSource, BandLimitedSource))
+            and self.generator.phase_cycles == 0
+        ):
+            raise EngineError(
+                "Resolved random phase requires a zero-phase periodic source"
+            )
         if self.reference_pitch_hz is None:
             if isinstance(self.generator, SineSource):
                 raise EngineError("Generated sine requires a reference pitch")
@@ -854,13 +864,17 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         cls, definition: PreparedGeneratedVoice, backend: Literal["numpy", "native"]
     ) -> Self:
         generator = definition.generator
+        phase = definition.oscillator_phase_cycles
+        if phase is None:
+            phase = (
+                generator.phase_cycles
+                if isinstance(generator, (SineSource, BandLimitedSource))
+                else 0.0
+            )
         return cls(
             definition=definition,
             oscillator=synth.OscillatorState(
-                position=(generator.phase_cycles * definition.sample_rate)
-                % definition.sample_rate
-                if isinstance(generator, (SineSource, BandLimitedSource))
-                else 0
+                position=(phase * definition.sample_rate) % definition.sample_rate
             ),
             backend=backend,
             filter_states=filters.initial_states(

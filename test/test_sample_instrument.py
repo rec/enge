@@ -807,8 +807,12 @@ def test_generated_sine_shares_sample_voice_processing_with_file(
 
 @pytest.mark.parametrize("waveform", ["triangle", "square", "saw"])
 @pytest.mark.parametrize("backend", ["numpy", "native", "live"])
+@pytest.mark.parametrize("random_phase", [False, True], ids=["fixed", "seeded"])
 def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
-    backend: Literal["numpy", "native", "live"], waveform: str, tmp_path: Path
+    backend: Literal["numpy", "native", "live"],
+    waveform: str,
+    random_phase: bool,
+    tmp_path: Path,
 ) -> None:
     rate = 48000
     phase = 0.1875
@@ -838,10 +842,11 @@ def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
     raw["body"]["slots"] = [
         {
             "name": "wave",
+            "random_phase": random_phase,
             "source": {
                 "kind": "band_limited",
                 "waveform": waveform,
-                "phase_cycles": phase,
+                "phase_cycles": 0 if random_phase else phase,
             },
             "mapping": {
                 "lowest_key": 69,
@@ -873,6 +878,17 @@ def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
         Release(tick=release, ordinal=0, part="main", trigger_id="note"),
     ]
     actions = sample_instrument.prepare_trace(prepared, events, seed=0).actions
+    if random_phase:
+        start = next(a for a in actions if isinstance(a, trace.VoiceStart))
+        assert start.oscillator_phase_cycles is not None
+        phase = start.oscillator_phase_cycles
+        python = trace.prepare(prepared.document.body, events, seed=0)
+        assert (
+            phase
+            == next(
+                a for a in python.actions if isinstance(a, trace.VoiceStart)
+            ).oscillator_phase_cycles
+        )
     if backend == "live":
         engine = live.NativeLiveEngine(
             {"wave": sample_instrument.PersistentSampler(prepared, voices=1)}, rate

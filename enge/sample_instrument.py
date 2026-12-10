@@ -1014,6 +1014,8 @@ class OfflineSampler:
                 if (
                     not isinstance(renderer, sampler.GeneratedVoiceRenderer)
                     or renderer.definition.generator != slot.source
+                    or (renderer.definition.oscillator_phase_cycles is not None)
+                    != slot.random_phase
                     or renderer.definition.reference_pitch_hz
                     != slot.mapping.reference_pitch_hz
                 ):
@@ -1286,6 +1288,7 @@ class OfflineSampler:
                 )
         elif (
             action.source != slot.source
+            or (action.oscillator_phase_cycles is not None) != slot.random_phase
             or action.variation.offset_frames
             or action.window is not None
         ):
@@ -1349,6 +1352,7 @@ class OfflineSampler:
                     "generator": slot.source,
                     "reference_pitch_hz": slot.mapping.reference_pitch_hz,
                     "noise_key": action.noise_key,
+                    "oscillator_phase_cycles": action.oscillator_phase_cycles,
                 }
             )
             return slot, None, definition
@@ -2926,7 +2930,7 @@ class PersistentSampler(OfflineSampler):
                         "Native sample delay is not exactly representable"
                     )
                 step = definition.pitch_ratio
-                position_offset = 0
+                position_offset = action.oscillator_phase_cycles or 0.0
                 if isinstance(slot, instrument.SampleSlot):
                     assert sample is not None
                     step *= sample.native_rate
