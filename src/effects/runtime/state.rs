@@ -354,6 +354,10 @@ impl EffectRuntime {
                     let lofi = self.lofi[node].as_ref().expect("prepared LoFi");
                     value.set_item("lofi", rows(lofi.states.view()))?;
                 }
+                32 => {
+                    let pan = self.auto_pans[node].as_ref().expect("prepared auto-pan");
+                    value.set_item("auto_pan_phase", pan.phase)?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1012,6 +1016,16 @@ impl EffectRuntime {
                         rectifier.states.view_mut(),
                         field(value, "rectifier")?.extract()?,
                     )?;
+                }
+                32 => {
+                    let phase = field(value, "auto_pan_phase")?.extract::<f64>()? as f32;
+                    if !(0.0..1.0).contains(&phase) {
+                        return Err(PyValueError::new_err("Invalid auto-pan snapshot phase"));
+                    }
+                    snapshot.auto_pans[node]
+                        .as_mut()
+                        .expect("prepared auto-pan")
+                        .phase = phase;
                 }
                 31 => {
                     let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");

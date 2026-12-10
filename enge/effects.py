@@ -17,6 +17,7 @@ from ufor.samples.processing import FilterBoundary, FilterResponse, FollowerBind
 
 from . import (
     _native,
+    auto_pan,
     bitcrusher,
     captured_buffer,
     compressor,
@@ -173,6 +174,9 @@ class ProcessorState(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     lofi: list[list[float]] | None = Field(default=None, exclude_if=lambda v: v is None)
+    auto_pan_phase: float | None = Field(
+        default=None, ge=0, lt=1, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -235,6 +239,14 @@ class PreparedEffects(BaseModel, frozen=True):
     @cached_property
     def parameter_slots(self) -> dict[str, dict[str, int]]:
         return self.native_graph.parameter_slots()
+
+    @cached_property
+    def auto_pan_advances(self) -> dict[str, np.float32]:
+        return {
+            p.name: np.float32(p.phase_increment(self.sample_rate))
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.AutoPan)
+        }
 
     @cached_property
     def lofi_settings(self) -> dict[str, tuple[np.float32, np.float32]]:
@@ -577,6 +589,10 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.AutoPan):
+                phase = snapshot.processors[processor.name].auto_pan_phase
+                if phase is None or not 0 <= np.float32(phase) < 1:
+                    raise EngineError("Invalid auto-pan snapshot")
             if isinstance(processor, audio_effects.Lofi):
                 memory = snapshot.processors[processor.name].lofi
                 if (
@@ -1367,6 +1383,16 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.AutoPan):
+            dry = ports["input"]
+            assert state.auto_pan_phase is not None
+            wet, state.auto_pan_phase = auto_pan.process(
+                processor,
+                state.auto_pan_phase,
+                self.definition.auto_pan_advances[processor.name],
+                dry,
+            )
+            return _mix(dry, wet, mix), ended["input"]
         if isinstance(processor, audio_effects.Phaser):
             dry = ports["input"]
             assert state.phaser is not None
@@ -1969,6 +1995,7 @@ def prepare(
         audio_digests=digests,
     )
     _ = prepared.convolutions
+    _ = prepared.auto_pan_advances
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     return prepared
@@ -2045,6 +2072,8 @@ def native_live_graph(
                 audio_effects.CapturedBuffer,
             ),
         )
+        else 8
+        if isinstance(p, audio_effects.AutoPan)
         else 7
         if isinstance(p, (audio_effects.ModulatedDelay, audio_effects.Phaser))
         else 4
@@ -2355,6 +2384,16 @@ def native_live_graph(
         elif isinstance(processor, audio_effects.Lofi):
             kinds.append(31)
             parameters[node, [0, 3]] = [processor.bit_reduction, processor.decimation]
+        elif isinstance(processor, audio_effects.AutoPan):
+            kinds.append(32)
+            parameters[node, [0, 3, 4, 5, 6, 7]] = [
+                list(audio_effects.AutoPanWave).index(processor.wave),
+                definition.auto_pan_advances[processor.name],
+                processor.phase_offset,
+                processor.depth,
+                processor.dry,
+                processor.wet,
+            ]
         elif isinstance(processor, audio_effects.Granulator):
             kinds.append(3)
             parameters[node, 3:8] = [
@@ -2761,6 +2800,7 @@ def _initial_state(
         lofi=[[0.0] * lofi.STATE_WIDTH for _ in range(channels)]
         if isinstance(processor, audio_effects.Lofi)
         else None,
+        auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
         frequency_shifter=frequency_shifter.initial_state(channels)
         if isinstance(processor, audio_effects.FrequencyShifter)
         else None,

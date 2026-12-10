@@ -1,5 +1,6 @@
 //! Persistent DSP state and processing shared by effect graph owners.
 
+mod auto_pan;
 mod bitcrusher;
 mod captured_buffer;
 pub(crate) mod controls;
@@ -30,6 +31,7 @@ use crate::queue::{ActionBatch, BATCH_ACTIONS};
 use crate::runtime::controls::ControlBank;
 use crate::runtime::generators::GeneratorBank;
 use crate::runtime::routes::RoutePlan;
+use auto_pan::AutoPan;
 use captured_buffer::CapturedBuffer;
 use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
@@ -94,6 +96,7 @@ pub(crate) struct EffectRuntime {
     waveshapers: Vec<Option<Waveshaper>>,
     rectifiers: Vec<Option<Rectifier>>,
     lofi: Vec<Option<Lofi>>,
+    auto_pans: Vec<Option<AutoPan>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -220,6 +223,7 @@ pub(crate) struct EffectSnapshot {
     waveshapers: Vec<Option<Waveshaper>>,
     rectifiers: Vec<Option<Rectifier>>,
     lofi: Vec<Option<Lofi>>,
+    auto_pans: Vec<Option<AutoPan>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -615,7 +619,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 31)
+        if kinds.iter().any(|v| *v > 32)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -766,8 +770,25 @@ impl EffectRuntime {
         let mut waveshapers = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut rectifiers = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut lofi = (0..nodes).map(|_| None).collect::<Vec<_>>();
+        let mut auto_pans = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 32 {
+                if widths[node + inputs] != 2 || parameters.shape()[1] < 8 {
+                    return Err(PyValueError::new_err(
+                        "Invalid auto-pan layout or parameters",
+                    ));
+                }
+                let values = parameters.as_array();
+                auto_pans[node] = Some(AutoPan::new(
+                    values[[node, 0]],
+                    values[[node, 3]],
+                    values[[node, 4]],
+                    values[[node, 5]],
+                    values[[node, 6]],
+                    values[[node, 7]],
+                )?);
+            }
             if *kind == 31 {
                 if parameters.shape()[1] < 4 {
                     return Err(PyValueError::new_err("Missing LoFi depths"));
@@ -1592,6 +1613,7 @@ impl EffectRuntime {
             waveshapers,
             rectifiers,
             lofi,
+            auto_pans,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -1882,6 +1904,10 @@ impl EffectRuntime {
                         .expect("prepared LoFi")
                         .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
                 }
+                32 => self.auto_pans[node]
+                    .as_mut()
+                    .expect("prepared auto-pan")
+                    .process(&mut self.wet[..channels]),
                 28 => {
                     buffered_drained = self.loopers[node]
                         .as_mut()
@@ -2388,7 +2414,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=31) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=32) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -2765,6 +2791,7 @@ impl EffectRuntime {
             waveshapers: self.waveshapers.clone(),
             rectifiers: self.rectifiers.clone(),
             lofi: self.lofi.clone(),
+            auto_pans: self.auto_pans.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -2864,6 +2891,15 @@ impl EffectRuntime {
                 .zip(&snapshot.phasers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .auto_pans
+                .iter()
+                .zip(&snapshot.auto_pans)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
                     _ => true,
                 })
@@ -3015,6 +3051,7 @@ impl EffectRuntime {
         self.waveshapers.clone_from(&snapshot.waveshapers);
         self.rectifiers.clone_from(&snapshot.rectifiers);
         self.lofi.clone_from(&snapshot.lofi);
+        self.auto_pans.clone_from(&snapshot.auto_pans);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);

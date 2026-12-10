@@ -352,7 +352,7 @@ impl LiveRuntime {
                 || routes != [vec![-1]]
                 || kinds
                     .iter()
-                    .any(|kind| !matches!(kind, 0 | 2 | 5 | 11 | 30 | 31))
+                    .any(|kind| !matches!(kind, 0 | 2 | 5 | 11 | 30..=32))
                 || widths.first() != Some(&2)
                 || widths.get(output_source) != Some(&2)
                 || *maximum < self.maximum_block_frames
