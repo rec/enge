@@ -13,6 +13,7 @@ mod mixer;
 mod multiband;
 mod octave;
 mod phaser;
+mod rectifier;
 mod resonant;
 mod reverb;
 mod spectral_freeze;
@@ -40,6 +41,7 @@ use phaser::Phaser;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rectifier::Rectifier;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
 use spectral_freeze::SpectralFreeze;
@@ -88,6 +90,7 @@ pub(crate) struct EffectRuntime {
     reductions: Vec<f64>,
     reverbs: Vec<Option<Reverb>>,
     waveshapers: Vec<Option<Waveshaper>>,
+    rectifiers: Vec<Option<Rectifier>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -159,6 +162,7 @@ pub(crate) struct EffectSnapshot {
     reductions: Vec<f64>,
     reverbs: Vec<Option<Reverb>>,
     waveshapers: Vec<Option<Waveshaper>>,
+    rectifiers: Vec<Option<Rectifier>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -554,7 +558,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 29)
+        if kinds.iter().any(|v| *v > 30)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -703,8 +707,16 @@ impl EffectRuntime {
         let mut latencies = vec![0; nodes + inputs];
         let mut alignment = Vec::with_capacity(nodes);
         let mut waveshapers = (0..nodes).map(|_| None).collect::<Vec<_>>();
+        let mut rectifiers = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 30 {
+                let amount = parameters.as_array()[[node, 0]];
+                if !(0.0..=1.0).contains(&amount) {
+                    return Err(PyValueError::new_err("Invalid rectifier amount"));
+                }
+                rectifiers[node] = Some(Rectifier::new(widths[node + inputs], amount));
+            }
             if *kind == 26 {
                 if !(-2000.0..=2000.0).contains(&parameters.as_array()[[node, 0]]) {
                     return Err(PyValueError::new_err("Invalid frequency shift"));
@@ -1460,6 +1472,7 @@ impl EffectRuntime {
             reductions: vec![0.0; nodes],
             reverbs,
             waveshapers,
+            rectifiers,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -1737,6 +1750,12 @@ impl EffectRuntime {
                             frame,
                             self.port_ended[[node, 0]],
                         )?;
+                }
+                30 => {
+                    buffered_drained = self.rectifiers[node]
+                        .as_mut()
+                        .expect("prepared rectifier")
+                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
                 }
                 28 => {
                     buffered_drained = self.loopers[node]
@@ -2056,7 +2075,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=29 => buffered_drained,
+                        27..=30 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2229,7 +2248,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28 | 29) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=30) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -2585,6 +2604,7 @@ impl EffectRuntime {
             reductions: self.reductions.clone(),
             reverbs: self.reverbs.clone(),
             waveshapers: self.waveshapers.clone(),
+            rectifiers: self.rectifiers.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -2682,6 +2702,15 @@ impl EffectRuntime {
                 .phasers
                 .iter()
                 .zip(&snapshot.phasers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .rectifiers
+                .iter()
+                .zip(&snapshot.rectifiers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
                     (None, None) => false,
@@ -2815,6 +2844,7 @@ impl EffectRuntime {
         self.reductions.clone_from(&snapshot.reductions);
         self.reverbs.clone_from(&snapshot.reverbs);
         self.waveshapers.clone_from(&snapshot.waveshapers);
+        self.rectifiers.clone_from(&snapshot.rectifiers);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);

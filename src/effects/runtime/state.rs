@@ -346,6 +346,10 @@ impl EffectRuntime {
                     state.set_item("remaining", shaper.remaining)?;
                     value.set_item("waveshaper", state)?;
                 }
+                30 => {
+                    let rectifier = self.rectifiers[node].as_ref().expect("prepared rectifier");
+                    value.set_item("rectifier", rows(rectifier.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -995,6 +999,15 @@ impl EffectRuntime {
                     {
                         return Err(PyValueError::new_err("Invalid waveshaper clock"));
                     }
+                }
+                30 => {
+                    let rectifier = snapshot.rectifiers[node]
+                        .as_mut()
+                        .expect("prepared rectifier");
+                    restore_rows(
+                        rectifier.states.view_mut(),
+                        field(value, "rectifier")?.extract()?,
+                    )?;
                 }
                 5 | 8 | 17 => {
                     let network = if *kind == 8 {

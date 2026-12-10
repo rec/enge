@@ -12,6 +12,52 @@ from waveshaper_oracle import waveshaper_audio
 from enge import _native, effects
 
 
+def test_rectifier_filters_the_signed_blend_and_replays_its_tail(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    graph = effects.serial_graph(
+        audio_effects.AttachmentScope.master,
+        graph_input(),
+        [audio_effects.Rectifier(name="rectify", amount=0.75)],
+        rate,
+    )
+    prepared = effects.prepare(graph, rate)
+    source = np.empty((rate, 2))
+    source[:40000] = [0.25, -0.25]
+    source[40000:] = 0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main")
+    ]
+    offline = effects.OfflineEffects(prepared, "numpy")
+    expected = offline.advance({"main": source}, actions, 0, rate)
+    assert offline.drained
+    np.testing.assert_array_equal(expected[:2], np.zeros((2, 2)))
+    np.testing.assert_allclose(
+        expected[10000:10128], np.broadcast_to([0.25, 0.125], (128, 2)), atol=1e-10
+    )
+    assert np.any(expected[40001:40080])
+    assert not np.any(expected[-128:])
+
+    split = 40037
+    first = effects.OfflineEffects(prepared, "numpy")
+    head = first.advance({"main": source[:split]}, actions, 0, split)
+    saved = effects.EffectSnapshot.model_validate_json(
+        first.snapshot().model_dump_json()
+    )
+    restored = effects.OfflineEffects(prepared, "native")
+    restored.restore(saved)
+    tail = restored.advance({"main": source[split:]}, [], split, rate)
+    assert restored.drained
+    check_audio(
+        tmp_path / "rectifier-portable.wav", np.concatenate((head, tail)), expected
+    )
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained
+    check_audio(tmp_path / "rectifier-native.wav", actual, expected)
+    np.testing.assert_array_equal(replay, actual)
+
+
 @pytest.mark.parametrize("curve", ["soft", "hard", "fold", "half_wave", "full_wave"])
 @pytest.mark.parametrize("bias", [0.0, 0.4])
 def test_waveshaper_matches_independent_oversampling_and_drains(

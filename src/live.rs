@@ -350,7 +350,9 @@ impl LiveRuntime {
         if let Some((_, maximum, pair, sends, returns)) = &sampler_bus {
             if inputs != 1
                 || routes != [vec![-1]]
-                || kinds.iter().any(|kind| !matches!(kind, 0 | 2 | 5 | 11))
+                || kinds
+                    .iter()
+                    .any(|kind| !matches!(kind, 0 | 2 | 5 | 11 | 30))
                 || widths.first() != Some(&2)
                 || widths.get(output_source) != Some(&2)
                 || *maximum < self.maximum_block_frames

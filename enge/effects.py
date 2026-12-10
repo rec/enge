@@ -34,6 +34,7 @@ from . import (
     multiband,
     octave,
     phaser,
+    rectifier,
     resonant,
     routing,
     spectral_freeze,
@@ -167,6 +168,9 @@ class ProcessorState(BaseModel):
     resonant_delay: ResonantDelayState | None = None
     reverb: ReverbState | None = None
     waveshaper: WaveshaperState | None = None
+    rectifier: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -556,6 +560,14 @@ class OfflineEffects:
             raise EngineError("Snapshot belongs to different prepared effects")
         layouts = self.definition.layouts
         for processor in self.definition.definition.processors:
+            if isinstance(processor, audio_effects.Rectifier):
+                memory = snapshot.processors[processor.name].rectifier
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(len(row) != rectifier.STATE_WIDTH for row in memory)
+                ):
+                    raise EngineError("Invalid rectifier snapshot")
             if isinstance(processor, audio_effects.DynamicEQ):
                 state = snapshot.processors[processor.name]
                 dynamic_eq.validate_state(
@@ -1311,6 +1323,13 @@ class OfflineEffects:
                 processor.curve,
                 self.waveshaper_coefficients,
                 ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.Rectifier):
+            dry = ports["input"]
+            assert state.rectifier is not None
+            wet, drained = rectifier.process(
+                state.rectifier, dry, processor.amount, ended["input"]
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.Phaser):
@@ -2277,6 +2296,9 @@ def native_live_graph(
                     band.a2,
                 ]
                 filter_rows.append([node, 4, parameter, processor.state_floor, 0, 0, 0])
+        elif isinstance(processor, audio_effects.Rectifier):
+            kinds.append(30)
+            parameters[node, 0] = processor.amount
         elif isinstance(processor, audio_effects.Granulator):
             kinds.append(3)
             parameters[node, 3:8] = [
@@ -2664,6 +2686,9 @@ def _initial_state(
         gate=GateState() if isinstance(processor, audio_effects.Gate) else None,
         waveshaper=waveshaper.initial_state(channels)
         if isinstance(processor, audio_effects.Waveshaper)
+        else None,
+        rectifier=[[0.0] * rectifier.STATE_WIDTH for _ in range(channels)]
+        if isinstance(processor, audio_effects.Rectifier)
         else None,
         frequency_shifter=frequency_shifter.initial_state(channels)
         if isinstance(processor, audio_effects.FrequencyShifter)
