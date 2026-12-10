@@ -72,6 +72,13 @@ pub(crate) fn fill_callback_control(
         }
     };
     let mut value = transform(initial);
+    let bounds = points.iter().fold(
+        (
+            f64::from(state.current).min(0.0),
+            f64::from(state.current).max(1.0),
+        ),
+        |(minimum, maximum), &point| (minimum.min(point), maximum.max(point)),
+    );
     if !value.is_finite() {
         return Err(NativeError::Message(
             "Callback control step exceeds arithmetic range",
@@ -100,10 +107,7 @@ pub(crate) fn fill_callback_control(
             value = next;
         } else if step == 0.0 {
             let increment = (next - value) / length as f32;
-            for (index, frame) in output[cursor..offset].iter_mut().enumerate() {
-                *frame = f64::from(value + increment * index as f32);
-            }
-            value += increment * length as f32;
+            value = fill_linear_ramp(&mut output[cursor..offset], value, increment);
             cursor = offset;
         } else if (next - value).abs() < step {
             output[cursor..offset].fill(f64::from(value));
@@ -125,5 +129,63 @@ pub(crate) fn fill_callback_control(
     }
     output[cursor..].fill(f64::from(value));
     state.smooth(output, smooth_frames);
+    if step == 0.0 {
+        // Keep the rounded target for the next callback, but do not feed a
+        // floating-point overshoot into the bounded modulation route.
+        for value in output {
+            *value = value.clamp(bounds.0, bounds.1);
+        }
+        state.current = f64::from(state.current).clamp(bounds.0, bounds.1) as f32;
+    }
     Ok(())
+}
+
+fn fill_linear_ramp(output: &mut [f64], mut value: f32, increment: f32) -> f32 {
+    // Pinned sfizz's optimized ramp advances four lanes through complete
+    // groups of 16. The scalar tail restarts from the fused prefix endpoint.
+    let prefix = output.len() / 16 * 16;
+    let (groups, tail) = output.split_at_mut(prefix);
+    if prefix != 0 {
+        let mut lanes = [0.0, 1.0, 2.0, 3.0].map(|i| increment.mul_add(i, value));
+        let advance = 4.0 * increment;
+        for group in groups.chunks_exact_mut(4) {
+            for (frame, lane) in group.iter_mut().zip(&mut lanes) {
+                *frame = f64::from(*lane);
+                *lane += advance;
+            }
+        }
+        value = increment.mul_add(prefix as f32, value);
+    }
+    for frame in tail {
+        *frame = f64::from(value);
+        value += increment;
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallbackControlState, fill_callback_control};
+
+    #[test]
+    fn a_rounded_ramp_endpoint_retargets_the_next_callback() {
+        let mut state = CallbackControlState::new(0.0);
+        let mut output = [0.0; 256];
+        fill_callback_control(
+            &[0.0, 1.0],
+            0.0,
+            96,
+            0.0,
+            [(179, 1.0)],
+            &mut state,
+            &mut output,
+        )
+        .unwrap();
+        let previous_current = state.current;
+        let previous_increment = state.increment;
+        fill_callback_control(&[0.0, 1.0], 0.0, 96, 1.0, [], &mut state, &mut output).unwrap();
+        let retargeted = previous_current + (1.0 - previous_current) / 96.0;
+        assert_eq!(output[0], f64::from(retargeted));
+        assert!(output[0] < f64::from(previous_current + previous_increment));
+    }
 }
