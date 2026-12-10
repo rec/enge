@@ -42,11 +42,36 @@ rendering exchange this state. Native opaque snapshots preserve the same DSP
 state together with generator clocks and prepared graph identity. Malformed
 levels and delay layouts are rejected before replacing native state.
 
+## Auto-wah and envelope filters
+
+Connect a `Follower` to the input you want to measure and a resonant `Filter`
+to the input you want to color. Use the same input for a self-triggered envelope
+filter or a named host input for sidechain control. Bind the follower's output
+and route it to the filter stage's `<stage>-cutoff_hz` parameter in Hz.
+
+For a bandpass sweep from 400 to 2,400 Hz, set the filter base cutoff to
+400 Hz and Q to 2. Add 0 Hz at follower level 0 and 2,000 Hz at level 1.
+Declare a cutoff range covering both endpoints. A 5 ms attack opens the
+filter on a transient and a 10 ms release returns it toward 400 Hz. Use a
+source range that covers the detector's actual peak amplitude. For audio
+above unity, widen that range and use a flat mapping above level 1 if the
+sweep should stay within 2,400 Hz.
+
+This composition has zero intrinsic latency. When the sidechain ends, the
+filter continues processing main audio while the cutoff returns to its base.
+Ordinary filter mix and bypass controls remain available during that release.
+
+## Verification
+
 Regressions use one-second 48 kHz WAVs and analytical attack/release curves.
 They cover linked negative-channel peaks, instantaneous response, independent
 input endings, mixed follower/enveLFO add/multiply routes, delayed analysis or
 audio paths, portable/opaque replay, malformed-state rejection, source-domain
 failure, complete failed-block silence and restore recovery.
+The auto-wah regression compares the cutoff against a closed-form attack and
+release curve, then verifies NumPy and native offline snapshot exchange and
+native live replay. The five focused tests pass with callback allocation
+auditing enabled.
 
 The ordinary full suite passes 3,293 tests with 29 optional Rubber Band skips.
 All four focused follower regressions pass; the related 60-test control/runtime

@@ -87,7 +87,7 @@ without treating them as complete families.
 | F5 | Tilt EQ / tone control | Pending complementary/shelving profiles. |
 | F6 | Comb, notch bank, tuned resonator bank | Single notch exists; bank/tuning/decay profiles pending. |
 | F7 | Formant / vowel filter | Pending resonator-bank profiles/presets. |
-| F8 | Auto-wah / envelope filter | Pending follower-to-cutoff integration. |
+| F8 | Auto-wah / envelope filter | Follower-to-cutoff composition works with a self or host sidechain. The bandpass profile has an analytical cutoff regression, cross-backend offline restore and exact native live replay. See [follower effects](../doc/follower-effects.md). |
 | F9 | Dynamic notch / spectral suppression | Pending detector-driven filtering/masking. |
 | M1 | Ring / cross modulation and generated-carrier amplitude modulation | Multiply exists; generated carrier/DC-removal/depth profiles pending. |
 | M2 | Auto-pan / spatial LFO | Pending matrix processor plus enveLFO routes. |
@@ -107,7 +107,7 @@ without treating them as complete families.
 | R4 | Granular / particle delay | Granulator history exists; named delay profiles pending. |
 | R5 | Amplitude, pitch, shimmer and resonator freeze | Pending distinct capture/retention/release profiles. |
 | A1 | Spectral morph | Pending F3/FFT infrastructure and morph contract. |
-| A2 | Keyed reverb / ducked delay | Pending P2/P3 and explicit detector-driven wet/feedback controls. |
+| A2 | Keyed reverb / ducked delay | The keyed compressor runs on the wet send before the dry/wet mixer. Both profiles have analytical wet-gain and input-end regressions across NumPy, native offline and native live, with live snapshot replay. See [compressor effects](../doc/compressor-effects.md). |
 | A3 | Audio-driven filter / pitch tracker | Pending analysis outputs, confidence and fallback policy; no implied MIDI extraction. |
 | A4 | Correlation, stereo linking, phase scope | Pending bounded analysis/metering outputs. |
 | F10 | Spectral delay | Pending bounded per-band/bin histories and phase reconstruction. |

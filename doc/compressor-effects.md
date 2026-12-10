@@ -40,6 +40,25 @@ becomes silence and permits recovery; an ended signal ends the compressor's
 output. Native live input-end and stop actions use the same contract, including
 independent detector endings. Their state survives native snapshot replay.
 
+## Keyed reverb and ducked delay
+
+Split the primary signal into dry and wet branches. Feed the wet branch through
+fully wet `Reverb` or `TapDelay`, then connect its output to a fully wet
+`Compressor` on the `input` port. Connect the key source to `detector`. Sum the
+compressor output and the original dry branch in a two-port `Mixer`. The two
+mixer gains set the independent dry and wet levels.
+
+The key attenuates only the wet output. The reverb or delay keeps accumulating
+and decaying normally while the compressor reduces its level. When the detector
+ends, the compressor releases the wet gain over its configured time constant.
+When the primary input ends, the mixer can still emit the wet processor's
+remaining tail. This profile leaves delay feedback at its authored value.
+
+The wet-send regressions compare both compositions against the unkeyed wet
+signal with closed-form attack and release. They cover independent detector
+and source endings in NumPy, native offline and native live, with exact live
+snapshot replay and the callback allocation audit enabled.
+
 ## Verification
 
 Twelve numerical/audio regressions compare the static knee against known transfer values and

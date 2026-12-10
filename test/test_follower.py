@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -6,7 +7,7 @@ from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
 
-from enge import _native, effects
+from enge import _native, effects, filters
 
 
 def follower_graph() -> audio_effects.EffectGraph:
@@ -155,6 +156,85 @@ def test_follower_linked_peak_attack_release_end_and_portable_replay(
     assert drained
     check_audio(tmp_path / "follower-callback.wav", actual, expected)
     check_audio(tmp_path / "follower-replay.wav", replay, actual)
+
+
+def test_auto_wah_follows_a_sidechain_into_resonant_cutoff(tmp_path: Path) -> None:
+    raw = follower_graph().model_dump(mode="json")
+    wah = {
+        "name": "wah",
+        "response": "bandpass",
+        "cutoff_hz": 400,
+        "q": 2,
+    }
+    raw["processors"][0] = {"kind": "filter", "name": "gain", "filters": [wah]}
+    parameter = raw["modulation"]["parameters"][0]
+    target = {"name": "gain", "parameter": "wah-cutoff_hz"}
+    parameter.update(target=target, unit="hz", default=400, minimum=400, maximum=2400)
+    raw["modulation"]["routes"][0].update(
+        target=target,
+        unit="hz",
+        points=[{"input": 0, "amount": 0}, {"input": 1, "amount": 2000}],
+    )
+    graph = audio_effects.EffectGraph.model_validate(raw)
+    prepared = effects.prepare(graph, 48000)
+    assert prepared.latency_frames == 0
+
+    frames = np.arange(48000)
+    source = np.column_stack(
+        [0.2 * np.sin(2 * np.pi * f * frames / 48000) for f in (440, 1500)]
+    )
+    peak = np.repeat([0, 0.8, 0, 0], 12000)
+    inputs = {"main": source, "detector": np.column_stack([peak / 2, -peak])}
+    attack = 0.8 * (1 - np.exp(-np.arange(1, 12001) / 240))
+    release = attack[-1] * np.exp(-np.arange(1, 24001) / 480)
+    cutoff = 400 + 2000 * np.concatenate([np.zeros(12000), attack, release])
+    processor = next(p for p in graph.processors if isinstance(p, audio_effects.Filter))
+    values = np.column_stack([cutoff, np.full_like(cutoff, 2)])[:, None, :]
+    expected, _ = filters.filter_samples(
+        processor.filters,
+        filters.initial_states(processor.filters, 2),
+        source,
+        values,
+        48000,
+    )
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=24000, ordinal=0, input="detector")
+    ]
+    split = 24117
+    backend_pairs: list[
+        tuple[Literal["numpy", "native"], Literal["numpy", "native"]]
+    ] = [
+        ("numpy", "native"),
+        ("native", "numpy"),
+    ]
+    for origin, target_backend in backend_pairs:
+        renderer = effects.OfflineEffects(prepared, origin)
+        head = renderer.advance(
+            {n: a[:split] for n, a in inputs.items()}, actions, 0, split
+        )
+        resumed = effects.OfflineEffects(prepared, target_backend)
+        resumed.restore(
+            effects.EffectSnapshot.model_validate_json(
+                renderer.snapshot().model_dump_json()
+            )
+        )
+        blocks = [head]
+        for start in range(split, 48000, 751):
+            end = min(start + 751, 48000)
+            blocks.append(
+                resumed.advance(
+                    {n: a[start:end] for n, a in inputs.items()}, [], start, end
+                )
+            )
+        check_audio(
+            tmp_path / f"auto-wah-{origin}-{target_backend}.wav",
+            np.concatenate(blocks),
+            expected,
+        )
+    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    assert not drained
+    check_audio(tmp_path / "auto-wah-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
 
 
 @pytest.mark.parametrize("delayed_path", ["detector", "audio"])

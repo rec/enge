@@ -74,6 +74,97 @@ def test_reverb_impulse_obeys_injection_and_output_matrices(
     check_audio(tmp_path / "network-replay.wav", replay, callback)
 
 
+@pytest.mark.parametrize("wet_processor", ["reverb", "delay"])
+def test_sidechain_ducks_only_the_wet_send(tmp_path: Path, wet_processor: str) -> None:
+    wet = reverb_graph()
+    if wet_processor == "delay":
+        wet = effects.serial_graph(
+            audio_effects.AttachmentScope.master,
+            wet.inputs[0],
+            [
+                audio_effects.TapDelay(
+                    name="room",
+                    delay_seconds=0.01,
+                    maximum_delay_seconds=0.01,
+                    feedback=0.4,
+                    mix=1,
+                )
+            ],
+            48000,
+        )
+    main = audio_effects.InputSource(input="main")
+    detector = audio_effects.InputSource(input="detector")
+    graph = audio_effects.EffectGraph(
+        scope="master",
+        inputs=[
+            *wet.inputs,
+            audio_effects.GraphInput(
+                name="detector",
+                channels=["mono"],
+                source=audio_effects.HostStream(stream="detector"),
+            ),
+        ],
+        processors=[
+            *wet.processors,
+            audio_effects.Compressor(
+                name="duck",
+                threshold_db=-20,
+                ratio=2,
+                knee_db=0,
+                attack_seconds=0.005,
+                release_seconds=0.01,
+            ),
+            audio_effects.Mixer(
+                name="sum",
+                inputs=[audio_effects.MixerInput(name=n) for n in ("dry", "wet")],
+            ),
+        ],
+        connections=[
+            *wet.connections,
+            audio_effects.Connection(processor="duck", port="input", source=wet.output),
+            audio_effects.Connection(
+                processor="duck", port="detector", source=detector
+            ),
+            audio_effects.Connection(processor="sum", port="dry", source=main),
+            audio_effects.Connection(
+                processor="sum",
+                port="wet",
+                source=audio_effects.ProcessorSource(processor="duck"),
+            ),
+        ],
+        output=audio_effects.ProcessorSource(processor="sum"),
+        maximum_block_frames=48000,
+    )
+    prepared = effects.prepare(graph, 48000)
+    frames = np.arange(48000)
+    source = np.column_stack(
+        [0.2 * np.sin(2 * np.pi * f * frames / 48000) for f in (220, 333)]
+    )
+    source[31000:] = 0
+    key = np.repeat([0.0, 1.0, 0.0, 0.0], 12000)[:, None]
+    source_end = audio_effects.InputEndAction(tick=31000, ordinal=0, input="main")
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=24000, ordinal=0, input="detector"),
+        source_end,
+    ]
+    wet_only = effects.OfflineEffects(effects.prepare(wet, 48000)).advance(
+        {"main": source}, [source_end], 0, 48000
+    )
+    attack = -10 * (1 - np.exp(-np.arange(1, 12001) / 240))
+    release = attack[-1] * np.exp(-np.arange(1, 24001) / 480)
+    reduction = np.concatenate([np.zeros(12000), attack, release])
+    expected = source + wet_only * 10 ** (reduction[:, None] / 20)
+    inputs = {"main": source, "detector": key}
+    for backend in ("numpy", "native"):
+        actual = effects.OfflineEffects(prepared, backend).advance(
+            inputs, actions, 0, 48000
+        )
+        check_audio(tmp_path / f"wet-send-{backend}.wav", actual, expected)
+    actual, replay, _ = callback_audio(prepared, inputs, actions)
+    check_audio(tmp_path / "wet-send-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
 @pytest.mark.parametrize("channels", [1, 2])
 def test_reverb_zero_mix_preserves_the_declared_dry_mapping(
     tmp_path: Path, channels: int
