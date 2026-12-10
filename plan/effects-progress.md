@@ -96,11 +96,11 @@ without treating them as complete families.
 | M5 | Sample-and-hold modulation | Shared enveLFO execution exists; audio/control capture profile pending. |
 | M6 | Follower-controlled gain/filter/delay/drive | Pending reusable audio-derived modulation sources. |
 | S1 | Stereo panner, width, rotation, binaural balance | Pending explicit channel matrices and pan laws. |
-| S2 | Surround up/down-mix | Named stereo/5.1/7.1 layouts and explicit matrices approved; processors pending. |
-| S3 | Ambisonic encode / rotate / decode | First-order ACN/SN3D approved; processors pending. |
+| S2 | Surround up/down-mix | Verified explicit stereo/5.1/7.1 matrices in NumPy, native offline and native live, with headroom, input end and live snapshot coverage. See [utility effects](../doc/utility-effects.md). |
+| S3 | Ambisonic encode / rotate / decode | Verified first-order ACN/SN3D static encoding, rotation and explicit speaker decoding using prepared channel matrices. See [utility effects](../doc/utility-effects.md). |
 | S4 | Binaural / HRTF | Pending directional assets, interpolation, convolution and head-control contract. |
 | S5 | Doppler / distance | Pending host-supplied trajectory, fractional delay, gain/filter mapping. |
-| S6 | Early reflections | Pending sparse spatial multitap profile. |
+| S6 | Early reflections | Verified a sparse no-feedback multitap profile with per-reflection arrival, gain and placement, including the tail after input end and native replay. See [delay effects](../doc/delay-effects.md). |
 | R1 | Noise gate, hum/DC remover, click reducer, denoiser | Pending explicit conservative repair profiles; share U1/U6 where applicable. |
 | R2 | Vinyl, tape, radio, telephone, speaker simulation | Pending declared compositions/presets, adding state only where required. |
 | R3 | Glitch, buffer repeat, dropout, slice rearrangement | Pending bounded capture and deterministic scheduling. |

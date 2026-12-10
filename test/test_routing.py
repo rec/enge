@@ -1,4 +1,4 @@
-from math import cos, pi, sin
+from math import cos, pi, sin, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -135,6 +135,141 @@ def test_named_routing_presets_match_explicit_channel_transforms(
     assert drained
     check_audio(tmp_path / f"{kind}-callback.wav", callback, expected)
     check_audio(tmp_path / f"{kind}-replay.wav", replay, callback)
+
+
+@pytest.mark.parametrize("rear_pair", [False, True], ids=["5.1", "7.1"])
+def test_surround_matrices_keep_named_channels_and_explicit_headroom(
+    tmp_path: Path, rear_pair: bool
+) -> None:
+    stereo = ["left", "right"]
+    surround = [*stereo, "center", "lfe", "side-left", "side-right"]
+    if rear_pair:
+        surround.extend(["rear-left", "rear-right"])
+    minus_three_db = sqrt(0.5)
+    minus_six_db = 0.5
+    upmix = [
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [minus_three_db, minus_three_db],
+        [0.0, 0.0],
+        [minus_six_db, 0.0],
+        [0.0, minus_six_db],
+    ]
+    downmix = [
+        [1.0, 0.0, minus_three_db, 0.0, minus_three_db, 0.0],
+        [0.0, 1.0, minus_three_db, 0.0, 0.0, minus_three_db],
+    ]
+    if rear_pair:
+        upmix.extend([[minus_six_db, 0.0], [0.0, minus_six_db]])
+        downmix[0].extend([minus_six_db, 0.0])
+        downmix[1].extend([0.0, minus_six_db])
+    time = np.arange(48000) / 48000
+    source = np.sin(
+        2 * pi * time[:, None] * np.arange(220, 220 + 37 * len(surround), 37)
+    )
+    source[32000:] = 0
+    left, right, center, _, side_left, side_right = source[:, :6].T
+    expected_down = np.column_stack(
+        [
+            left + minus_three_db * (center + side_left),
+            right + minus_three_db * (center + side_right),
+        ]
+    )
+    expected_up = np.column_stack(
+        [
+            left,
+            right,
+            minus_three_db * (left + right),
+            np.zeros_like(left),
+            0.5 * left,
+            0.5 * right,
+        ]
+    )
+    if rear_pair:
+        expected_down += 0.5 * source[:, 6:]
+        expected_up = np.column_stack([expected_up, 0.5 * left, 0.5 * right])
+    assert np.max(np.abs(expected_down)) > 1
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=32000, ordinal=0, input="main")
+    ]
+    for mode, ins, outs, coefficients, audio, expected in (
+        ("up", stereo, surround, upmix, source[:, :2], expected_up),
+        ("down", surround, stereo, downmix, source, expected_down),
+    ):
+        graph = matrix_graph(
+            [
+                audio_effects.ChannelMatrix(
+                    name="route",
+                    input_channels=ins,
+                    output_channels=outs,
+                    coefficients=coefficients,
+                )
+            ]
+        )
+        prepared = effects.prepare(graph, 48000)
+        assert prepared.channels == outs
+        assert prepared.latency_frames == 0
+        for backend in ("numpy", "native"):
+            renderer = effects.OfflineEffects(prepared, backend)
+            actual = renderer.advance({"main": audio}, actions, 0, 48000)
+            assert renderer.drained
+            check_audio(tmp_path / f"surround-{mode}-{backend}.wav", actual, expected)
+        callback, replay, drained = callback_audio(prepared, {"main": audio}, actions)
+        assert drained
+        check_audio(tmp_path / f"surround-{mode}-callback.wav", callback, expected)
+        np.testing.assert_array_equal(callback, replay)
+
+
+def test_ambisonic_encode_yaw_and_decode_route_each_point_source(
+    tmp_path: Path,
+) -> None:
+    sources = ["source-a", "source-b", "source-c", "source-d"]
+    speakers = ["sphere-a", "sphere-b", "sphere-c", "sphere-d"]
+    acn = ["w", "y", "z", "x"]
+    directions = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / sqrt(3)
+    x, y, z = directions.T
+    encode = audio_effects.ChannelMatrix(
+        name="encode",
+        input_channels=sources,
+        output_channels=acn,
+        coefficients=np.stack([np.ones(4), -x, z, y]).tolist(),
+    )
+    yaw = audio_effects.ChannelMatrix(
+        name="yaw",
+        input_channels=acn,
+        output_channels=acn,
+        coefficients=[[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, -1, 0, 0]],
+    )
+    decode = audio_effects.ChannelMatrix(
+        name="decode",
+        input_channels=acn,
+        output_channels=speakers,
+        coefficients=(np.column_stack([np.ones(4), 3 * y, 3 * z, 3 * x]) / 4).tolist(),
+    )
+    time = np.arange(48000) / 48000
+    source = 0.3 * np.sin(2 * pi * time[:, None] * np.array([220, 330, 440, 550]))
+    source[32000:] = 0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=32000, ordinal=0, input="main")
+    ]
+    expected_field = np.column_stack(
+        [source.sum(axis=1), source @ y, source @ z, source @ x]
+    )
+    for path, processors, expected in (
+        ("field", [encode, yaw], expected_field),
+        ("speakers", [encode, yaw, decode], source),
+    ):
+        prepared = effects.prepare(matrix_graph(processors), 48000)
+        assert prepared.latency_frames == 0
+        for backend in ("numpy", "native"):
+            renderer = effects.OfflineEffects(prepared, backend)
+            actual = renderer.advance({"main": source}, actions, 0, 48000)
+            assert renderer.drained
+            check_audio(tmp_path / f"ambisonic-{path}-{backend}.wav", actual, expected)
+        actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+        assert drained
+        check_audio(tmp_path / f"ambisonic-{path}-callback.wav", actual, expected)
+        np.testing.assert_array_equal(actual, replay)
 
 
 @pytest.mark.parametrize("failure", ["product", "sum", "action"])

@@ -65,6 +65,57 @@ All 13 focused tests pass. Their callback audit records zero heap operations in
 suite passed 1,519 tests. The subsequent mixer and crossfader implementation
 is documented in [mixing profiles](mixer-effects.md).
 
+## Stereo, 5.1 and 7.1 routing
+
+Use the ordered names `left`, `right`, `center`, `lfe`, `side-left`,
+and `side-right` for the 5.1 composition. The 7.1 composition adds
+`rear-left` and `rear-right` in that order. Reorder a source with a matrix
+first if its channel order differs.
+
+The following are explicit example coefficients. A coefficient omitted from a
+row is zero. Let `a = 1/sqrt(2)` and `b = 1/2`.
+
+| Output | Stereo to surround | Surround to stereo |
+| --- | --- | --- |
+| Left | Left | Left + a × (center + side-left) + b × rear-left |
+| Right | Right | Right + a × (center + side-right) + b × rear-right |
+| Center | a × (left + right) | |
+| LFE | Silence | |
+| Side pair | b × the corresponding front channel | |
+| Rear pair, 7.1 only | b × the corresponding front channel | |
+
+Omit the rear terms when downmixing 5.1. The downmix leaves the authored
+coefficient sums intact, so correlated inputs can exceed unity. Scale the
+matrix rows to choose a headroom policy. This example leaves LFE silent on
+upmix and excludes LFE from the downmix. Supply a separate bass-management path
+when the destination needs one.
+
+## First-order Ambisonics
+
+The static composition uses `ChannelMatrix` with ACN channel order `w`, `y`,
+`z`, `x` and SN3D normalization. For a point source in unit direction
+`(x, y, z)`, use the encoding column `[1, y, z, x]`. Positive X is front,
+positive Y is left and positive Z is up. To encode several point sources,
+use one column per source and keep the output rows in ACN order.
+[First-order Ambisonic encoding](https://ringbuffer.org/spatial_audio/ambisonics/ambisonics-encoding/).
+
+For static rotation, leave W untouched and apply the desired 3D rotation to
+the directional channels with the rows and columns arranged as Y, Z, X. For
+positive yaw angle `a`, the result is `Y' = Y cos(a) + X sin(a)`,
+`Z' = Z`, and `X' = X cos(a) - Y sin(a)`.
+
+The decoder takes explicit per-speaker rows in the same ACN order. For the
+regular tetrahedron with unit directions proportional to `(1,1,1)`,
+`(1,-1,-1)`, `(-1,1,-1)`, and `(-1,-1,1)`, a basic decoder uses one row
+`[1, 3y, 3z, 3x]/4` per speaker. Use a decoder prepared for the actual
+speaker geometry for other layouts. No speaker arrangement is inferred from
+the number of output channels.
+
+The surround and Ambisonic regressions check both render backends and native
+live processing, including input end and exact live snapshot replay. The
+Ambisonic regression checks the rotated field before decoding as well as the
+individual speaker signals after decoding.
+
 ## Validation and timing
 
 The full ordinary suite passed 3,277 tests with 29 optional Rubber Band skips.

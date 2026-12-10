@@ -40,6 +40,19 @@ threshold, updating it as each history cell is overwritten; callbacks do not
 rescan the entire delay buffer. Native live input-end and stop actions now use
 the same drain rule and survive snapshot replay.
 
+## Early reflections
+
+Use the existing `multitap_graph` composition to place a sparse set of
+reflections around the direct input. Each `DelayTap` declares an arrival time,
+maximum delay, gain and placement. For a mono source, positions from -1 to 1
+use equal-power stereo pan. A named stereo source uses attenuation-only
+balance. The direct signal has its own mixer gain.
+
+One short-room profile places taps at 5, 8 and 16 ms, with gains of -6, -9
+and -12 dB and positions of -1, 1 and 0, respectively. The taps have no
+feedback and the direct path adds no graph latency. Input end still allows
+already recorded reflections to reach their scheduled output frames.
+
 ## State and verification
 
 Python JSON snapshots retain history, write position, all head gains/delays,

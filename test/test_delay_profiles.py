@@ -26,6 +26,54 @@ def delayed_audio(source: np.ndarray, frames: float) -> np.ndarray:
     )
 
 
+def test_early_reflections_keep_spatially_placed_taps_after_input_end(
+    tmp_path: Path,
+) -> None:
+    graph = audio_effects.multitap_graph(
+        "reflections",
+        audio_effects.AttachmentScope.master,
+        audio_effects.GraphInput(
+            name="main", channels=["mono"], source=audio_effects.MainStream()
+        ),
+        [
+            audio_effects.DelayTap(
+                name=name,
+                delay_seconds=frame / 48000,
+                maximum_delay_seconds=0.05,
+                gain_db=gain,
+                pan=pan,
+            )
+            for name, frame, gain, pan in (
+                ("left", 240, -6, -1),
+                ("right", 384, -9, 1),
+                ("rear", 768, -12, 0),
+            )
+        ],
+        48000,
+    )
+    prepared = effects.prepare(graph, 48000)
+    assert prepared.latency_frames == 0
+    source = np.zeros((48000, 1))
+    source[23750] = 0.5
+    expected = np.zeros((48000, 2))
+    expected[23750] = 0.5 / np.sqrt(2)
+    expected[23990, 0] = 0.5 * 10 ** (-6 / 20)
+    expected[24134, 1] = 0.5 * 10 ** (-9 / 20)
+    expected[24518] = 0.5 * 10 ** (-12 / 20) / np.sqrt(2)
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=23751, ordinal=0, input="main")
+    ]
+    for backend in ("numpy", "native"):
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, 48000)
+        assert renderer.drained
+        check_audio(tmp_path / f"reflections-{backend}.wav", actual, expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained
+    check_audio(tmp_path / "reflections-live.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
 @pytest.mark.parametrize("stereo", [False, True])
 def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
     tmp_path: Path, stereo: bool
