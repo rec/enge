@@ -35,6 +35,7 @@ from . import (
     mixer,
     multiband,
     octave,
+    peak_follower_limiter,
     phaser,
     rectifier,
     resonant,
@@ -177,6 +178,9 @@ class ProcessorState(BaseModel):
     auto_pan_phase: float | None = Field(
         default=None, ge=0, lt=1, exclude_if=lambda v: v is None
     )
+    peak_follower_limiter: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -247,6 +251,10 @@ class PreparedEffects(BaseModel, frozen=True):
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
         }
+
+    @cached_property
+    def peak_follower_limiter_poles(self) -> tuple[np.float32, np.float32, np.float32]:
+        return peak_follower_limiter.coefficients(self.sample_rate)
 
     @cached_property
     def lofi_settings(self) -> dict[str, tuple[np.float32, np.float32]]:
@@ -589,6 +597,16 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.PeakFollowerLimiter):
+                memory = snapshot.processors[processor.name].peak_follower_limiter
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(
+                        len(row) != peak_follower_limiter.STATE_WIDTH for row in memory
+                    )
+                ):
+                    raise EngineError("Invalid peak follower limiter snapshot")
             if isinstance(processor, audio_effects.AutoPan):
                 phase = snapshot.processors[processor.name].auto_pan_phase
                 if phase is None or not 0 <= np.float32(phase) < 1:
@@ -949,6 +967,7 @@ class OfflineEffects:
                     audio_effects.Mixer,
                     audio_effects.Crossfader,
                     audio_effects.Follower,
+                    audio_effects.PitchTracker,
                 ),
             )
             assert not isinstance(processor, audio_effects.MultibandCompressor)
@@ -1382,6 +1401,16 @@ class OfflineEffects:
             assert state.lofi is not None
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.PeakFollowerLimiter):
+            dry = ports["input"]
+            assert state.peak_follower_limiter is not None
+            wet, drained = peak_follower_limiter.process(
+                state.peak_follower_limiter,
+                dry,
+                self.definition.peak_follower_limiter_poles,
+                ended["input"],
+            )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.AutoPan):
             dry = ports["input"]
@@ -1881,6 +1910,8 @@ def prepare(
     authored = definition
     native_graph = _native.PreparedEffectGraph(authored.model_dump_json())
     definition = synth.expand_patch_outputs(authored)
+    if any(isinstance(p, audio_effects.PitchTracker) for p in definition.processors):
+        raise EngineError("Pitch trackers require an enge analysis renderer")
     order, layouts, channels, latencies = native_graph.topology(sample_rate)
     if tempo_map is None and any(
         g.clock == "beats" for g in definition.envelfos.values()
@@ -2087,7 +2118,14 @@ def native_live_graph(
             ),
         )
         else 5
-        if isinstance(p, (audio_effects.Limiter, audio_effects.Looper))
+        if isinstance(
+            p,
+            (
+                audio_effects.Limiter,
+                audio_effects.Looper,
+                audio_effects.PeakFollowerLimiter,
+            ),
+        )
         else 3
         for p in ordered
     ]
@@ -2133,6 +2171,7 @@ def native_live_graph(
                     audio_effects.Mixer,
                     audio_effects.Crossfader,
                     audio_effects.Follower,
+                    audio_effects.PitchTracker,
                     audio_effects.MultibandCompressor,
                 ),
             )
@@ -2394,6 +2433,9 @@ def native_live_graph(
                 processor.dry,
                 processor.wet,
             ]
+        elif isinstance(processor, audio_effects.PeakFollowerLimiter):
+            kinds.append(33)
+            parameters[node, [0, 3, 4]] = definition.peak_follower_limiter_poles
         elif isinstance(processor, audio_effects.Granulator):
             kinds.append(3)
             parameters[node, 3:8] = [
@@ -2612,6 +2654,7 @@ def _initial_state(
                 audio_effects.Mixer,
                 audio_effects.Crossfader,
                 audio_effects.Follower,
+                audio_effects.PitchTracker,
                 audio_effects.MultibandCompressor,
             ),
         )
@@ -2801,6 +2844,11 @@ def _initial_state(
         if isinstance(processor, audio_effects.Lofi)
         else None,
         auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
+        peak_follower_limiter=[
+            [0.0] * peak_follower_limiter.STATE_WIDTH for _ in range(channels)
+        ]
+        if isinstance(processor, audio_effects.PeakFollowerLimiter)
+        else None,
         frequency_shifter=frequency_shifter.initial_state(channels)
         if isinstance(processor, audio_effects.FrequencyShifter)
         else None,

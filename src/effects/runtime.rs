@@ -14,6 +14,7 @@ mod matrix;
 mod mixer;
 mod multiband;
 mod octave;
+mod peak_follower_limiter;
 mod phaser;
 mod rectifier;
 mod resonant;
@@ -41,6 +42,7 @@ use matrix::RoutingMatrix;
 use mixer::Mixer;
 use numpy::ndarray::{Array2, Array3, ArrayView1, Axis, Slice};
 use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use peak_follower_limiter::PeakFollowerLimiter;
 use phaser::Phaser;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -97,6 +99,7 @@ pub(crate) struct EffectRuntime {
     rectifiers: Vec<Option<Rectifier>>,
     lofi: Vec<Option<Lofi>>,
     auto_pans: Vec<Option<AutoPan>>,
+    peak_follower_limiters: Vec<Option<PeakFollowerLimiter>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -224,6 +227,7 @@ pub(crate) struct EffectSnapshot {
     rectifiers: Vec<Option<Rectifier>>,
     lofi: Vec<Option<Lofi>>,
     auto_pans: Vec<Option<AutoPan>>,
+    peak_follower_limiters: Vec<Option<PeakFollowerLimiter>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -619,7 +623,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 32)
+        if kinds.iter().any(|v| *v > 33)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -771,8 +775,21 @@ impl EffectRuntime {
         let mut rectifiers = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut lofi = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut auto_pans = (0..nodes).map(|_| None).collect::<Vec<_>>();
+        let mut peak_follower_limiters = vec![None; nodes];
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 33 {
+                if parameters.shape()[1] < 5 {
+                    return Err(PyValueError::new_err(
+                        "Missing peak follower limiter coefficients",
+                    ));
+                }
+                let values = parameters.as_array();
+                peak_follower_limiters[node] = Some(PeakFollowerLimiter::new(
+                    widths[node + inputs],
+                    [values[[node, 0]], values[[node, 3]], values[[node, 4]]],
+                )?);
+            }
             if *kind == 32 {
                 if widths[node + inputs] != 2 || parameters.shape()[1] < 8 {
                     return Err(PyValueError::new_err(
@@ -1614,6 +1631,7 @@ impl EffectRuntime {
             rectifiers,
             lofi,
             auto_pans,
+            peak_follower_limiters,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -1908,6 +1926,12 @@ impl EffectRuntime {
                     .as_mut()
                     .expect("prepared auto-pan")
                     .process(&mut self.wet[..channels]),
+                33 => {
+                    buffered_drained = self.peak_follower_limiters[node]
+                        .as_mut()
+                        .expect("prepared peak follower limiter")
+                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                }
                 28 => {
                     buffered_drained = self.loopers[node]
                         .as_mut()
@@ -2226,7 +2250,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 => buffered_drained,
+                        27..=31 | 33 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2414,7 +2438,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=32) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=33) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -2792,6 +2816,7 @@ impl EffectRuntime {
             rectifiers: self.rectifiers.clone(),
             lofi: self.lofi.clone(),
             auto_pans: self.auto_pans.clone(),
+            peak_follower_limiters: self.peak_follower_limiters.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -2891,6 +2916,15 @@ impl EffectRuntime {
                 .zip(&snapshot.phasers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .peak_follower_limiters
+                .iter()
+                .zip(&snapshot.peak_follower_limiters)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
                     _ => true,
                 })
@@ -3052,6 +3086,8 @@ impl EffectRuntime {
         self.rectifiers.clone_from(&snapshot.rectifiers);
         self.lofi.clone_from(&snapshot.lofi);
         self.auto_pans.clone_from(&snapshot.auto_pans);
+        self.peak_follower_limiters
+            .clone_from(&snapshot.peak_follower_limiters);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);

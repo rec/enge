@@ -9,8 +9,7 @@ def process(
 ) -> tuple[np.ndarray, bool]:
     wet = np.empty_like(source)
     for channel, memory in enumerate(states):
-        even = _cascade(float(source[channel]), memory, 0, _EVEN)
-        odd = _cascade(float(source[channel]), memory, 6, _ODD)
+        even, odd = upsample(float(source[channel]), memory)
         even = (1 - amount) * even + amount * abs(even)
         odd = (1 - amount) * odd + amount * abs(odd)
         decimated = downsample(even, odd, memory, 12)
@@ -22,6 +21,10 @@ def process(
         and np.all(np.abs(wet) < FILTER_TAIL_THRESHOLD)
     )
     return wet, bool(drained)
+
+
+def upsample(sample: float, memory: list[float]) -> tuple[float, float]:
+    return _cascade(sample, memory, 0, _EVEN), _cascade(sample, memory, 6, _ODD)
 
 
 def downsample(even: float, odd: float, memory: list[float], start: int) -> float:

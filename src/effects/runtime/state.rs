@@ -358,6 +358,12 @@ impl EffectRuntime {
                     let pan = self.auto_pans[node].as_ref().expect("prepared auto-pan");
                     value.set_item("auto_pan_phase", pan.phase)?;
                 }
+                33 => {
+                    let limiter = self.peak_follower_limiters[node]
+                        .as_ref()
+                        .expect("prepared peak follower limiter");
+                    value.set_item("peak_follower_limiter", rows(limiter.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1026,6 +1032,15 @@ impl EffectRuntime {
                         .as_mut()
                         .expect("prepared auto-pan")
                         .phase = phase;
+                }
+                33 => {
+                    let limiter = snapshot.peak_follower_limiters[node]
+                        .as_mut()
+                        .expect("prepared peak follower limiter");
+                    restore_rows(
+                        limiter.states.view_mut(),
+                        field(value, "peak_follower_limiter")?.extract()?,
+                    )?;
                 }
                 31 => {
                     let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");

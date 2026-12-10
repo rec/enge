@@ -4,7 +4,7 @@ use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::Array2;
 
 const STATE_FLOOR: f64 = 1e-30;
-const TAIL_THRESHOLD: f64 = 1e-12;
+pub(super) const TAIL_THRESHOLD: f64 = 1e-12;
 const EVEN: [f64; 6] = [
     0.036_681_502_163_648_02,
     0.274_631_759_379_454_1,
@@ -43,8 +43,7 @@ impl Rectifier {
     pub(super) fn process(&mut self, wet: &mut [f64], ended: bool) -> NativeResult<bool> {
         for (sample, mut row) in wet.iter_mut().zip(self.states.rows_mut()) {
             let memory = row.as_slice_mut().expect("contiguous rectifier state");
-            let even = cascade(*sample, &mut memory[..6], &EVEN);
-            let odd = cascade(*sample, &mut memory[6..12], &ODD);
+            let [even, odd] = upsample(*sample, &mut memory[..12]);
             let blend = |value: f64| (1.0 - self.amount) * value + self.amount * value.abs();
             let decimated = downsample(blend(even), blend(odd), &mut memory[12..24]);
             if !decimated.is_finite() {
@@ -60,6 +59,11 @@ impl Rectifier {
                 .chain(self.states.iter())
                 .all(|v| v.abs() < TAIL_THRESHOLD))
     }
+}
+
+pub(super) fn upsample(sample: f64, memory: &mut [f64]) -> [f64; 2] {
+    let (first, second) = memory.split_at_mut(6);
+    [cascade(sample, first, &EVEN), cascade(sample, second, &ODD)]
 }
 
 pub(super) fn downsample(even: f64, odd: f64, memory: &mut [f64]) -> f64 {

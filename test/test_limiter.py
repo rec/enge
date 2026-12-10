@@ -26,6 +26,54 @@ def limiter_graph(
     )
 
 
+def test_peak_follower_limits_channels_independently_and_replays_decay(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    prepared = effects.prepare(
+        effects.serial_graph(
+            audio_effects.AttachmentScope.master,
+            graph_input(),
+            [audio_effects.PeakFollowerLimiter(name="limit")],
+            rate,
+        ),
+        rate,
+    )
+    source = np.tile([2.0, -0.25], (rate, 1))
+    end = 30003
+    source[end:] = 0.0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
+    ]
+
+    offline = effects.OfflineEffects(prepared, "numpy")
+    expected = offline.advance({"main": source}, actions, 0, rate)
+    assert offline.drained
+    np.testing.assert_array_equal(expected[:2], np.zeros((2, 2)))
+    assert np.max(expected[:240, 0]) > 1.0
+    assert np.all(
+        (0.6 < expected[16000:16128, 0]) & (expected[16000:16128, 0] <= 1.001)
+    )
+    np.testing.assert_allclose(expected[16000:16128, 1], -0.25, rtol=0, atol=1e-6)
+    assert np.any(expected[end : end + 128])
+    assert not np.any(expected[-128:])
+
+    split = end + 37
+    first = effects.OfflineEffects(prepared, "numpy")
+    head = first.advance({"main": source[:split]}, actions, 0, split)
+    snapshot = effects.EffectSnapshot.model_validate_json(
+        first.snapshot().model_dump_json()
+    )
+    restored = effects.OfflineEffects(prepared, "native")
+    restored.restore(snapshot)
+    tail = restored.advance({"main": source[split:]}, [], split, rate)
+    check_audio(tmp_path / "portable.wav", np.vstack([head, tail]), expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained and restored.drained
+    check_audio(tmp_path / "callback.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
 @pytest.mark.parametrize("release", [0.0, 0.05])
 def test_linked_limiter_matches_analytical_pulse_recovery_and_replays_lookahead(
     tmp_path: Path, release: float
