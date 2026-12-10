@@ -1,4 +1,4 @@
-"""Independent-channel gate with an oversampled detector and gain."""
+"""Gate with an oversampled detector and gain."""
 
 from math import exp
 
@@ -36,18 +36,24 @@ def process(
     source: np.ndarray,
     config: tuple[np.float32, np.float32, np.float32, np.float32, int],
     ended: bool,
+    held_right: np.float32 | None = None,
 ) -> tuple[np.ndarray, bool]:
     threshold, attack, release, detector, hold = config
     wet = np.empty_like(source)
+    gains = [np.float32(0), np.float32(0)]
     for channel, memory in enumerate(states):
         even, odd = memory[24:26]
         memory[24:26] = upsample(float(source[channel]), memory)
         envelope, gain = np.float32(memory[27]), np.float32(memory[28])
         opened, remaining = bool(memory[29]), int(memory[30])
         gated = []
-        for value in (even, odd):
+        for index, value in enumerate((even, odd)):
             sample = np.float32(value)
-            envelope = smooth(envelope, abs(sample), detector)
+            if held_right is not None and channel == 1:
+                gated.append(float(sample * gains[index]))
+                continue
+            magnitude = abs(sample) if held_right is None else abs(sample) + held_right
+            envelope = smooth(envelope, magnitude, detector)
             above_threshold = envelope > threshold
             remaining = max(
                 hold if opened and not above_threshold else 0, remaining - 1
@@ -55,6 +61,7 @@ def process(
             opened = bool(above_threshold)
             target = np.float32(opened or remaining > 0)
             gain = smooth(gain, target, release if gain > target else attack)
+            gains[index] = gain
             gated.append(float(sample * gain))
         gated_even, gated_odd = gated
         wet[channel], memory[26] = (

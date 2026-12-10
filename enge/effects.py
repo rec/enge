@@ -610,6 +610,7 @@ class OfflineEffects:
         self.native_runtime: _native.EffectRuntime | None = None
         self._native_state_changed = False
         self._plate_reverbs: dict[str, _native.PlateReverb] = {}
+        self._held_right: dict[str, np.float32] = {}
         if backend == "native":
             self.native_runtime = _native.EffectRuntime(
                 *native_live_graph(definition),
@@ -1337,7 +1338,7 @@ class OfflineEffects:
             ):
                 port_ended = {p: False for p in port_ended}
             processor_audio[name], processor_ended[name] = self._processor_frame(
-                processor, ports, port_ended, frame
+                processor, ports, port_ended, frame, callback_start=index == 0
             )
         if isinstance(graph.output, audio_effects.InputSource):
             return audio[graph.output.input], ended[graph.output.input]
@@ -1434,6 +1435,8 @@ class OfflineEffects:
         ports: dict[str, np.ndarray],
         ended: dict[str, bool],
         frame: int,
+        *,
+        callback_start: bool,
     ) -> tuple[np.ndarray, bool]:
         state = self.processors[processor.name]
         if isinstance(processor, audio_effects.DynamicEQ):
@@ -1785,21 +1788,40 @@ class OfflineEffects:
         if isinstance(processor, audio_effects.OversampledCompressor):
             dry = ports["input"]
             assert state.oversampled_compressor is not None
+            config = self.definition.oversampled_compressor_settings[processor.name]
+            if (
+                callback_start
+                and processor.detector_link
+                == audio_effects.OversampledDetectorLink.callback_held_right
+            ):
+                self._held_right[processor.name] = abs(
+                    np.float32(state.oversampled_compressor[1][25]) * config[1]
+                )
             wet, drained = oversampled_compressor.process(
                 state.oversampled_compressor,
                 dry,
-                self.definition.oversampled_compressor_settings[processor.name],
+                config,
                 ended["input"],
+                self._held_right.get(processor.name),
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.OversampledGate):
             dry = ports["input"]
             assert state.oversampled_gate is not None
+            if (
+                callback_start
+                and processor.detector_link
+                == audio_effects.OversampledDetectorLink.callback_held_right
+            ):
+                self._held_right[processor.name] = abs(
+                    np.float32(state.oversampled_gate[1][25])
+                )
             wet, drained = oversampled_gate.process(
                 state.oversampled_gate,
                 dry,
                 self.definition.oversampled_gate_settings[processor.name],
                 ended["input"],
+                self._held_right.get(processor.name),
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.PeakFollowerLimiter):
@@ -2499,12 +2521,12 @@ def native_live_graph(
         if isinstance(p, audio_effects.PlateReverb)
         else 6
         if isinstance(p, audio_effects.Waveshaper)
-        else 7
-        if isinstance(p, audio_effects.OversampledGate)
         else 8
-        if isinstance(
-            p, (audio_effects.OversampledCompressor, audio_effects.Compressor)
-        )
+        if isinstance(p, audio_effects.OversampledGate)
+        else 9
+        if isinstance(p, audio_effects.OversampledCompressor)
+        else 8
+        if isinstance(p, audio_effects.Compressor)
         else 6
         if isinstance(
             p,
@@ -2908,11 +2930,19 @@ def native_live_graph(
             parameters[node, [0, 3, 4, 5, 6, 7]] = (
                 definition.oversampled_compressor_settings[processor.name]
             )
+            parameters[node, 8] = (
+                processor.detector_link
+                == audio_effects.OversampledDetectorLink.callback_held_right
+            )
         elif isinstance(processor, audio_effects.OversampledGate):
             kinds.append(34)
             parameters[node, [0, 3, 4, 5, 6]] = definition.oversampled_gate_settings[
                 processor.name
             ]
+            parameters[node, 7] = (
+                processor.detector_link
+                == audio_effects.OversampledDetectorLink.callback_held_right
+            )
         elif isinstance(processor, audio_effects.PeakFollowerLimiter):
             kinds.append(33)
             parameters[node, [0, 3, 4]] = definition.peak_follower_limiter_poles

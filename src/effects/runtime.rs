@@ -878,6 +878,7 @@ impl EffectRuntime {
                 oversampled_compressors[node] = Some(OversampledCompressor::new(
                     widths[node + inputs],
                     [0, 3, 4, 5, 6, 7].map(|column| values[[node, column]]),
+                    values.get((node, 8)).copied().unwrap_or(0.0),
                 )?);
             }
             if *kind == 34 {
@@ -890,6 +891,7 @@ impl EffectRuntime {
                     values[[node, 0]],
                     [values[[node, 3]], values[[node, 4]], values[[node, 5]]],
                     values[[node, 6]],
+                    values.get((node, 7)).copied().unwrap_or(0.0),
                 )?);
             }
             if *kind == 33 {
@@ -1996,7 +1998,7 @@ impl EffectRuntime {
                     };
                 }
             }
-            self.process_nodes(self.rate, at)?;
+            self.process_nodes(self.rate, at, frame == 0)?;
             self.stopped = self.ended[self.output_source];
             if self.stopped {
                 stopped_at = Some(at);
@@ -2014,7 +2016,7 @@ impl EffectRuntime {
         Ok(stopped_at)
     }
 
-    fn process_nodes(&mut self, rate: f64, frame: usize) -> NativeResult<()> {
+    fn process_nodes(&mut self, rate: f64, frame: usize, callback_start: bool) -> NativeResult<()> {
         let inputs = self.input_routes.len();
         for node in 0..self.kinds.len() {
             let controls_ended = self.controls.resolve(
@@ -2176,13 +2178,21 @@ impl EffectRuntime {
                     buffered_drained = self.oversampled_gates[node]
                         .as_mut()
                         .expect("prepared oversampled gate")
-                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                        .process(
+                            &mut self.wet[..channels],
+                            self.port_ended[[node, 0]],
+                            callback_start,
+                        )?;
                 }
                 35 => {
                     buffered_drained = self.oversampled_compressors[node]
                         .as_mut()
                         .expect("prepared oversampled compressor")
-                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                        .process(
+                            &mut self.wet[..channels],
+                            self.port_ended[[node, 0]],
+                            callback_start,
+                        )?;
                 }
                 36 => {
                     buffered_drained = self.sympathetic_strings[node]
