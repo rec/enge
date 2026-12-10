@@ -364,6 +364,12 @@ impl EffectRuntime {
                         .expect("prepared peak follower limiter");
                     value.set_item("peak_follower_limiter", rows(limiter.states.view()))?;
                 }
+                34 => {
+                    let gate = self.oversampled_gates[node]
+                        .as_ref()
+                        .expect("prepared oversampled gate");
+                    value.set_item("oversampled_gate", rows(gate.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1041,6 +1047,22 @@ impl EffectRuntime {
                         limiter.states.view_mut(),
                         field(value, "peak_follower_limiter")?.extract()?,
                     )?;
+                }
+                34 => {
+                    let gate = snapshot.oversampled_gates[node]
+                        .as_mut()
+                        .expect("prepared oversampled gate");
+                    restore_rows(
+                        gate.states.view_mut(),
+                        field(value, "oversampled_gate")?.extract()?,
+                    )?;
+                    if gate.states.rows().into_iter().any(|row| {
+                        !matches!(row[29], 0.0 | 1.0)
+                            || row[30].fract() != 0.0
+                            || !(0.0..=f64::from(i32::MAX)).contains(&row[30])
+                    }) {
+                        return Err(PyValueError::new_err("Invalid oversampled gate snapshot"));
+                    }
                 }
                 31 => {
                     let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");

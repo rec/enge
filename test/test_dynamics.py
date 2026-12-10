@@ -2,11 +2,57 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_effects import graph_input
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
 
 from enge import _native, effects
+
+
+def test_oversampled_gate_replays_its_independent_channel_hold(tmp_path: Path) -> None:
+    rate = 48000
+    prepared = effects.prepare(
+        effects.serial_graph(
+            audio_effects.AttachmentScope.master,
+            graph_input(),
+            [
+                audio_effects.OversampledGate(
+                    name="gate", threshold_db=-18, hold_seconds=0.0025
+                )
+            ],
+            rate,
+        ),
+        rate,
+    )
+    source = np.tile([0.0625, 0.03125], (rate, 1))
+    source[100:1500, 0] = 0.7
+    source[20900:25000, 0] = 0.7
+    source[40000:] = 0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main")
+    ]
+    offline = effects.OfflineEffects(prepared, "numpy")
+    expected = offline.advance({"main": source}, actions, 0, rate)
+    assert offline.drained
+    np.testing.assert_array_equal(expected[:, 1], np.zeros(rate))
+    assert np.mean(expected[1550:1580, 0]) > 0.055
+    assert np.max(np.abs(expected[2400:2500, 0])) < 1e-6
+
+    split = 1559
+    first = effects.OfflineEffects(prepared, "numpy")
+    head = first.advance({"main": source[:split]}, [], 0, split)
+    saved = effects.EffectSnapshot.model_validate_json(
+        first.snapshot().model_dump_json()
+    )
+    restored = effects.OfflineEffects(prepared, "native")
+    restored.restore(saved)
+    tail = restored.advance({"main": source[split:]}, actions, split, rate)
+    check_audio(tmp_path / "portable.wav", np.vstack([head, tail]), expected)
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained and restored.drained
+    check_audio(tmp_path / "callback.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
 
 
 def dynamics_graph(

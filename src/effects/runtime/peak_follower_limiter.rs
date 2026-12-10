@@ -63,6 +63,6 @@ impl PeakFollowerLimiter {
     }
 }
 
-fn smooth(previous: f32, target: f32, pole: f32) -> f32 {
+pub(super) fn smooth(previous: f32, target: f32, pole: f32) -> f32 {
     target.mul_add(1.0 - pole, previous * pole)
 }

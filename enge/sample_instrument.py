@@ -2114,6 +2114,7 @@ class PersistentSampler(OfflineSampler):
                             audio_effects.Lofi,
                             audio_effects.AutoPan,
                             audio_effects.PeakFollowerLimiter,
+                            audio_effects.OversampledGate,
                             audio_effects.TapDelay,
                             audio_effects.ChannelMatrix,
                         ),
@@ -2124,7 +2125,7 @@ class PersistentSampler(OfflineSampler):
                 raise synth.EngineError(
                     f"Sampler effect bus {bus.name} supports static gain, filter, "
                     "equalizer, rectifier, LoFi, auto-pan, peak follower limiter, "
-                    "tap delay, and channel matrices"
+                    "oversampled gate, tap delay, and channel matrices"
                 )
         common = self.common_settings
         for slot in self.definition.document.body.slots:

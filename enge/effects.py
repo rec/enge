@@ -35,6 +35,7 @@ from . import (
     mixer,
     multiband,
     octave,
+    oversampled_gate,
     peak_follower_limiter,
     phaser,
     rectifier,
@@ -181,6 +182,9 @@ class ProcessorState(BaseModel):
     peak_follower_limiter: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    oversampled_gate: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -250,6 +254,16 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: np.float32(p.phase_increment(self.sample_rate))
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
+        }
+
+    @cached_property
+    def oversampled_gate_settings(
+        self,
+    ) -> dict[str, tuple[np.float32, np.float32, np.float32, np.float32, int]]:
+        return {
+            p.name: oversampled_gate.settings(p, self.sample_rate)
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.OversampledGate)
         }
 
     @cached_property
@@ -597,6 +611,19 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.OversampledGate):
+                memory = snapshot.processors[processor.name].oversampled_gate
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(
+                        len(row) != oversampled_gate.STATE_WIDTH
+                        or row[-2] not in (0, 1)
+                        or not (row[-1].is_integer() and 0 <= row[-1] < 2**31)
+                        for row in memory
+                    )
+                ):
+                    raise EngineError("Invalid oversampled gate snapshot")
             if isinstance(processor, audio_effects.PeakFollowerLimiter):
                 memory = snapshot.processors[processor.name].peak_follower_limiter
                 if (
@@ -1402,6 +1429,16 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.OversampledGate):
+            dry = ports["input"]
+            assert state.oversampled_gate is not None
+            wet, drained = oversampled_gate.process(
+                state.oversampled_gate,
+                dry,
+                self.definition.oversampled_gate_settings[processor.name],
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.PeakFollowerLimiter):
             dry = ports["input"]
             assert state.peak_follower_limiter is not None
@@ -2027,6 +2064,7 @@ def prepare(
     )
     _ = prepared.convolutions
     _ = prepared.auto_pan_advances
+    _ = prepared.oversampled_gate_settings
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     return prepared
@@ -2092,6 +2130,8 @@ def native_live_graph(
         if isinstance(p, audio_effects.Reverb)
         else 6
         if isinstance(p, audio_effects.Waveshaper)
+        else 7
+        if isinstance(p, audio_effects.OversampledGate)
         else 8
         if isinstance(p, audio_effects.Compressor)
         else 6
@@ -2432,6 +2472,11 @@ def native_live_graph(
                 processor.depth,
                 processor.dry,
                 processor.wet,
+            ]
+        elif isinstance(processor, audio_effects.OversampledGate):
+            kinds.append(34)
+            parameters[node, [0, 3, 4, 5, 6]] = definition.oversampled_gate_settings[
+                processor.name
             ]
         elif isinstance(processor, audio_effects.PeakFollowerLimiter):
             kinds.append(33)
@@ -2844,6 +2889,9 @@ def _initial_state(
         if isinstance(processor, audio_effects.Lofi)
         else None,
         auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
+        oversampled_gate=[[0.0] * oversampled_gate.STATE_WIDTH for _ in range(channels)]
+        if isinstance(processor, audio_effects.OversampledGate)
+        else None,
         peak_follower_limiter=[
             [0.0] * peak_follower_limiter.STATE_WIDTH for _ in range(channels)
         ]

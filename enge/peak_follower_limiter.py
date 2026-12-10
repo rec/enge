@@ -33,9 +33,9 @@ def process(
         for value in (even, odd):
             sample = np.float32(value)
             magnitude = abs(sample)
-            peak = max(magnitude, _smooth(peak, magnitude, poles[0]))
-            envelope = _smooth(envelope, peak, poles[1])
-            gain = _smooth(gain, one / max(one, envelope), poles[2])
+            peak = max(magnitude, smooth(peak, magnitude, poles[0]))
+            envelope = smooth(envelope, peak, poles[1])
+            gain = smooth(gain, one / max(one, envelope), poles[2])
             limited.append(float(sample * gain))
         limited_even, limited_odd = limited
         wet[channel], memory[26] = (
@@ -51,7 +51,7 @@ def process(
     return wet, bool(drained)
 
 
-def _smooth(previous: np.float32, target: np.float32, pole: np.float32) -> np.float32:
+def smooth(previous: np.float32, target: np.float32, pole: np.float32) -> np.float32:
     return np.float32(
         fma(float(target), float(np.float32(1) - pole), float(previous * pole))
     )
