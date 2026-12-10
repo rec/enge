@@ -2,15 +2,58 @@
 use crate::{envelope_amplitudes, envelope_spans, filters};
 use numpy::ndarray::Array2;
 use numpy::{
-    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use ufor::error::Error;
 use ufor::noise::{brown_sample, pink_sample, white_sample};
+use ufor::samples::source::NoiseDistribution;
 use ufor::synth::NoiseKind;
 
 type RenderedNoise<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>, f64);
+
+pub(crate) fn sampler_sample(
+    distribution: NoiseDistribution,
+    peak: f64,
+    key: u64,
+    index: u64,
+) -> f64 {
+    let value = match distribution {
+        NoiseDistribution::Uniform => white_sample(key, index),
+        NoiseDistribution::SumOfFourUniforms => {
+            let first = index.wrapping_mul(4);
+            (0..4)
+                .map(|draw| white_sample(key, first.wrapping_add(draw)))
+                .sum::<f64>()
+                * 0.25
+        }
+    };
+    value * peak
+}
+
+#[pyfunction]
+pub(crate) fn sampler_noise_samples<'py>(
+    py: Python<'py>,
+    distribution: &str,
+    peak: f64,
+    key: u64,
+    start: u64,
+    count: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let distribution = serde_json::from_value(serde_json::Value::String(distribution.into()))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if !(peak > 0.0 && peak <= 1.0) || start.checked_add(count.saturating_sub(1) as u64).is_none() {
+        return Err(PyValueError::new_err("Invalid sampler noise range"));
+    }
+    let samples = py.detach(|| {
+        (0..count)
+            .map(|frame| sampler_sample(distribution, peak, key, start + frame as u64))
+            .collect::<Vec<_>>()
+    });
+    Ok(samples.into_pyarray(py))
+}
 
 pub(crate) fn parse_kind(value: &str) -> PyResult<NoiseKind> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))

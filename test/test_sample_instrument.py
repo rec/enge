@@ -18,6 +18,7 @@ from ufor.instrument_trace import (
     TriggerRelease,
     VoiceRetirement,
 )
+from ufor.noise import white_sample
 from ufor.samples import instrument, trace
 from ufor.samples.enums import LoopMode
 from ufor.samples.playback import Loop, Playback, Slice
@@ -945,6 +946,89 @@ def test_band_limited_sampler_follows_dynamic_pitch_and_restores_phase(
         bins[tones[span] * duration // rate] = 0
         assert np.max(bins) < 1e-8
     assert not np.any(output[6 * duration : 7 * duration])
+
+
+@pytest.mark.parametrize("distribution", ["uniform", "sum_of_four_uniforms"])
+def test_generated_noise_replays_seeded_overlapping_voices(
+    distribution: str, tmp_path: Path
+) -> None:
+    rate = 48000
+    raw = sample_score().model_dump(mode="json")
+    raw["assets"] = []
+    raw["body"]["slices"] = []
+    raw["body"]["slots"] = [
+        {
+            "name": "wind",
+            "source": {"kind": "noise", "distribution": distribution, "peak": 0.5},
+            "mapping": {"lowest_key": 0, "highest_key": 127, "pitch_tracking": False},
+            "channels": [{"input": "mono", "output": "left", "gain": 1}],
+            "envelope": {
+                "initial": 1,
+                "segments": [{"duration": 0, "to": 1}],
+                "release": [{"duration": 0, "to": 0}],
+            },
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {}
+    )
+    notes = [(64, 5500, 60), (1300, 7500, 84)]
+    actions = sample_instrument.prepare_trace(
+        prepared,
+        [
+            Trigger(tick=64, ordinal=0, part="main", trigger_id="low", key=60),
+            Trigger(tick=1300, ordinal=0, part="main", trigger_id="high", key=84),
+            Release(tick=5500, ordinal=0, part="main", trigger_id="low"),
+            Release(tick=7500, ordinal=0, part="main", trigger_id="high"),
+        ],
+        seed=527,
+    ).actions
+    starts = [a for a in actions if isinstance(a, trace.VoiceStart)]
+    assert starts[0].noise_key != starts[1].noise_key
+    expected = np.zeros((rate, 2))
+    draws = 1 if distribution == "uniform" else 4
+    for (first, last, key), start in zip(notes, starts, strict=True):
+        assert start.noise_key is not None and start.key == key
+        expected[first:last, 0] += np.array(
+            [
+                0.5
+                * sum(
+                    white_sample(start.noise_key, i * draws + j) for j in range(draws)
+                )
+                / draws
+                for i in range(last - first)
+            ]
+        )
+
+    bounds = (0, 127, 2700, 5617, rate)
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        rendered = []
+        for first, last in pairwise(bounds):
+            batch = [a for a in actions if first <= a.tick < last]
+            rendered.append(renderer.advance(batch, first, last))
+            state = renderer.snapshot().model_dump_json()
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            renderer.restore(
+                sample_instrument.SamplerSnapshot.model_validate_json(state)
+            )
+        check_audio(
+            tmp_path / f"noise-{backend}.wav", np.concatenate(rendered), expected
+        )
+
+    engine = live.NativeLiveEngine(
+        {"wind": sample_instrument.PersistentSampler(prepared, voices=2)}, rate
+    )
+    output = np.empty_like(expected)
+    for first, last in pairwise(bounds):
+        batch = [a for a in actions if first <= a.tick < last]
+        snapshot = engine.snapshot()
+        engine.advance_into({"wind": batch}, [], first, last, output[first:last])
+        engine.restore(snapshot)
+        repeated = np.empty_like(output[first:last])
+        engine.advance_into({"wind": batch}, [], first, last, repeated)
+        np.testing.assert_array_equal(repeated, output[first:last])
+    check_audio(tmp_path / "noise-live.wav", output, expected)
 
 
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(

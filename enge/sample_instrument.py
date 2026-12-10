@@ -1348,6 +1348,7 @@ class OfflineSampler:
                 | {
                     "generator": slot.source,
                     "reference_pitch_hz": slot.mapping.reference_pitch_hz,
+                    "noise_key": action.noise_key,
                 }
             )
             return slot, None, definition
@@ -2968,16 +2969,21 @@ class PersistentSampler(OfflineSampler):
                             0,
                         ]
                     )
-                encoded[source].append(
-                    [
-                        offset,
-                        0,
-                        voice,
-                        step,
-                        definition.gain,
-                        position_offset,
-                    ]
-                )
+                if (noise_key := action.noise_key) is None:
+                    encoded[source].append(
+                        [offset, 0, voice, step, definition.gain, position_offset]
+                    )
+                else:
+                    encoded[source].append(
+                        [
+                            offset,
+                            0,
+                            voice,
+                            noise_key & 0xFFFF_FFFF,
+                            noise_key >> 32,
+                            definition.gain,
+                        ]
+                    )
                 if window is not None:
                     encoded[source].append(
                         [

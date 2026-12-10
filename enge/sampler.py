@@ -22,7 +22,7 @@ from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFil
 from ufor.samples.source import (
     BandLimitedSource,
     GeneratedSource,
-    SilenceSource,
+    NoiseSource,
     SineSource,
 )
 from ufor.segments import Segment
@@ -394,15 +394,14 @@ class PreparedSampleVoice(_PreparedSamplerVoice, frozen=True):
 class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
     generator: GeneratedSource
     reference_pitch_hz: float | None = Field(default=None, gt=0)
+    noise_key: int | None = Field(default=None, strict=True, ge=0, lt=2**64)
 
     @model_validator(mode="after")
     def generated_profile(self) -> Self:
         if len(self.routes) != 1:
             raise EngineError("Generated voices require mono routing")
-        if not isinstance(
-            self.generator, (SineSource, BandLimitedSource, SilenceSource)
-        ):
-            raise EngineError("Unsupported generated sampler source")
+        if isinstance(self.generator, NoiseSource) != (self.noise_key is not None):
+            raise EngineError("Generated noise requires a stream key")
         if self.reference_pitch_hz is None:
             if isinstance(self.generator, SineSource):
                 raise EngineError("Generated sine requires a reference pitch")
@@ -908,6 +907,12 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                     self.oscillator = synth.OscillatorState(
                         position=position, error=error
                     )
+            elif isinstance(generator, NoiseSource):
+                key = self.definition.noise_key
+                assert key is not None
+                samples = _native.sampler_noise_samples(
+                    generator.distribution, generator.peak, key, self.frame_count, count
+                )
             else:
                 samples = np.zeros(count)
             values = filters.parameters(

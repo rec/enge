@@ -30,7 +30,7 @@ use ufor::samples::loop_points::ResolvedLoopPoints;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
-use ufor::samples::source::{BandLimitedWaveform, GeneratedSource};
+use ufor::samples::source::{BandLimitedWaveform, GeneratedSource, NoiseDistribution};
 use ufor::samples::window::SourceWindow;
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
@@ -82,6 +82,11 @@ enum SampleSignal {
         phases: Vec<(f64, f64)>,
     },
     Silence,
+    Noise {
+        distribution: NoiseDistribution,
+        peak: f64,
+        keys: Vec<u64>,
+    },
 }
 
 impl SampleSignal {
@@ -113,6 +118,18 @@ impl SampleSignal {
                     && a_bank.map(|bank| bank.waveform) == b_bank.map(|bank| bank.waveform)
             }
             (Self::Silence, Self::Silence) => true,
+            (
+                Self::Noise {
+                    distribution: a,
+                    peak: a_peak,
+                    ..
+                },
+                Self::Noise {
+                    distribution: b,
+                    peak: b_peak,
+                    ..
+                },
+            ) => a == b && a_peak == b_peak,
             _ => false,
         }
     }
@@ -536,12 +553,11 @@ impl LiveRuntime {
                 phase_cycles,
             } => oscillator(phase_cycles, Some(waveform))?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
-            #[allow(unreachable_patterns)]
-            _ => {
-                return Err(PyValueError::new_err(
-                    "Unsupported live generated sampler source",
-                ));
-            }
+            GeneratedSource::Noise { distribution, peak } => SampleSignal::Noise {
+                distribution,
+                peak,
+                keys: Vec::new(),
+            },
         };
         self.add_sampler_slot(
             signal,
@@ -1136,6 +1152,7 @@ impl LiveRuntime {
                 ..
             } => phases.resize(voices, (*initial_phase, 0.0)),
             SampleSignal::Silence => {}
+            SampleSignal::Noise { keys, .. } => keys.resize(voices, 0),
         }
         let runtime = SampleRuntime {
             direct_gain,
@@ -1729,6 +1746,19 @@ impl SampleRuntime {
                         self.source_values[0] = 0.0;
                         1.0
                     }
+                    SampleSignal::Noise {
+                        distribution,
+                        peak,
+                        keys,
+                    } => {
+                        self.source_values[0] = crate::noise::sampler_sample(
+                            *distribution,
+                            *peak,
+                            keys[voice],
+                            self.ages[voice] as u64,
+                        );
+                        1.0
+                    }
                 };
                 let amplitude = level * self.gains[voice];
                 if self.filter_after_amplitude {
@@ -1896,21 +1926,35 @@ impl SampleRuntime {
         }
         match kind {
             0 => {
+                let (step, gain, offset, noise_key) =
+                    if matches!(self.signal, SampleSignal::Noise { .. }) {
+                        let (low, high) = (action[3] as u32, action[4] as u32);
+                        if f64::from(low) != action[3] || f64::from(high) != action[4] {
+                            return Err(NativeError::Message("Invalid live sampler noise key"));
+                        }
+                        (
+                            1.0,
+                            action[5],
+                            0.0,
+                            u64::from(low) | (u64::from(high) << 32),
+                        )
+                    } else {
+                        (action[3], action[4], action[5], 0)
+                    };
                 if self.active[voice]
-                    || !action[3].is_finite()
-                    || action[3] <= 0.0
-                    || !action[4].is_finite()
-                    || action[4] < 0.0
+                    || !step.is_finite()
+                    || step <= 0.0
+                    || !gain.is_finite()
+                    || gain < 0.0
                 {
                     return Err(NativeError::Message("Invalid live sample start"));
                 }
-                self.active[voice] = true;
-                self.generator_active[voice] = false;
-                let offset = action[5];
                 if !offset.is_finite() || offset.fract() != 0.0 || offset.abs() > 9007199254740992.0
                 {
                     return Err(NativeError::Message("Invalid live sample offset"));
                 }
+                self.active[voice] = true;
+                self.generator_active[voice] = false;
                 match &mut self.signal {
                     SampleSignal::File(file) => {
                         if file.repeat_span_frames.is_some() && offset != 0.0 {
@@ -1933,9 +1977,10 @@ impl SampleRuntime {
                         ..
                     } => phases[voice] = (*initial_phase, 0.0),
                     SampleSignal::Silence => {}
+                    SampleSignal::Noise { keys, .. } => keys[voice] = noise_key,
                 }
-                self.steps[voice] = action[3];
-                self.gains[voice] = action[4];
+                self.steps[voice] = step;
+                self.gains[voice] = gain;
                 self.ages[voice] = 0;
                 self.controls.reset_voice(voice);
                 self.filters[voice].reset_voice();
