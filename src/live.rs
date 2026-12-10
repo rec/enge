@@ -553,7 +553,7 @@ impl LiveRuntime {
                 phase_cycles,
             } => oscillator(phase_cycles, Some(waveform))?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
-            GeneratedSource::Noise { distribution, peak } => SampleSignal::Noise {
+            GeneratedSource::Noise { distribution, peak, .. } => SampleSignal::Noise {
                 distribution,
                 peak,
                 keys: Vec::new(),
