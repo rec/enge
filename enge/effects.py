@@ -35,6 +35,7 @@ from . import (
     mixer,
     multiband,
     octave,
+    oversampled_compressor,
     oversampled_gate,
     peak_follower_limiter,
     phaser,
@@ -185,6 +186,9 @@ class ProcessorState(BaseModel):
     oversampled_gate: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    oversampled_compressor: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -254,6 +258,19 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: np.float32(p.phase_increment(self.sample_rate))
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
+        }
+
+    @cached_property
+    def oversampled_compressor_settings(
+        self,
+    ) -> dict[
+        str,
+        tuple[np.float32, np.float32, np.float32, np.float32, np.float32, np.float32],
+    ]:
+        return {
+            p.name: oversampled_compressor.settings(p, self.sample_rate)
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.OversampledCompressor)
         }
 
     @cached_property
@@ -611,6 +628,16 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.OversampledCompressor):
+                memory = snapshot.processors[processor.name].oversampled_compressor
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(
+                        len(row) != oversampled_compressor.STATE_WIDTH for row in memory
+                    )
+                ):
+                    raise EngineError("Invalid oversampled compressor snapshot")
             if isinstance(processor, audio_effects.OversampledGate):
                 memory = snapshot.processors[processor.name].oversampled_gate
                 if (
@@ -1429,6 +1456,16 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.OversampledCompressor):
+            dry = ports["input"]
+            assert state.oversampled_compressor is not None
+            wet, drained = oversampled_compressor.process(
+                state.oversampled_compressor,
+                dry,
+                self.definition.oversampled_compressor_settings[processor.name],
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.OversampledGate):
             dry = ports["input"]
             assert state.oversampled_gate is not None
@@ -2065,6 +2102,7 @@ def prepare(
     _ = prepared.convolutions
     _ = prepared.auto_pan_advances
     _ = prepared.oversampled_gate_settings
+    _ = prepared.oversampled_compressor_settings
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     return prepared
@@ -2133,7 +2171,9 @@ def native_live_graph(
         else 7
         if isinstance(p, audio_effects.OversampledGate)
         else 8
-        if isinstance(p, audio_effects.Compressor)
+        if isinstance(
+            p, (audio_effects.OversampledCompressor, audio_effects.Compressor)
+        )
         else 6
         if isinstance(
             p,
@@ -2473,6 +2513,11 @@ def native_live_graph(
                 processor.dry,
                 processor.wet,
             ]
+        elif isinstance(processor, audio_effects.OversampledCompressor):
+            kinds.append(35)
+            parameters[node, [0, 3, 4, 5, 6, 7]] = (
+                definition.oversampled_compressor_settings[processor.name]
+            )
         elif isinstance(processor, audio_effects.OversampledGate):
             kinds.append(34)
             parameters[node, [0, 3, 4, 5, 6]] = definition.oversampled_gate_settings[
@@ -2889,6 +2934,11 @@ def _initial_state(
         if isinstance(processor, audio_effects.Lofi)
         else None,
         auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
+        oversampled_compressor=[
+            [0.0] * oversampled_compressor.STATE_WIDTH for _ in range(channels)
+        ]
+        if isinstance(processor, audio_effects.OversampledCompressor)
+        else None,
         oversampled_gate=[[0.0] * oversampled_gate.STATE_WIDTH for _ in range(channels)]
         if isinstance(processor, audio_effects.OversampledGate)
         else None,

@@ -24,9 +24,9 @@ def settings(
         raise ValueError("Oversampled gate hold is outside the detector frame range")
     return (
         threshold,
-        _pole(attack, period),
-        _pole(release, period),
-        _pole(min(attack, release), period),
+        smoothing_pole(attack, period),
+        smoothing_pole(release, period),
+        smoothing_pole(min(attack, release), period),
         hold,
     )
 
@@ -70,7 +70,7 @@ def process(
     return wet, bool(drained)
 
 
-def _pole(seconds: np.float32, period: np.float32) -> np.float32:
+def smoothing_pole(seconds: np.float32, period: np.float32) -> np.float32:
     if seconds < np.finfo(np.float32).eps:
         return np.float32(0)
     return np.float32(exp(float(-period / seconds)))

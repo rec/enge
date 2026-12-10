@@ -370,6 +370,12 @@ impl EffectRuntime {
                         .expect("prepared oversampled gate");
                     value.set_item("oversampled_gate", rows(gate.states.view()))?;
                 }
+                35 => {
+                    let compressor = self.oversampled_compressors[node]
+                        .as_ref()
+                        .expect("prepared oversampled compressor");
+                    value.set_item("oversampled_compressor", rows(compressor.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1063,6 +1069,15 @@ impl EffectRuntime {
                     }) {
                         return Err(PyValueError::new_err("Invalid oversampled gate snapshot"));
                     }
+                }
+                35 => {
+                    let compressor = snapshot.oversampled_compressors[node]
+                        .as_mut()
+                        .expect("prepared oversampled compressor");
+                    restore_rows(
+                        compressor.states.view_mut(),
+                        field(value, "oversampled_compressor")?.extract()?,
+                    )?;
                 }
                 31 => {
                     let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");

@@ -1,3 +1,4 @@
+from math import exp
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +53,69 @@ def test_oversampled_gate_replays_its_independent_channel_hold(tmp_path: Path) -
     actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
     assert drained and restored.drained
     check_audio(tmp_path / "callback.wav", actual, expected)
+    np.testing.assert_array_equal(actual, replay)
+
+
+def test_oversampled_compressor_keeps_channel_gain_independent_and_replays_release(
+    tmp_path: Path,
+) -> None:
+    rate = 48000
+    prepared = effects.prepare(
+        effects.serial_graph(
+            audio_effects.AttachmentScope.master,
+            graph_input(),
+            [
+                audio_effects.OversampledCompressor(
+                    name="comp",
+                    threshold_db=-6.020599913279624,
+                    ratio=4,
+                    input_gain_db=6.020599913279624,
+                    attack_seconds=0.0007,
+                    release_seconds=0.02,
+                )
+            ],
+            rate,
+        ),
+        rate,
+    )
+    source = np.tile([0.125, -0.125], (rate, 1))
+    source[7000:23003, 0] = 0.8
+    source[40000:] = 0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main")
+    ]
+    offline = effects.OfflineEffects(prepared, "numpy")
+    expected = offline.advance({"main": source}, actions, 0, rate)
+    assert offline.drained
+    np.testing.assert_array_equal(expected[:2], np.zeros((2, 2)))
+    ideal = 0.5 * (1.6 / 0.5) ** 0.25
+    # A slow release can settle before the detector reaches its ideal peak.
+    pole = exp(-1 / (2 * rate * 0.02))
+    detector_roundoff = float(np.spacing(np.float32(1.6))) / (2 * (1 - pole))
+    gain_roundoff = ideal * (1 - (1.6 / (1.6 + detector_roundoff)) ** 0.75)
+    np.testing.assert_allclose(
+        expected[18000:18128, 0], ideal, rtol=0, atol=gain_roundoff + 2e-6
+    )
+    np.testing.assert_allclose(expected[18000:18128, 1], -0.25, rtol=0, atol=2e-6)
+    assert np.mean(expected[23120:23200, 0]) < np.mean(expected[26000:26100, 0])
+
+    split = 23070
+    first = effects.OfflineEffects(prepared, "numpy")
+    head = first.advance({"main": source[:split]}, [], 0, split)
+    saved = effects.EffectSnapshot.model_validate_json(
+        first.snapshot().model_dump_json()
+    )
+    restored = effects.OfflineEffects(prepared, "native")
+    restored.restore(saved)
+    tail = restored.advance({"main": source[split:]}, actions, split, rate)
+    # Native and NumPy round the decibel conversions through different math libraries.
+    epsilon = float(np.finfo(np.float32).eps)
+    check_audio(
+        tmp_path / "portable.wav", np.vstack([head, tail]), expected, atol=epsilon
+    )
+    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    assert drained and restored.drained
+    check_audio(tmp_path / "callback.wav", actual, expected, atol=epsilon)
     np.testing.assert_array_equal(actual, replay)
 
 

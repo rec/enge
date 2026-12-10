@@ -14,6 +14,7 @@ mod matrix;
 mod mixer;
 mod multiband;
 mod octave;
+mod oversampled_compressor;
 mod oversampled_gate;
 mod peak_follower_limiter;
 mod phaser;
@@ -43,6 +44,7 @@ use matrix::RoutingMatrix;
 use mixer::Mixer;
 use numpy::ndarray::{Array2, Array3, ArrayView1, Axis, Slice};
 use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use oversampled_compressor::OversampledCompressor;
 use oversampled_gate::OversampledGate;
 use peak_follower_limiter::PeakFollowerLimiter;
 use phaser::Phaser;
@@ -103,6 +105,7 @@ pub(crate) struct EffectRuntime {
     auto_pans: Vec<Option<AutoPan>>,
     peak_follower_limiters: Vec<Option<PeakFollowerLimiter>>,
     oversampled_gates: Vec<Option<OversampledGate>>,
+    oversampled_compressors: Vec<Option<OversampledCompressor>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -232,6 +235,7 @@ pub(crate) struct EffectSnapshot {
     auto_pans: Vec<Option<AutoPan>>,
     peak_follower_limiters: Vec<Option<PeakFollowerLimiter>>,
     oversampled_gates: Vec<Option<OversampledGate>>,
+    oversampled_compressors: Vec<Option<OversampledCompressor>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -627,7 +631,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 34)
+        if kinds.iter().any(|v| *v > 35)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -781,8 +785,21 @@ impl EffectRuntime {
         let mut auto_pans = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut peak_follower_limiters = vec![None; nodes];
         let mut oversampled_gates = vec![None; nodes];
+        let mut oversampled_compressors = vec![None; nodes];
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 35 {
+                if parameters.shape()[1] < 8 {
+                    return Err(PyValueError::new_err(
+                        "Missing oversampled compressor settings",
+                    ));
+                }
+                let values = parameters.as_array();
+                oversampled_compressors[node] = Some(OversampledCompressor::new(
+                    widths[node + inputs],
+                    [0, 3, 4, 5, 6, 7].map(|column| values[[node, column]]),
+                )?);
+            }
             if *kind == 34 {
                 if parameters.shape()[1] < 7 {
                     return Err(PyValueError::new_err("Missing oversampled gate settings"));
@@ -1650,6 +1667,7 @@ impl EffectRuntime {
             auto_pans,
             peak_follower_limiters,
             oversampled_gates,
+            oversampled_compressors,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -1954,6 +1972,12 @@ impl EffectRuntime {
                     buffered_drained = self.oversampled_gates[node]
                         .as_mut()
                         .expect("prepared oversampled gate")
+                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                }
+                35 => {
+                    buffered_drained = self.oversampled_compressors[node]
+                        .as_mut()
+                        .expect("prepared oversampled compressor")
                         .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
                 }
                 28 => {
@@ -2274,7 +2298,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 | 33..=34 => buffered_drained,
+                        27..=31 | 33..=35 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2462,7 +2486,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=34) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=35) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -2842,6 +2866,7 @@ impl EffectRuntime {
             auto_pans: self.auto_pans.clone(),
             peak_follower_limiters: self.peak_follower_limiters.clone(),
             oversampled_gates: self.oversampled_gates.clone(),
+            oversampled_compressors: self.oversampled_compressors.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -2941,6 +2966,15 @@ impl EffectRuntime {
                 .zip(&snapshot.phasers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .oversampled_compressors
+                .iter()
+                .zip(&snapshot.oversampled_compressors)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
                     _ => true,
                 })
@@ -3124,6 +3158,8 @@ impl EffectRuntime {
             .clone_from(&snapshot.peak_follower_limiters);
         self.oversampled_gates
             .clone_from(&snapshot.oversampled_gates);
+        self.oversampled_compressors
+            .clone_from(&snapshot.oversampled_compressors);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
