@@ -593,6 +593,9 @@ impl LiveRuntime {
                 phase_cycles,
             } => oscillator(phase_cycles, Some(waveform), Vec::new())?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
+            GeneratedSource::OscillatorPair { .. } => {
+                return Err(PyValueError::new_err("Unsupported live oscillator pair"));
+            }
             GeneratedSource::Unison {
                 phase_cycles,
                 waveform,
