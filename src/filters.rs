@@ -164,7 +164,7 @@ fn prepare_equalizer_bands(document: &str, rate: f64) -> PyResult<Vec<PreparedBa
         .collect()
 }
 
-fn coefficients_array(c: BiquadCoefficients) -> [f64; 5] {
+pub(crate) fn coefficients_array(c: BiquadCoefficients) -> [f64; 5] {
     [c.b0, c.b1, c.b2, c.a1, c.a2]
 }
 

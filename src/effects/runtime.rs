@@ -63,7 +63,7 @@ use waveshaper::Waveshaper;
 
 #[pyclass(unsendable)]
 pub(crate) struct EffectRuntime {
-    filter_coefficients: Vec<crate::filters::Coefficients>,
+    filter_coefficients: Vec<FilterCoefficients>,
     compressor_coefficients: Vec<compressor::Coefficients>,
     follower_coefficients: Vec<Follower>,
     kinds: Vec<u8>,
@@ -130,13 +130,66 @@ pub(crate) struct EffectRuntime {
 #[derive(Clone, PartialEq)]
 struct EffectFilter {
     node: usize,
-    response: u8,
+    design: FilterDesign,
     parameter: usize,
     state_floor: f64,
-    minimum: f64,
-    maximum: f64,
-    boundary: FilterBoundary,
-    fixed_biquad: Option<[f64; 5]>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FilterDesign {
+    Resonant {
+        response: u8,
+        minimum: f64,
+        maximum: f64,
+        boundary: FilterBoundary,
+    },
+    Equalizer {
+        response: ufor::samples::processing::EqualizerResponse,
+        width_is_octaves: bool,
+    },
+}
+
+impl EffectFilter {
+    fn addresses(&self, node: usize, parameter: usize) -> bool {
+        let width = match self.design {
+            FilterDesign::Resonant { .. } => 2,
+            FilterDesign::Equalizer { .. } => 3,
+        };
+        self.node == node && (self.parameter..self.parameter + width).contains(&parameter)
+    }
+}
+
+enum FilterCoefficients {
+    Resonant(crate::filters::Coefficients),
+    Equalizer {
+        inputs: [f64; 3],
+        coefficients: [f64; 5],
+    },
+}
+
+enum ResolvedFilter {
+    Resonant(u8, ufor::effects::state_variable::Coefficients),
+    Equalizer([f64; 5]),
+}
+
+impl ResolvedFilter {
+    fn step(&self, input: f64, memory: [f64; 2]) -> (f64, [f64; 2]) {
+        match self {
+            Self::Equalizer(coefficients) => {
+                crate::filters::biquad_step(input, memory, *coefficients)
+            }
+            Self::Resonant(response, coefficients) => {
+                let step = coefficients.step(input, memory);
+                let output = match response {
+                    0 => step.low,
+                    1 => input - step.band - step.low,
+                    2 => step.band,
+                    _ => input - step.band,
+                };
+                (output, step.state)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -944,6 +997,7 @@ impl EffectRuntime {
             }
         }
         let mut filter_rows = Vec::with_capacity(filters.shape()[0]);
+        let mut filter_coefficients = Vec::with_capacity(filters.shape()[0]);
         for row in filters.as_array().rows() {
             let node = row[0] as usize;
             let response = row[1] as u8;
@@ -952,65 +1006,115 @@ impl EffectRuntime {
                 || node >= nodes
                 || !matches!(kinds[node], 2 | 25)
                 || row[1] != response as f64
-                || response > 4
+                || response > 6
                 || row[2] != parameter as f64
-                || parameter >= parameters.shape()[1]
+                || parameter >= parameters.shape()[1].saturating_sub(1)
                 || row[3] < 0.0
                 || row[3] >= tail_thresholds[node]
             {
                 return Err(PyValueError::new_err("Invalid live effect filter"));
             }
-            let fixed_biquad = if response == 4 {
-                if kinds[node] != 2 || parameter + 4 >= parameters.shape()[1] {
+            let design = if response >= 4 {
+                if kinds[node] != 2 {
                     return Err(PyValueError::new_err("Invalid live effect equalizer"));
                 }
-                let coefficients =
-                    std::array::from_fn(|i| parameters.as_array()[[node, parameter + i]]);
-                let [_, _, _, a1, a2] = coefficients;
-                if a2.abs() >= 1.0 || a1.abs() >= 1.0 + a2 {
-                    return Err(PyValueError::new_err("Unstable live effect equalizer"));
+                use ufor::samples::processing::EqualizerResponse;
+                let response = match response {
+                    4 => EqualizerResponse::Peaking,
+                    5 => EqualizerResponse::LowShelf,
+                    6 => EqualizerResponse::HighShelf,
+                    _ => return Err(PyValueError::new_err("Invalid live equalizer response")),
+                };
+                if parameter < 3
+                    || parameter % 3 != 0
+                    || parameter >= parameters.shape()[1].saturating_sub(2)
+                    || row[3] <= 0.0
+                    || !matches!(row[4], 0.0 | 1.0)
+                    || row[5] != 0.0
+                    || row[6] != 0.0
+                {
+                    return Err(PyValueError::new_err("Invalid live equalizer band"));
                 }
-                Some(coefficients)
+                let width_is_octaves = row[4] == 1.0;
+                let values = parameters.as_array();
+                let inputs = std::array::from_fn(|i| values[[node, parameter + i]]);
+                let [frequency, gain, width] = inputs;
+                let coefficients = response
+                    .try_biquad_coefficients(rate, frequency, gain, width, width_is_octaves)
+                    .filter(|c| c.a2.abs() < 1.0 && c.a1.abs() < 1.0 + c.a2)
+                    .ok_or_else(|| PyValueError::new_err("Invalid live equalizer band"))?;
+                filter_coefficients.push(FilterCoefficients::Equalizer {
+                    inputs,
+                    coefficients: crate::filters::coefficients_array(coefficients),
+                });
+                FilterDesign::Equalizer {
+                    response,
+                    width_is_octaves,
+                }
             } else {
-                if parameter + 1 >= parameters.shape()[1]
-                    || row[4] <= 0.0
+                if row[4] <= 0.0
                     || row[5] < row[4]
                     || row[5] >= rate / 2.0
                     || !matches!(row[6], 0.0 | 1.0)
                 {
                     return Err(PyValueError::new_err("Invalid live effect filter"));
                 }
-                None
+                filter_coefficients.push(FilterCoefficients::Resonant(
+                    crate::filters::Coefficients::default(),
+                ));
+                FilterDesign::Resonant {
+                    response,
+                    minimum: row[4],
+                    maximum: row[5],
+                    boundary: if row[6] == 1.0 {
+                        FilterBoundary::Clamp
+                    } else {
+                        FilterBoundary::Error
+                    },
+                }
             };
             filter_rows.push(EffectFilter {
                 node,
-                response,
+                design,
                 parameter,
                 state_floor: row[3],
-                minimum: row[4],
-                maximum: row[5],
-                boundary: if row[6] == 1.0 {
-                    FilterBoundary::Clamp
-                } else {
-                    FilterBoundary::Error
-                },
-                fixed_biquad,
             });
         }
         for (node, kind) in kinds.iter().enumerate() {
-            if *kind == 25 {
+            if *kind == 2 {
+                let bands = filter_rows.iter().filter(|f| f.node == node);
+                if bands
+                    .clone()
+                    .any(|f| matches!(f.design, FilterDesign::Equalizer { .. }))
+                    && bands.enumerate().any(|(index, band)| {
+                        !matches!(band.design, FilterDesign::Equalizer { .. })
+                            || band.parameter != 3 + 3 * index
+                    })
+                {
+                    return Err(PyValueError::new_err("Invalid live equalizer layout"));
+                }
+            } else if *kind == 25 {
                 let mut rows = filter_rows.iter().filter(|f| f.node == node);
                 let filter = rows
                     .next()
                     .ok_or_else(|| PyValueError::new_err("Missing dynamic EQ band"))?;
+                let FilterDesign::Resonant {
+                    response,
+                    minimum,
+                    maximum,
+                    boundary,
+                } = filter.design
+                else {
+                    return Err(PyValueError::new_err("Invalid dynamic EQ band"));
+                };
                 let values = parameters.as_array();
                 if rows.next().is_some()
-                    || filter.response != 2
+                    || response != 2
                     || filter.parameter != 3
-                    || filter.boundary != FilterBoundary::Error
+                    || boundary != FilterBoundary::Error
                     || filter.state_floor <= 0.0
-                    || values[[node, 3]] < filter.minimum
-                    || values[[node, 3]] > filter.maximum
+                    || values[[node, 3]] < minimum
+                    || values[[node, 3]] > maximum
                     || values[[node, 4]] <= 0.0
                 {
                     return Err(PyValueError::new_err("Invalid dynamic EQ band"));
@@ -1414,12 +1518,9 @@ impl EffectRuntime {
                             && ((!matches!(kinds[node], 12..=14) && matches!(parameter, 1 | 2))
                                 || match kinds[node] {
                                     0 => parameter == 0,
-                                    2 => filter_rows.iter().any(|filter| {
-                                        filter.node == node
-                                            && filter.fixed_biquad.is_none()
-                                            && (parameter == filter.parameter
-                                                || parameter == filter.parameter + 1)
-                                    }),
+                                    2 => filter_rows
+                                        .iter()
+                                        .any(|filter| filter.addresses(node, parameter)),
                                     3 => (3..=7).contains(&parameter) || parameter == 9,
                                     4 => matches!(parameter, 0 | 3 | 4),
                                     5 | 17 => {
@@ -1527,7 +1628,7 @@ impl EffectRuntime {
             generators: None,
             ramps: Array2::from_elem(parameters.raw_dim(), None),
             parameters,
-            filter_coefficients: vec![crate::filters::Coefficients::default(); filter_rows.len()],
+            filter_coefficients,
             compressor_coefficients: vec![compressor::Coefficients::default(); nodes],
             follower_coefficients: vec![Follower::default(); nodes],
             filter_states: Array3::zeros((filter_rows.len(), channels, 2)),
@@ -2114,6 +2215,9 @@ impl EffectRuntime {
                             .is_some_and(|r| r.drained(self.tail_thresholds[node])),
                         5 | 17 => self.tap_delays[node].as_ref().is_some_and(|delay| {
                             delay.non_silent == 0
+                                && self.wet[..channels]
+                                    .iter()
+                                    .all(|v| v.abs() < self.tail_thresholds[node])
                                 && delay.damping.as_ref().is_none_or(|d| {
                                     d.memory
                                         .iter()
@@ -2260,6 +2364,18 @@ impl EffectRuntime {
         if self.kinds[node] == 25 && parameter > 9 {
             return Err(NativeError::Message("Invalid dynamic EQ parameter action"));
         }
+        if self.kinds[node] == 2
+            && self.filter_rows.iter().any(|filter| {
+                filter.node == node && matches!(filter.design, FilterDesign::Equalizer { .. })
+            })
+            && !matches!(parameter, 1 | 2)
+            && !self
+                .filter_rows
+                .iter()
+                .any(|filter| filter.addresses(node, parameter))
+        {
+            return Err(NativeError::Message("Invalid equalizer parameter action"));
+        }
         if self.kinds[node] == 26
             && (parameter > 2 || (parameter == 0 && !(-2000.0..=2000.0).contains(&action[4])))
         {
@@ -2378,45 +2494,64 @@ impl EffectRuntime {
             if filter.node != node {
                 continue;
             }
-            let coefficients = if filter.fixed_biquad.is_none() {
-                let cutoff = self.resolved[[node, filter.parameter]];
-                let q = self.resolved[[node, filter.parameter + 1]];
-                if q <= 0.0 {
-                    return Err(NativeError::Message("Invalid live filter cutoff/Q"));
-                }
-                let cutoff = filter
-                    .boundary
-                    .resolve(cutoff, filter.minimum, filter.maximum)
-                    .ok_or(NativeError::Message("Invalid live filter cutoff/Q"))?;
-                Some(
-                    self.filter_coefficients[stage]
+            let coefficients = match (filter.design, &mut self.filter_coefficients[stage]) {
+                (
+                    FilterDesign::Resonant {
+                        response,
+                        minimum,
+                        maximum,
+                        boundary,
+                    },
+                    FilterCoefficients::Resonant(cache),
+                ) => {
+                    let cutoff = self.resolved[[node, filter.parameter]];
+                    let q = self.resolved[[node, filter.parameter + 1]];
+                    if q <= 0.0 {
+                        return Err(NativeError::Message("Invalid live filter cutoff/Q"));
+                    }
+                    let cutoff = boundary
+                        .resolve(cutoff, minimum, maximum)
+                        .ok_or(NativeError::Message("Invalid live filter cutoff/Q"))?;
+                    let coefficients = cache
                         .get(cutoff, q, rate)
-                        .map_err(|_| NativeError::Message("Invalid live filter cutoff/Q"))?,
-                )
-            } else {
-                None
+                        .map_err(|_| NativeError::Message("Invalid live filter cutoff/Q"))?;
+                    ResolvedFilter::Resonant(response, coefficients)
+                }
+                (
+                    FilterDesign::Equalizer {
+                        response,
+                        width_is_octaves,
+                    },
+                    FilterCoefficients::Equalizer {
+                        inputs,
+                        coefficients,
+                    },
+                ) => {
+                    let requested =
+                        std::array::from_fn(|i| self.resolved[[node, filter.parameter + i]]);
+                    if *inputs != requested {
+                        let [frequency, gain, width] = requested;
+                        let next = response
+                            .try_biquad_coefficients(rate, frequency, gain, width, width_is_octaves)
+                            .filter(|c| c.a2.abs() < 1.0 && c.a1.abs() < 1.0 + c.a2)
+                            .ok_or(NativeError::Message("Invalid live equalizer parameters"))?;
+                        *coefficients = crate::filters::coefficients_array(next);
+                        *inputs = requested;
+                    }
+                    ResolvedFilter::Equalizer(*coefficients)
+                }
+                _ => unreachable!("filter preparation pairs every design with its cache"),
             };
             for (channel, input) in self.wet[..channels].iter_mut().enumerate() {
-                let state = [
-                    self.filter_states[[stage, channel, 0]],
-                    self.filter_states[[stage, channel, 1]],
-                ];
-                let (output, updated) = if let Some(coefficients) = filter.fixed_biquad {
-                    crate::filters::biquad_step(*input, state, coefficients)
-                } else {
-                    let step = coefficients
-                        .expect("prepared resonant filter")
-                        .step(*input, state);
-                    let output = match filter.response {
-                        0 => step.low,
-                        1 => *input - step.band - step.low,
-                        2 => step.band,
-                        _ => *input - step.band,
-                    };
-                    (output, step.state)
-                };
+                let (output, next) = coefficients.step(
+                    *input,
+                    [
+                        self.filter_states[[stage, channel, 0]],
+                        self.filter_states[[stage, channel, 1]],
+                    ],
+                );
                 *input = output;
-                for (state, value) in updated.into_iter().enumerate() {
+                for (state, value) in next.into_iter().enumerate() {
                     self.filter_states[[stage, channel, state]] =
                         if value.abs() < filter.state_floor {
                             0.0
@@ -2424,7 +2559,7 @@ impl EffectRuntime {
                             value
                         };
                 }
-                if !input.is_finite() || updated.iter().any(|value| !value.is_finite()) {
+                if !input.is_finite() || next.iter().any(|value| !value.is_finite()) {
                     return Err(NativeError::Message("Non-finite live filter state"));
                 }
             }

@@ -86,6 +86,27 @@ pub(super) fn parameters(processor: &Value) -> BTreeMap<String, usize> {
         .collect();
     match kind {
         "filter" => add_named(processor, "filters", &["cutoff_hz", "q"], &mut slots),
+        "equalizer" => {
+            for (index, band) in processor["bands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if let Some(name) = band["name"].as_str() {
+                    let width = if band["bandwidth_octaves"].is_null() {
+                        "resonance"
+                    } else {
+                        "bandwidth_octaves"
+                    };
+                    for (field, parameter) in
+                        ["frequency_hz", "gain_db", width].into_iter().enumerate()
+                    {
+                        slots.insert(format!("{name}-{parameter}"), 3 + 3 * index + field);
+                    }
+                }
+            }
+        }
         "mixer" => add_named(
             processor,
             "inputs",

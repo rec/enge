@@ -83,10 +83,10 @@ without treating them as complete families.
 | F1 | Spectral freeze | Verified fixed-hop capture and release, latency-compensated reconstruction and bypass, portable checkpoint exchange and native live replay. The full callback audit passed 3,923 tests with 29 optional skips. See [spectral freeze](../doc/spectral-freeze.md). |
 | F2 | Spectral blur | Pending FFT framing and bounded time/frequency smoothing. |
 | F3 | Vocoder / cross-synthesis | Verified the matched bandpass carrier/modulator profile with per-band amplitude followers, independent input endings and native replay. See [follower effects](../doc/follower-effects.md). |
-| F4 | Graphic, parametric and shelving EQ | Resonant kernels exist; explicit EQ gain/response profiles pending. |
-| F5 | Tilt EQ / tone control | Pending complementary/shelving profiles. |
-| F6 | Comb, notch bank, tuned resonator bank | Single notch exists; bank/tuning/decay profiles pending. |
-| F7 | Formant / vowel filter | Pending resonator-bank profiles/presets. |
+| F4 | Graphic, parametric and shelving EQ | Ordered named RBJ bands share sampler coefficient definitions and reuse filter state across NumPy, native offline and native live. The focused callback audit passed 93 tests, including the static sampler buses and sampler ramp regressions. See [equalizer and tilt](../doc/equalizer-effects.md). |
+| F5 | Tilt EQ / tone control | Complementary shelves preserve steady-state pivot gain. Paired gain automation, input-end decay and checkpoint replay are verified. See [equalizer and tilt](../doc/equalizer-effects.md). |
+| F6 | Comb, notch bank, tuned resonator bank | Verified a feed-forward comb, serial notches and a parallel bank with independent tuning, damping and decay. The final audible fixed tap now survives input end. See [filter banks](../doc/filter-bank-effects.md). |
+| F7 | Formant / vowel filter | Verified two named three-band vowel recipes against their parallel bandpass transfer, including input end and cross-backend checkpoints. See [filter banks](../doc/filter-bank-effects.md). |
 | F8 | Auto-wah / envelope filter | Follower-to-cutoff composition works with a self or host sidechain. The bandpass profile has an analytical cutoff regression, cross-backend offline restore and exact native live replay. See [follower effects](../doc/follower-effects.md). |
 | F9 | Dynamic notch / spectral suppression | Pending detector-driven filtering/masking. |
 | M1 | Ring / cross modulation and generated-carrier amplitude modulation | Multiply exists; generated carrier/DC-removal/depth profiles pending. |

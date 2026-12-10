@@ -13,7 +13,12 @@ from ufor import audio_effects
 from ufor.base import Frequency, PositiveSeconds
 from ufor.events import PerformanceEvent, Trigger
 from ufor.instrument_trace import TraceAction
-from ufor.samples.processing import FilterResponse, ResonantFilter
+from ufor.samples.processing import (
+    EqualizerBand,
+    EqualizerResponse,
+    FilterResponse,
+    ResonantFilter,
+)
 from ufor.synth import SynthInstrumentScore
 from ufor.synth_trace import prepare as prepare_trace
 
@@ -55,6 +60,7 @@ class Settings(BaseModel):
     ] = Field(default=0.25, le=2)
     phaser: bool = False
     highpass: bool = False
+    equalizer: bool = False
     matrix: bool = False
     mixer: bool = False
     follower: bool = False
@@ -181,6 +187,26 @@ def main(settings: Settings) -> None:
         processors.append(audio_effects.width_matrix("route", 1.5))
     if settings.highpass:
         processors.append(audio_effects.Highpass(name="dc"))
+    if settings.equalizer:
+        processors.append(
+            audio_effects.Equalizer(
+                name="equalizer",
+                bands=[
+                    EqualizerBand(
+                        name=band,
+                        frequency_hz=frequency,
+                        gain_db=gain,
+                        resonance=0.8,
+                        response=response,
+                    )
+                    for band, frequency, gain, response in [
+                        ("bass", 200, -4, EqualizerResponse.low_shelf),
+                        ("presence", 1600, 3, EqualizerResponse.peaking),
+                        ("treble", 5000, 4, EqualizerResponse.high_shelf),
+                    ]
+                ],
+            )
+        )
     if settings.phaser:
         processors.append(audio_effects.Phaser(name="phase", feedback=0.5))
     if settings.coloration != "none":
@@ -836,6 +862,11 @@ def effect_actions(settings: Settings, start: int) -> list[audio_effects.EffectA
                 if ordinal % 8 == 2
                 else ("bell", "q", 0.5 + (start + ordinal) % 100 / 40)
             )
+        if settings.equalizer and ordinal % 4 == 2:
+            processor = "equalizer"
+            band = ("bass", "presence", "treble")[(ordinal // 4) % 3]
+            parameter = f"{band}-gain_db"
+            value = (start + ordinal * 17) % 24 - 12
         if settings.capture == "scrub" and ordinal % 4 == 2:
             processor, parameter, value = (
                 "capture",
