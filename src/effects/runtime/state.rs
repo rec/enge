@@ -350,6 +350,10 @@ impl EffectRuntime {
                     let rectifier = self.rectifiers[node].as_ref().expect("prepared rectifier");
                     value.set_item("rectifier", rows(rectifier.states.view()))?;
                 }
+                31 => {
+                    let lofi = self.lofi[node].as_ref().expect("prepared LoFi");
+                    value.set_item("lofi", rows(lofi.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1008,6 +1012,18 @@ impl EffectRuntime {
                         rectifier.states.view_mut(),
                         field(value, "rectifier")?.extract()?,
                     )?;
+                }
+                31 => {
+                    let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");
+                    restore_rows(lofi.states.view_mut(), field(value, "lofi")?.extract()?)?;
+                    if lofi
+                        .states
+                        .column(28)
+                        .iter()
+                        .any(|v| !(0.0..1.0).contains(v))
+                    {
+                        return Err(PyValueError::new_err("Invalid LoFi clock phase"));
+                    }
                 }
                 5 | 8 | 17 => {
                     let network = if *kind == 8 {

@@ -29,6 +29,7 @@ from . import (
     frequency_shifter,
     highpass,
     limiter,
+    lofi,
     looper,
     mixer,
     multiband,
@@ -171,6 +172,7 @@ class ProcessorState(BaseModel):
     rectifier: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    lofi: list[list[float]] | None = Field(default=None, exclude_if=lambda v: v is None)
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -234,6 +236,14 @@ class PreparedEffects(BaseModel, frozen=True):
     @cached_property
     def parameter_slots(self) -> dict[str, dict[str, int]]:
         return self.native_graph.parameter_slots()
+
+    @cached_property
+    def lofi_settings(self) -> dict[str, tuple[np.float32, np.float32]]:
+        return {
+            p.name: lofi.settings(p, self.sample_rate)
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.Lofi)
+        }
 
     @cached_property
     def multiband_coefficients(
@@ -568,6 +578,17 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.Lofi):
+                memory = snapshot.processors[processor.name].lofi
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(
+                        len(row) != lofi.STATE_WIDTH or not 0 <= row[-1] < 1
+                        for row in memory
+                    )
+                ):
+                    raise EngineError("Invalid LoFi snapshot")
             if isinstance(processor, audio_effects.DynamicEQ):
                 state = snapshot.processors[processor.name]
                 dynamic_eq.validate_state(
@@ -1332,6 +1353,12 @@ class OfflineEffects:
                 state.rectifier, dry, processor.amount, ended["input"]
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.Lofi):
+            dry = ports["input"]
+            assert state.lofi is not None
+            steps, advance = self.definition.lofi_settings[processor.name]
+            wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.Phaser):
             dry = ports["input"]
             assert state.phaser is not None
@@ -1927,6 +1954,7 @@ def prepare(
         equalizer=equalizer,
     )
     _ = prepared.convolutions
+    _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     return prepared
 
@@ -2010,6 +2038,7 @@ def native_live_graph(
             (
                 audio_effects.Highpass,
                 audio_effects.Bitcrusher,
+                audio_effects.Lofi,
                 audio_effects.TransientShaper,
             ),
         )
@@ -2299,6 +2328,9 @@ def native_live_graph(
         elif isinstance(processor, audio_effects.Rectifier):
             kinds.append(30)
             parameters[node, 0] = processor.amount
+        elif isinstance(processor, audio_effects.Lofi):
+            kinds.append(31)
+            parameters[node, [0, 3]] = [processor.bit_reduction, processor.decimation]
         elif isinstance(processor, audio_effects.Granulator):
             kinds.append(3)
             parameters[node, 3:8] = [
@@ -2689,6 +2721,9 @@ def _initial_state(
         else None,
         rectifier=[[0.0] * rectifier.STATE_WIDTH for _ in range(channels)]
         if isinstance(processor, audio_effects.Rectifier)
+        else None,
+        lofi=[[0.0] * lofi.STATE_WIDTH for _ in range(channels)]
+        if isinstance(processor, audio_effects.Lofi)
         else None,
         frequency_shifter=frequency_shifter.initial_state(channels)
         if isinstance(processor, audio_effects.FrequencyShifter)

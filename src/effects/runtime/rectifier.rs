@@ -46,9 +46,7 @@ impl Rectifier {
             let even = cascade(*sample, &mut memory[..6], &EVEN);
             let odd = cascade(*sample, &mut memory[6..12], &ODD);
             let blend = |value: f64| (1.0 - self.amount) * value + self.amount * value.abs();
-            let decimated = 0.5
-                * (cascade(blend(even), &mut memory[12..18], &ODD)
-                    + cascade(blend(odd), &mut memory[18..24], &EVEN));
+            let decimated = downsample(blend(even), blend(odd), &mut memory[12..24]);
             if !decimated.is_finite() {
                 return Err(NativeError::Message("Non-finite rectifier output"));
             }
@@ -62,6 +60,11 @@ impl Rectifier {
                 .chain(self.states.iter())
                 .all(|v| v.abs() < TAIL_THRESHOLD))
     }
+}
+
+pub(super) fn downsample(even: f64, odd: f64, memory: &mut [f64]) -> f64 {
+    let (first, second) = memory.split_at_mut(6);
+    0.5 * (cascade(even, first, &ODD) + cascade(odd, second, &EVEN))
 }
 
 fn cascade(mut sample: f64, memory: &mut [f64], coefficients: &[f64]) -> f64 {

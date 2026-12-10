@@ -13,9 +13,7 @@ def process(
         odd = _cascade(float(source[channel]), memory, 6, _ODD)
         even = (1 - amount) * even + amount * abs(even)
         odd = (1 - amount) * odd + amount * abs(odd)
-        decimated = 0.5 * (
-            _cascade(even, memory, 12, _ODD) + _cascade(odd, memory, 18, _EVEN)
-        )
+        decimated = downsample(even, odd, memory, 12)
         # The two resampling stages each contribute one frame of pipeline delay.
         wet[channel], memory[24], memory[25] = memory[24], memory[25], decimated
     drained = (
@@ -24,6 +22,12 @@ def process(
         and np.all(np.abs(wet) < FILTER_TAIL_THRESHOLD)
     )
     return wet, bool(drained)
+
+
+def downsample(even: float, odd: float, memory: list[float], start: int) -> float:
+    return 0.5 * (
+        _cascade(even, memory, start, _ODD) + _cascade(odd, memory, start + 6, _EVEN)
+    )
 
 
 def _cascade(
