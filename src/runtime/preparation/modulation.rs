@@ -464,6 +464,9 @@ pub(crate) fn prepare_modulation(
                     prepared.push_map(kind, mapping);
                 } else {
                     // Patch outputs are mapped separately, in the same route order.
+                    if let Some(&parameter) = route_depths.get(route.name().as_str()) {
+                        prepared.route_depths.push((4, patch_routes, parameter));
+                    }
                     prepared.route_order.push((4, patch_routes));
                     patch_routes += 1;
                 }
