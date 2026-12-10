@@ -499,6 +499,18 @@ def test_envelope_route_depth_tracks_controls_through_release(
             targets = np.interp(
                 frames, [first, 1000, second, change_in_release], [0, 0.25, 0.25, 1]
             )
+            # The pinned ramp retains the rounded endpoint until the next
+            # callback, when the held controller value can retarget smoothing.
+            for start, tick, initial, target in (
+                (first, 1000, 0.0, 0.25),
+                (second, change_in_release, 0.25, 1.0),
+            ):
+                prefix, remainder = divmod(tick - start, 16)
+                step = np.float32((target - initial) / (tick - start))
+                endpoint = np.float32(initial + 16 * prefix * float(step))
+                for _ in range(remainder):
+                    endpoint += step
+                targets[tick : start + 257] = endpoint
         current = endpoint = seed
         speed = 0.0
         for start in range(0, rate, 257):
