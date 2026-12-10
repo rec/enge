@@ -30,7 +30,9 @@ use ufor::samples::loop_points::ResolvedLoopPoints;
 use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
-use ufor::samples::source::{BandLimitedWaveform, GeneratedSource, NoiseDistribution};
+use ufor::samples::source::{
+    BandLimitedWaveform, GeneratedSource, NoiseDistribution, UnisonWaveform,
+};
 use ufor::samples::window::SourceWindow;
 
 type SampleEqualizerInput = (usize, usize, usize, usize, String);
@@ -72,6 +74,12 @@ struct FileSignal {
     cursors: Vec<Cursor>,
 }
 
+#[derive(Clone, PartialEq)]
+struct UnisonComponent {
+    frequency_ratio: f64,
+    gains: [f64; 2],
+}
+
 #[derive(Clone)]
 enum SampleSignal {
     File(FileSignal),
@@ -80,6 +88,7 @@ enum SampleSignal {
         initial_phase: f64,
         bank: Option<&'static band_limited::Bank>,
         phases: Vec<(f64, f64)>,
+        unison: Vec<UnisonComponent>,
     },
     Silence,
     Noise {
@@ -105,18 +114,21 @@ impl SampleSignal {
                     reference_hz: a_hz,
                     initial_phase: a_phase,
                     bank: a_bank,
+                    unison: a_unison,
                     ..
                 },
                 Self::Oscillator {
                     reference_hz: b_hz,
                     initial_phase: b_phase,
                     bank: b_bank,
+                    unison: b_unison,
                     ..
                 },
             ) => {
                 a_hz == b_hz
                     && a_phase == b_phase
                     && a_bank.map(|bank| bank.waveform) == b_bank.map(|bank| bank.waveform)
+                    && a_unison == b_unison
             }
             (Self::Silence, Self::Silence) => true,
             (
@@ -136,6 +148,28 @@ impl SampleSignal {
             _ => false,
         }
     }
+}
+
+fn periodic_sample(
+    bank: Option<&band_limited::Bank>,
+    state: &mut (f64, f64),
+    frequency: f64,
+    rate: f64,
+) -> NativeResult<f64> {
+    if !frequency.is_finite() || frequency <= 0.0 {
+        return Err(NativeError::Message(if bank.is_some() {
+            "Generated band-limited frequencies must be positive and finite"
+        } else {
+            "Generated sine frequencies must be positive and finite"
+        }));
+    }
+    Ok(if let Some(bank) = bank {
+        bank.sample(state, frequency, rate)
+    } else {
+        let (phase, error) = *state;
+        *state = advance_phase(phase, error, frequency, rate);
+        sample_at_angle(Waveform::Sine, TAU * (phase / rate), 0.5)
+    })
 }
 
 #[derive(Clone)]
@@ -532,7 +566,9 @@ impl LiveRuntime {
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let oscillator = |phase_cycles: f64, waveform: Option<BandLimitedWaveform>| {
+        let oscillator = |phase_cycles: f64,
+                          waveform: Option<BandLimitedWaveform>,
+                          unison: Vec<UnisonComponent>| {
             let reference_hz = reference_hz
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .ok_or_else(|| {
@@ -547,20 +583,36 @@ impl LiveRuntime {
                 initial_phase: (phase_cycles * self.rate).rem_euclid(self.rate),
                 bank: waveform.map(band_limited::Bank::prepare),
                 phases: Vec::new(),
+                unison,
             })
         };
         let signal = match source {
-            GeneratedSource::Sine { phase_cycles } => oscillator(phase_cycles, None)?,
+            GeneratedSource::Sine { phase_cycles } => oscillator(phase_cycles, None, Vec::new())?,
             GeneratedSource::BandLimited {
                 waveform,
                 phase_cycles,
-            } => oscillator(phase_cycles, Some(waveform))?,
+            } => oscillator(phase_cycles, Some(waveform), Vec::new())?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
-            GeneratedSource::Unison { .. } => {
-                return Err(PyValueError::new_err(
-                    "Unsupported live generated sampler source",
-                ));
-            }
+            GeneratedSource::Unison {
+                phase_cycles,
+                waveform,
+                voices,
+            } => oscillator(
+                phase_cycles,
+                match waveform {
+                    UnisonWaveform::Sine => None,
+                    UnisonWaveform::Triangle => Some(BandLimitedWaveform::Triangle),
+                    UnisonWaveform::Square => Some(BandLimitedWaveform::Square),
+                    UnisonWaveform::Saw => Some(BandLimitedWaveform::Saw),
+                },
+                voices
+                    .into_iter()
+                    .map(|voice| UnisonComponent {
+                        frequency_ratio: (voice.detune_cents / 1200.0).exp2(),
+                        gains: [voice.left_gain, voice.right_gain],
+                    })
+                    .collect(),
+            )?,
             GeneratedSource::Noise {
                 distribution,
                 peak,
@@ -1105,6 +1157,7 @@ impl LiveRuntime {
         let source_channels = match &signal {
             SampleSignal::File(file) => file.buffer.audio.ncols(),
             SampleSignal::Noise { stereo, .. } => 1 + usize::from(*stereo),
+            SampleSignal::Oscillator { unison, .. } if !unison.is_empty() => 2,
             _ => 1,
         };
         if self.frame != 0
@@ -1163,8 +1216,14 @@ impl LiveRuntime {
             SampleSignal::Oscillator {
                 initial_phase,
                 phases,
+                unison,
                 ..
-            } => phases.resize(voices, (*initial_phase, 0.0)),
+            } => {
+                let count = voices
+                    .checked_mul(unison.len().max(1))
+                    .ok_or_else(|| PyValueError::new_err("Live oscillator count overflow"))?;
+                phases.resize(count, (*initial_phase, 0.0));
+            }
             SampleSignal::Silence => {}
             SampleSignal::Noise { keys, .. } => keys.resize(voices, 0),
         }
@@ -1736,24 +1795,32 @@ impl SampleRuntime {
                         reference_hz,
                         bank,
                         phases,
+                        unison,
                         ..
                     } => {
                         let frequency = step * *reference_hz;
-                        if !frequency.is_finite() || frequency <= 0.0 {
-                            return Err(NativeError::Message(if bank.is_some() {
-                                "Generated band-limited frequencies must be positive and finite"
-                            } else {
-                                "Generated sine frequencies must be positive and finite"
-                            }));
-                        }
-                        let state = &mut phases[voice];
-                        self.source_values[0] = if let Some(bank) = bank {
-                            bank.sample(state, frequency, self.rate)
+                        if unison.is_empty() {
+                            self.source_values[0] =
+                                periodic_sample(*bank, &mut phases[voice], frequency, self.rate)?;
                         } else {
-                            let (phase, error) = *state;
-                            *state = advance_phase(phase, error, frequency, self.rate);
-                            sample_at_angle(Waveform::Sine, TAU * (phase / self.rate), 0.5)
-                        };
+                            let start = voice * unison.len();
+                            self.source_values.fill(0.0);
+                            for (component, state) in
+                                unison.iter().zip(&mut phases[start..start + unison.len()])
+                            {
+                                let sample = periodic_sample(
+                                    *bank,
+                                    state,
+                                    frequency * component.frequency_ratio,
+                                    self.rate,
+                                )?;
+                                for (output, gain) in
+                                    self.source_values.iter_mut().zip(component.gains)
+                                {
+                                    *output += sample * gain;
+                                }
+                            }
+                        }
                         1.0
                     }
                     SampleSignal::Silence => {
@@ -1993,12 +2060,14 @@ impl SampleRuntime {
                     SampleSignal::Oscillator {
                         initial_phase,
                         phases,
+                        unison,
                         ..
                     } => {
-                        phases[voice] = (
+                        let count = unison.len().max(1);
+                        phases[voice * count..(voice + 1) * count].fill((
                             (*initial_phase + offset * self.rate).rem_euclid(self.rate),
                             0.0,
-                        );
+                        ));
                     }
                     SampleSignal::Silence => {}
                     SampleSignal::Noise { keys, .. } => keys[voice] = noise_key,

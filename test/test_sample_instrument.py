@@ -1061,6 +1061,115 @@ def test_generated_noise_replays_seeded_overlapping_voices(
     check_audio(tmp_path / "noise-live.wav", output, expected)
 
 
+@pytest.mark.parametrize("waveform", ["sine", "triangle", "square", "saw"])
+def test_stereo_unison_matches_independent_oscillators_through_restore(
+    waveform: str, tmp_path: Path
+) -> None:
+    rate = 48000
+    raw = sample_score().model_dump(mode="json")
+    raw["assets"] = []
+    raw["body"]["slices"] = []
+    members = [(0, 0, 1), (-100, 0.5, 0.5), (100, 1, 0)]
+    slot = {
+        "name": "unison",
+        "source": {
+            "kind": "unison",
+            "waveform": waveform,
+            "phase_cycles": 0,
+            "voices": [
+                {"detune_cents": detune, "left_gain": left, "right_gain": right}
+                for detune, left, right in members
+            ],
+        },
+        "random_phase": True,
+        "mapping": {
+            "lowest_key": 69,
+            "highest_key": 69,
+            "reference_pitch_hz": 440,
+            "pitch_tracking": False,
+        },
+        "channels": [
+            {"input": "left", "output": "left", "gain": 1},
+            {"input": "right", "output": "right", "gain": 1},
+        ],
+        "envelope": {
+            "initial": 1,
+            "segments": [{"duration": 0, "to": 1}],
+            "release": [{"duration": 0, "to": 0}],
+        },
+    }
+    raw["body"]["slots"] = [slot]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {}
+    )
+    events: list[PerformanceEvent] = [
+        Trigger(tick=64, ordinal=0, part="main", trigger_id="note", key=69),
+        Release(tick=8000, ordinal=0, part="main", trigger_id="note"),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=527).actions
+    phase = next(
+        a for a in actions if isinstance(a, trace.VoiceStart)
+    ).oscillator_phase_cycles
+    assert phase is not None
+    expected = np.zeros((rate, 2))
+    for detune, left, right in members:
+        source = {"kind": "sine", "phase_cycles": phase}
+        if waveform != "sine":
+            source.update(kind="band_limited", waveform=waveform)
+        raw["body"]["slots"] = [
+            {
+                **slot,
+                "source": source,
+                "random_phase": False,
+                "mapping": {
+                    **slot["mapping"],
+                    "reference_pitch_hz": 440 * 2 ** (detune / 1200),
+                },
+                "channels": [
+                    {"input": "mono", "output": "left", "gain": left},
+                    {"input": "mono", "output": "right", "gain": right},
+                ],
+            }
+        ]
+        single = sample_instrument.prepare(
+            instrument.SampleInstrumentScore.model_validate(raw), {}
+        )
+        single_actions = sample_instrument.prepare_trace(
+            single, events, seed=527
+        ).actions
+        expected += sample_instrument.OfflineSampler(single, "numpy").advance(
+            single_actions, 0, rate
+        )
+
+    bounds = (0, 127, 2700, 8197, rate)
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        output = np.empty_like(expected)
+        for first, last in pairwise(bounds):
+            batch = [a for a in actions if first <= a.tick < last]
+            output[first:last] = renderer.advance(batch, first, last)
+            state = renderer.snapshot().model_dump_json()
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            renderer.restore(
+                sample_instrument.SamplerSnapshot.model_validate_json(state)
+            )
+        check_audio(tmp_path / f"unison-{waveform}-{backend}.wav", output, expected)
+
+    engine = live.NativeLiveEngine(
+        {"unison": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
+    )
+    output = np.empty_like(expected)
+    for first, last in pairwise(bounds):
+        batch = [a for a in actions if first <= a.tick < last]
+        snapshot = engine.snapshot()
+        engine.advance_into({"unison": batch}, [], first, last, output[first:last])
+        engine.restore(snapshot)
+        repeated = np.empty_like(output[first:last])
+        engine.advance_into({"unison": batch}, [], first, last, repeated)
+        np.testing.assert_array_equal(repeated, output[first:last])
+    check_audio(tmp_path / f"unison-{waveform}-live.wav", output, expected)
+
+
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(
     tmp_path: Path,
 ) -> None:

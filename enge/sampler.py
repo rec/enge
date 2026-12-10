@@ -23,6 +23,7 @@ from ufor.samples.source import (
     BandLimitedSource,
     GeneratedSource,
     NoiseSource,
+    PitchedGeneratedSource,
     SineSource,
     UnisonSource,
     generated_input_channels,
@@ -403,14 +404,12 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
 
     @model_validator(mode="after")
     def generated_profile(self) -> Self:
-        if isinstance(self.generator, UnisonSource):
-            raise EngineError("Unsupported generated sampler source")
         if len(self.routes) != len(generated_input_channels(self.generator)):
             raise EngineError("Generated voice routes must match its source channels")
         if isinstance(self.generator, NoiseSource) != (self.noise_key is not None):
             raise EngineError("Generated noise requires a stream key")
         if self.oscillator_phase_cycles is not None and not (
-            isinstance(self.generator, (SineSource, BandLimitedSource))
+            isinstance(self.generator, PitchedGeneratedSource)
             and self.generator.phase_cycles == 0
         ):
             raise EngineError(
@@ -421,6 +420,8 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
                 raise EngineError("Generated sine requires a reference pitch")
             if isinstance(self.generator, BandLimitedSource):
                 raise EngineError("Band-limited sources require a reference pitch")
+            if isinstance(self.generator, UnisonSource):
+                raise EngineError("Unison sources require a reference pitch")
         return self
 
 
@@ -862,6 +863,17 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
 
     definition: PreparedGeneratedVoice
     oscillator: synth.OscillatorState
+    unison_oscillators: list[synth.OscillatorState] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
+
+    @model_validator(mode="after")
+    def oscillator_count(self) -> Self:
+        source = self.definition.generator
+        count = len(source.voices) - 1 if isinstance(source, UnisonSource) else 0
+        if len(self.unison_oscillators) != count:
+            raise EngineError("Generated voice has incompatible oscillator state")
+        return self
 
     @classmethod
     def start(
@@ -872,14 +884,18 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         if phase is None:
             phase = (
                 generator.phase_cycles
-                if isinstance(generator, (SineSource, BandLimitedSource))
+                if isinstance(generator, PitchedGeneratedSource)
                 else 0.0
             )
+        position = (phase * definition.sample_rate) % definition.sample_rate
         return cls(
             definition=definition,
-            oscillator=synth.OscillatorState(
-                position=(phase * definition.sample_rate) % definition.sample_rate
-            ),
+            oscillator=synth.OscillatorState(position=position),
+            unison_oscillators=[
+                synth.OscillatorState(position=position) for _ in generator.voices[1:]
+            ]
+            if isinstance(generator, UnisonSource)
+            else [],
             backend=backend,
             filter_states=filters.initial_states(
                 definition.filters, len(definition.routes), len(definition.equalizer)
@@ -899,33 +915,36 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         if count:
             rate = self.definition.sample_rate
             generator = self.definition.generator
-            if isinstance(generator, (SineSource, BandLimitedSource)):
+            if isinstance(generator, PitchedGeneratedSource):
                 reference = self.definition.reference_pitch_hz
                 assert reference is not None
                 with np.errstate(over="ignore", under="ignore"):
                     frequencies = pitch_ratios[:count] * reference
-                if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
-                    label = (
-                        "sine" if isinstance(generator, SineSource) else "band-limited"
-                    )
-                    raise EngineError(
-                        f"Generated {label} frequencies must be positive and finite"
-                    )
-                if isinstance(generator, SineSource):
-                    samples, self.oscillator = synth.oscillator_samples(
-                        _SINE, self.oscillator, frequencies, rate, self.backend
-                    )
+                waveform = (
+                    "sine" if isinstance(generator, SineSource) else generator.waveform
+                )
+                if isinstance(generator, UnisonSource):
+                    audio = np.zeros((count, 2))
+                    states = []
+                    for component, state in zip(
+                        generator.voices,
+                        [self.oscillator, *self.unison_oscillators],
+                        strict=True,
+                    ):
+                        with np.errstate(over="ignore", under="ignore"):
+                            tuned = frequencies * 2 ** (component.detune_cents / 1200)
+                        samples, state = _periodic_samples(
+                            waveform, state, tuned, rate, self.backend
+                        )
+                        audio[:, 0] += samples * component.left_gain
+                        audio[:, 1] += samples * component.right_gain
+                        states.append(state)
+                    self.oscillator, *self.unison_oscillators = states
                 else:
-                    samples, (position, error) = _native.band_limited_samples(
-                        generator.waveform,
-                        (self.oscillator.position, self.oscillator.error),
-                        frequencies,
-                        rate,
+                    samples, self.oscillator = _periodic_samples(
+                        waveform, self.oscillator, frequencies, rate, self.backend
                     )
-                    self.oscillator = synth.OscillatorState(
-                        position=position, error=error
-                    )
-                audio = samples[:, None]
+                    audio = samples[:, None]
             elif isinstance(generator, NoiseSource):
                 key = self.definition.noise_key
                 assert key is not None
@@ -954,6 +973,24 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
             output *= fade[:, None]
         self.frame_count += frames
         return output
+
+
+def _periodic_samples(
+    waveform: Literal["sine", "triangle", "square", "saw"],
+    state: synth.OscillatorState,
+    frequencies: np.ndarray,
+    rate: int,
+    backend: Literal["numpy", "native"],
+) -> tuple[np.ndarray, synth.OscillatorState]:
+    if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
+        label = "sine" if waveform == "sine" else "band-limited"
+        raise EngineError(f"Generated {label} frequencies must be positive and finite")
+    if waveform == "sine":
+        return synth.oscillator_samples(_SINE, state, frequencies, rate, backend)
+    samples, (position, error) = _native.band_limited_samples(
+        waveform, (state.position, state.error), frequencies, rate
+    )
+    return samples, synth.OscillatorState(position=position, error=error)
 
 
 def sample_frames(
