@@ -121,6 +121,16 @@ class LiveRuntimeSnapshot: ...
 
 def prepare_sympathetic_strings(rate: float, count: int) -> list[list[float]]: ...
 
+class HysteresisKernel:
+    def __init__(
+        self, rate: float, input_gain: float, depth: float, tone: float, stages: int
+    ) -> None: ...
+    @property
+    def state_width(self) -> int: ...
+    def process(
+        self, source: list[float], memory: list[list[float]], ended: bool
+    ) -> tuple[list[float], list[list[float]], bool]: ...
+
 class EffectRuntime:
     def __init__(
         self,

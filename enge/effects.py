@@ -221,6 +221,9 @@ class ProcessorState(BaseModel):
     sympathetic_strings: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    hysteresis_distortion: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -296,6 +299,16 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: np.float32(p.phase_increment(self.sample_rate))
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
+        }
+
+    @cached_property
+    def hysteresis_distortion_kernels(self) -> dict[str, _native.HysteresisKernel]:
+        return {
+            p.name: _native.HysteresisKernel(
+                self.sample_rate, p.input_gain, p.depth, p.tone, p.stages
+            )
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.HysteresisDistortion)
         }
 
     @cached_property
@@ -426,6 +439,10 @@ class OfflineEffects:
             )
             for p in definition.definition.processors
         }
+        for name, kernel in definition.hysteresis_distortion_kernels.items():
+            self._processors[name].hysteresis_distortion = [
+                [0.0] * kernel.state_width for _ in layouts[name]
+            ]
         latencies = definition.latencies
         inputs = {i.name: i.channels for i in definition.definition.inputs}
         connections = {
@@ -690,6 +707,17 @@ class OfflineEffects:
             raise EngineError("Snapshot belongs to different prepared effects")
         layouts = self.definition.layouts
         for processor in self.definition.definition.processors:
+            if isinstance(processor, audio_effects.HysteresisDistortion):
+                memory = snapshot.processors[processor.name].hysteresis_distortion
+                width = self.definition.hysteresis_distortion_kernels[
+                    processor.name
+                ].state_width
+                if (
+                    memory is None
+                    or len(memory) != len(layouts[processor.name])
+                    or any(len(row) != width for row in memory)
+                ):
+                    raise EngineError("Invalid hysteresis distortion snapshot")
             if isinstance(processor, audio_effects.Rectifier):
                 memory = snapshot.processors[processor.name].rectifier
                 if (
@@ -1680,6 +1708,17 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.HysteresisDistortion):
+            dry = ports["input"]
+            assert state.hysteresis_distortion is not None
+            kernel = self.definition.hysteresis_distortion_kernels[processor.name]
+            wet, state.hysteresis_distortion, drained = kernel.process(
+                dry.tolist(), state.hysteresis_distortion, ended["input"]
+            )
+            return (
+                np.zeros_like(dry) if drained else _mix(dry, np.asarray(wet), mix),
+                drained,
+            )
         if isinstance(processor, audio_effects.SympatheticStrings):
             dry = ports["input"]
             assert state.sympathetic_strings is not None
@@ -2337,6 +2376,7 @@ def prepare(
     _ = prepared.oversampled_gate_settings
     _ = prepared.oversampled_compressor_settings
     _ = prepared.sympathetic_strings_settings
+    _ = prepared.hysteresis_distortion_kernels
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     _ = prepared.pitch_settings
@@ -2418,6 +2458,7 @@ def native_live_graph(
                 audio_effects.TapDelay,
                 audio_effects.OctaveDivider,
                 audio_effects.CapturedBuffer,
+                audio_effects.HysteresisDistortion,
             ),
         )
         else 8
@@ -2791,6 +2832,14 @@ def native_live_graph(
                 processor.depth,
                 processor.dry,
                 processor.wet,
+            ]
+        elif isinstance(processor, audio_effects.HysteresisDistortion):
+            kinds.append(37)
+            parameters[node, [0, 3, 4, 5]] = [
+                processor.stages,
+                processor.input_gain,
+                processor.depth,
+                processor.tone,
             ]
         elif isinstance(processor, audio_effects.SympatheticStrings):
             kinds.append(36)

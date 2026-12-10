@@ -2117,6 +2117,7 @@ class PersistentSampler(OfflineSampler):
                             audio_effects.OversampledGate,
                             audio_effects.OversampledCompressor,
                             audio_effects.SympatheticStrings,
+                            audio_effects.HysteresisDistortion,
                             audio_effects.TapDelay,
                             audio_effects.ChannelMatrix,
                         ),

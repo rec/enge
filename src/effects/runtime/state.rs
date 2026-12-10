@@ -466,6 +466,12 @@ impl EffectRuntime {
                         .expect("prepared sympathetic strings");
                     value.set_item("sympathetic_strings", rows(strings.states.view()))?;
                 }
+                37 => {
+                    let distortion = self.hysteresis_distortions[node]
+                        .as_ref()
+                        .expect("prepared hysteresis distortion");
+                    value.set_item("hysteresis_distortion", rows(distortion.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1310,6 +1316,15 @@ impl EffectRuntime {
                     restore_rows(
                         strings.states.view_mut(),
                         field(value, "sympathetic_strings")?.extract()?,
+                    )?;
+                }
+                37 => {
+                    let distortion = snapshot.hysteresis_distortions[node]
+                        .as_mut()
+                        .expect("prepared hysteresis distortion");
+                    restore_rows(
+                        distortion.states.view_mut(),
+                        field(value, "hysteresis_distortion")?.extract()?,
                     )?;
                 }
                 31 => {

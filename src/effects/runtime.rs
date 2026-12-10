@@ -8,6 +8,7 @@ pub(crate) mod controls;
 pub(crate) mod convolution;
 mod frequency_shifter;
 mod highpass;
+pub(crate) mod hysteresis_distortion;
 mod limiter;
 mod lofi;
 mod looper;
@@ -47,6 +48,7 @@ use captured_buffer::CapturedBuffer;
 use click_reducer::ClickReducer;
 use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
+use hysteresis_distortion::HysteresisDistortion;
 use lofi::Lofi;
 use looper::Looper;
 use matrix::RoutingMatrix;
@@ -124,6 +126,7 @@ pub(crate) struct EffectRuntime {
     oversampled_gates: Vec<Option<OversampledGate>>,
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
+    hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -262,6 +265,7 @@ pub(crate) struct EffectSnapshot {
     oversampled_gates: Vec<Option<OversampledGate>>,
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
+    hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -662,7 +666,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| !matches!(*v, 0..=36 | 40..=45))
+        if kinds.iter().any(|v| !matches!(*v, 0..=37 | 40..=45))
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -818,8 +822,22 @@ impl EffectRuntime {
         let mut oversampled_gates = vec![None; nodes];
         let mut oversampled_compressors = vec![None; nodes];
         let mut sympathetic_strings = vec![None; nodes];
+        let mut hysteresis_distortions = vec![None; nodes];
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 37 {
+                if parameters.shape()[1] < 6 {
+                    return Err(PyValueError::new_err(
+                        "Missing hysteresis distortion settings",
+                    ));
+                }
+                let values = parameters.as_array();
+                hysteresis_distortions[node] = Some(HysteresisDistortion::new(
+                    widths[node + inputs],
+                    [0, 3, 4, 5].map(|column| values[[node, column]]),
+                    rate,
+                )?);
+            }
             if *kind == 36 {
                 if widths[node + inputs] != 2 || parameters.shape()[1] < 4 {
                     return Err(PyValueError::new_err(
@@ -1828,6 +1846,7 @@ impl EffectRuntime {
             oversampled_gates,
             oversampled_compressors,
             sympathetic_strings,
+            hysteresis_distortions,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -2151,6 +2170,12 @@ impl EffectRuntime {
                     buffered_drained = self.sympathetic_strings[node]
                         .as_mut()
                         .expect("prepared sympathetic strings")
+                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                }
+                37 => {
+                    buffered_drained = self.hysteresis_distortions[node]
+                        .as_mut()
+                        .expect("prepared hysteresis distortion")
                         .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
                 }
                 28 => {
@@ -2557,7 +2582,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 | 33..=36 | 40..=44 => buffered_drained,
+                        27..=31 | 33..=37 | 40..=44 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2756,7 +2781,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=36 | 40 | 41 | 43 | 44) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=37 | 40 | 41 | 43 | 44) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -3147,6 +3172,7 @@ impl EffectRuntime {
             oversampled_gates: self.oversampled_gates.clone(),
             oversampled_compressors: self.oversampled_compressors.clone(),
             sympathetic_strings: self.sympathetic_strings.clone(),
+            hysteresis_distortions: self.hysteresis_distortions.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -3271,6 +3297,15 @@ impl EffectRuntime {
                 .zip(&snapshot.phasers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .hysteresis_distortions
+                .iter()
+                .zip(&snapshot.hysteresis_distortions)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
                     _ => true,
                 })
@@ -3495,6 +3530,8 @@ impl EffectRuntime {
             .clone_from(&snapshot.oversampled_compressors);
         self.sympathetic_strings
             .clone_from(&snapshot.sympathetic_strings);
+        self.hysteresis_distortions
+            .clone_from(&snapshot.hysteresis_distortions);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
