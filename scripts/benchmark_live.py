@@ -47,7 +47,7 @@ class Settings(BaseModel):
     coloration: Literal["none", "tape", "tube"] = "none"
     bitcrusher: bool = False
     motion: Literal["none", "tremolo", "vibrato", "frequency-shift"] = "none"
-    capture: Literal["none", "reverse", "scrub", "stutter"] = "none"
+    capture: Literal["none", "reverse", "scrub", "stutter", "looper"] = "none"
     capture_window_seconds: Annotated[
         PositiveSeconds, tyro.conf.arg(constructor=str)
     ] = Field(default=0.25, le=2)
@@ -199,7 +199,14 @@ def main(settings: Settings) -> None:
         processors.append(audio_effects.Bitcrusher(name="crush", bits=8, hold_frames=1))
     if settings.motion == "frequency-shift":
         processors.append(audio_effects.FrequencyShifter(name="shift", shift_hz=250))
-    if settings.capture != "none":
+    if settings.capture == "looper":
+        processors.append(
+            audio_effects.Looper(
+                name="capture",
+                maximum_recording_seconds=settings.capture_window_seconds,
+            )
+        )
+    elif settings.capture != "none":
         processors.append(
             audio_effects.CapturedBuffer(
                 name="capture",
@@ -659,7 +666,21 @@ def main(settings: Settings) -> None:
             first = ((start + window - 1) // window) * window
             for tick in range(first, start + settings.block_frames, window):
                 phase = tick // window % 4
-                if tick and phase in {1, 2}:
+                if settings.capture == "looper":
+                    commands.append(
+                        audio_effects.LooperAction(
+                            tick=tick,
+                            ordinal=settings.effect_actions,
+                            processor="capture",
+                            command=(
+                                audio_effects.LooperCommand.record,
+                                audio_effects.LooperCommand.play,
+                                audio_effects.LooperCommand.play,
+                                audio_effects.LooperCommand.stop,
+                            )[phase],
+                        )
+                    )
+                elif tick and phase in {1, 2}:
                     commands.append(
                         audio_effects.CaptureAction(
                             tick=tick,

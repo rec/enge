@@ -7,6 +7,7 @@ pub(crate) mod convolution;
 mod frequency_shifter;
 mod highpass;
 mod limiter;
+mod looper;
 mod matrix;
 mod mixer;
 mod multiband;
@@ -29,6 +30,7 @@ use crate::runtime::routes::RoutePlan;
 use captured_buffer::CapturedBuffer;
 use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
+use looper::Looper;
 use matrix::RoutingMatrix;
 use mixer::Mixer;
 use numpy::ndarray::{Array2, Array3, ArrayView1, Axis, Slice};
@@ -40,6 +42,7 @@ use pyo3::types::PyDict;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::PI;
+use ufor::effects::actions::LooperCommand;
 use ufor::effects::delay::{self as delay_math, LinearTap, ReadHead};
 use ufor::effects::dynamics::{self, GateState};
 use ufor::effects::granular;
@@ -84,6 +87,7 @@ pub(crate) struct EffectRuntime {
     waveshapers: Vec<Option<Waveshaper>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
+    loopers: Vec<Option<Looper>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -152,6 +156,7 @@ pub(crate) struct EffectSnapshot {
     waveshapers: Vec<Option<Waveshaper>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
+    loopers: Vec<Option<Looper>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -543,7 +548,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 27)
+        if kinds.iter().any(|v| *v > 28)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -707,6 +712,7 @@ impl EffectRuntime {
         let mut transients = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut multibands = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut captured_buffers = (0..nodes).map(|_| None).collect::<Vec<_>>();
+        let mut loopers = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for node in 0..nodes {
             let ports = port_names[node].len();
             let audio_arrival = (0..ports)
@@ -735,6 +741,30 @@ impl EffectRuntime {
                 }
             }
             alignment.push(delays);
+            if kinds[node] == 28 {
+                let values = parameters.as_array();
+                if values.ncols() < 5
+                    || values[[node, 3]] < 1.0
+                    || values[[node, 3]].fract() != 0.0
+                    || values[[node, 3]] >= isize::MAX as f64
+                    || values[[node, 4]] < 1.0
+                    || values[[node, 4]].fract() != 0.0
+                    || values[[node, 4]] >= isize::MAX as f64
+                {
+                    return Err(PyValueError::new_err("Invalid looper profile"));
+                }
+                let frames = values[[node, 3]] as usize;
+                let capacity = values[[node, 4]] as usize;
+                let channels = widths[inputs + node];
+                if frames
+                    .checked_mul(channels)
+                    .is_none_or(|n| n > isize::MAX as usize / size_of::<f64>())
+                    || capacity > isize::MAX as usize / size_of::<looper::ScheduledCommand>()
+                {
+                    return Err(PyValueError::new_err("Looper exceeds native storage"));
+                }
+                loopers[node] = Some(Looper::new(frames, channels, arrival, capacity));
+            }
             if kinds[node] == 27 {
                 let values = parameters.as_array();
                 if values.ncols() < 6
@@ -1391,6 +1421,7 @@ impl EffectRuntime {
             waveshapers,
             frequency_shifters,
             captured_buffers,
+            loopers,
             phasers,
             highpasses,
             resonants,
@@ -1572,7 +1603,7 @@ impl EffectRuntime {
                         self.port_values[[node, port, channel]] = self.values[[source, channel]];
                     }
                 }
-                if self.kinds[node] != 27 {
+                if !matches!(self.kinds[node], 27 | 28) {
                     self.port_ended[[node, port]] &= controls_ended;
                 }
             }
@@ -1589,7 +1620,7 @@ impl EffectRuntime {
             }
             let mut waveshaper_drained = false;
             let mut frequency_shifter_drained = false;
-            let mut captured_buffer_drained = false;
+            let mut buffered_drained = false;
             let mut convolution_drained = false;
             let mut bitcrusher_drained = false;
             let mut octave_drained = false;
@@ -1653,7 +1684,7 @@ impl EffectRuntime {
                         )?;
                 }
                 27 => {
-                    captured_buffer_drained = self.captured_buffers[node]
+                    buffered_drained = self.captured_buffers[node]
                         .as_mut()
                         .expect("prepared captured buffer")
                         .process(
@@ -1662,6 +1693,12 @@ impl EffectRuntime {
                             frame,
                             self.port_ended[[node, 0]],
                         )?;
+                }
+                28 => {
+                    buffered_drained = self.loopers[node]
+                        .as_mut()
+                        .expect("prepared looper")
+                        .process(&mut self.wet[..channels], frame, self.port_ended[[node, 0]])?;
                 }
                 26 => {
                     frequency_shifter_drained = self.frequency_shifters[node]
@@ -1961,7 +1998,7 @@ impl EffectRuntime {
                             .is_some_and(|granular| !granular.frozen && granular.active_count == 0),
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27 => captured_buffer_drained,
+                        27 | 28 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2081,6 +2118,25 @@ impl EffectRuntime {
             }
             return buffer.enqueue(frame, kind == 5);
         }
+        if kind == 6 {
+            let command = match action[3..] {
+                [0.0, 0.0, 0.0] => LooperCommand::Record,
+                [1.0, 0.0, 0.0] => LooperCommand::Play,
+                [2.0, 0.0, 0.0] => LooperCommand::Stop,
+                _ => return Err(NativeError::Message("Invalid looper command")),
+            };
+            if self.stopped {
+                return if command == LooperCommand::Stop {
+                    Ok(())
+                } else {
+                    Err(NativeError::Message("Looper requires a running graph"))
+                };
+            }
+            return self.loopers[node]
+                .as_mut()
+                .ok_or(NativeError::Message("Looper command requires a looper"))?
+                .enqueue(frame, command);
+        }
         if kind == 1 {
             if self.kinds[node] != 3
                 || action[3] != 0.0
@@ -2114,6 +2170,9 @@ impl EffectRuntime {
                     && (self.parameters[[node, 3]] != 1.0 || !(0.0..=1.0).contains(&action[4]))))
         {
             return Err(NativeError::Message("Invalid scrub position action"));
+        }
+        if self.kinds[node] == 28 && !matches!(parameter, 1 | 2) {
+            return Err(NativeError::Message("Invalid looper parameter action"));
         }
         if self.kinds[node] == 18 && !matches!(parameter, 1..=3) {
             return Err(NativeError::Message(
@@ -2456,6 +2515,7 @@ impl EffectRuntime {
             waveshapers: self.waveshapers.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
+            loopers: self.loopers.clone(),
             phasers: self.phasers.clone(),
             highpasses: self.highpasses.clone(),
             resonants: self.resonants.clone(),
@@ -2582,6 +2642,15 @@ impl EffectRuntime {
                     _ => true,
                 })
             || self
+                .loopers
+                .iter()
+                .zip(&snapshot.loopers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
                 .reverbs
                 .iter()
                 .zip(&snapshot.reverbs)
@@ -2676,6 +2745,7 @@ impl EffectRuntime {
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
+        self.loopers.clone_from(&snapshot.loopers);
         self.phasers.clone_from(&snapshot.phasers);
         self.highpasses.clone_from(&snapshot.highpasses);
         self.resonants.clone_from(&snapshot.resonants);

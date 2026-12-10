@@ -1,10 +1,11 @@
 //! Canonical DSP state at the portable offline snapshot boundary.
 
-use super::{EffectRuntime, EffectSnapshot};
+use super::{EffectRuntime, EffectSnapshot, looper};
 use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use ufor::effects::actions::LooperCommand;
 use ufor::effects::delay::ReadHead;
 use ufor::effects::frequency_shifter::TAIL_FRAMES;
 use ufor::effects::mix::SelectorFade;
@@ -93,6 +94,37 @@ impl EffectRuntime {
                     }
                     state.set_item("pending", pending)?;
                     value.set_item("captured_buffer", state)?;
+                }
+                28 => {
+                    let buffer = self.loopers[node].as_ref().expect("prepared looper");
+                    let state = PyDict::new(py);
+                    state.set_item("samples", rows(buffer.samples.view()))?;
+                    state.set_item(
+                        "mode",
+                        match buffer.mode {
+                            looper::Mode::Idle => "idle",
+                            looper::Mode::Recording => "recording",
+                            looper::Mode::Playing => "playing",
+                        },
+                    )?;
+                    state.set_item("length", buffer.length)?;
+                    state.set_item("cursor", buffer.cursor)?;
+                    let mut pending = Vec::with_capacity(buffer.pending.len());
+                    for action in &buffer.pending {
+                        let value = PyDict::new(py);
+                        value.set_item("frame", action.frame)?;
+                        value.set_item(
+                            "command",
+                            match action.command {
+                                LooperCommand::Record => "record",
+                                LooperCommand::Play => "play",
+                                LooperCommand::Stop => "stop",
+                            },
+                        )?;
+                        pending.push(value);
+                    }
+                    state.set_item("pending", pending)?;
+                    value.set_item("looper", state)?;
                 }
                 24 => {
                     let multiband = self.multibands[node].as_ref().expect("prepared multiband");
@@ -809,6 +841,56 @@ impl EffectRuntime {
                             frame: at,
                             release: field(&value, "release")?.extract()?,
                         });
+                    }
+                }
+                28 => {
+                    let state = field(value, "looper")?;
+                    let state = state.cast::<PyDict>()?;
+                    let buffer = snapshot.loopers[node].as_mut().expect("prepared looper");
+                    let invalid = || PyValueError::new_err("Invalid looper snapshot");
+                    restore_rows(
+                        buffer.samples.view_mut(),
+                        field(state, "samples")?.extract()?,
+                    )?;
+                    buffer.mode = match field(state, "mode")?.extract::<String>()?.as_str() {
+                        "idle" => looper::Mode::Idle,
+                        "recording" => looper::Mode::Recording,
+                        "playing" => looper::Mode::Playing,
+                        _ => return Err(invalid()),
+                    };
+                    buffer.length = field(state, "length")?.extract()?;
+                    buffer.cursor = field(state, "cursor")?.extract()?;
+                    if buffer.length > buffer.samples.nrows()
+                        || if buffer.mode == looper::Mode::Playing {
+                            buffer.cursor >= buffer.length
+                        } else {
+                            buffer.cursor != 0
+                        }
+                    {
+                        return Err(invalid());
+                    }
+                    let pending: Vec<Bound<'_, PyDict>> = field(state, "pending")?.extract()?;
+                    if pending.len() > buffer.capacity {
+                        return Err(invalid());
+                    }
+                    buffer.pending.clear();
+                    let mut previous = frame;
+                    for value in pending {
+                        let at: usize = field(&value, "frame")?.extract()?;
+                        let command = match field(&value, "command")?.extract::<String>()?.as_str()
+                        {
+                            "record" => LooperCommand::Record,
+                            "play" => LooperCommand::Play,
+                            "stop" => LooperCommand::Stop,
+                            _ => return Err(invalid()),
+                        };
+                        if at < previous {
+                            return Err(invalid());
+                        }
+                        previous = at;
+                        buffer
+                            .pending
+                            .push_back(looper::ScheduledCommand { frame: at, command });
                     }
                 }
                 26 => {

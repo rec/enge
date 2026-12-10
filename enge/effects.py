@@ -29,6 +29,7 @@ from . import (
     frequency_shifter,
     highpass,
     limiter,
+    looper,
     mixer,
     multiband,
     octave,
@@ -48,6 +49,7 @@ from .frequency_shifter import FrequencyShifterState
 from .highpass import HighpassState
 from .lfo import parabolic_wave
 from .limiter import LimiterState
+from .looper import LooperState
 from .mixer import MixerState
 from .multiband import MultibandState
 from .octave import OctaveState
@@ -154,6 +156,7 @@ class ProcessorState(BaseModel):
     filter_states: list[filters.FilterState] = Field(default_factory=list)
     granulator: GranulatorState | None = None
     captured_buffer: CapturedBufferState | None = None
+    looper: LooperState | None = Field(default=None, exclude_if=lambda v: v is None)
     tap_delay: TapDelayState | None = None
     modulated_delay: ModulatedDelayState | None = None
     resonant_delay: ResonantDelayState | None = None
@@ -306,7 +309,7 @@ class OfflineEffects:
             (p.target.name, p.target.parameter): p
             for p in definition.definition.modulation.parameters
         }
-        self.capture_delays: dict[str, int] = {}
+        self.command_delays: dict[str, int] = {}
         for processor in definition.definition.processors:
             ports = {
                 p: connections[(processor.name, p)]
@@ -321,8 +324,10 @@ class OfflineEffects:
             arrival = latencies[processor.name] - audio_effects.processor_latency(
                 processor, definition.sample_rate
             )
-            if isinstance(processor, audio_effects.CapturedBuffer):
-                self.capture_delays[processor.name] = arrival
+            if isinstance(
+                processor, (audio_effects.CapturedBuffer, audio_effects.Looper)
+            ):
+                self.command_delays[processor.name] = arrival
             self._processors[processor.name].alignment = {
                 p: AlignmentState(
                     history=[
@@ -561,6 +566,20 @@ class OfflineEffects:
                     ),
                     len(layouts[processor.name]),
                     processor.mode,
+                    processor.maximum_pending_actions,
+                    snapshot.frame,
+                )
+                continue
+            if isinstance(processor, audio_effects.Looper):
+                state = snapshot.processors[processor.name].looper
+                if state is None:
+                    raise EngineError("Missing looper snapshot")
+                looper.validate_state(
+                    state,
+                    looper.recording_frames(
+                        processor.maximum_recording_seconds, self.definition.sample_rate
+                    ),
+                    len(layouts[processor.name]),
                     processor.maximum_pending_actions,
                     snapshot.frame,
                 )
@@ -806,8 +825,24 @@ class OfflineEffects:
             assert isinstance(processor, audio_effects.CapturedBuffer)
             captured_buffer.enqueue(
                 state,
-                action.tick + self.capture_delays[action.processor],
+                action.tick + self.command_delays[action.processor],
                 release,
+                processor.maximum_pending_actions,
+            )
+        elif isinstance(action, audio_effects.LooperAction):
+            if self.native_runtime is not None:
+                return
+            if self.stopped_at is not None:
+                if action.command == audio_effects.LooperCommand.stop:
+                    return
+                raise ValueError("Looper requires a running graph")
+            state = self._processors[action.processor].looper
+            assert state is not None
+            processor = _processor(graph, action.processor)
+            assert isinstance(processor, audio_effects.Looper)
+            state.enqueue(
+                action.tick + self.command_delays[action.processor],
+                action.command,
                 processor.maximum_pending_actions,
             )
         elif isinstance(action, audio_effects.ParameterAction):
@@ -915,7 +950,7 @@ class OfflineEffects:
                     else:
                         delay.remaining = len(delay.history)
             if not controls_ended and not isinstance(
-                processor, audio_effects.CapturedBuffer
+                processor, (audio_effects.CapturedBuffer, audio_effects.Looper)
             ):
                 port_ended = {p: False for p in port_ended}
             processor_audio[name], processor_ended[name] = self._processor_frame(
@@ -1178,6 +1213,11 @@ class OfflineEffects:
                 frame,
                 ended["input"],
             )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.Looper):
+            assert state.looper is not None
+            dry = ports["input"]
+            wet, drained = state.looper.process(dry, frame, input_ended=ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, (audio_effects.Gate, audio_effects.Expander)):
             peak = max(abs(float(v)) for v in ports["detector"])
@@ -1710,6 +1750,8 @@ def prepare(
     for processor in definition.processors:
         if isinstance(processor, audio_effects.CapturedBuffer):
             captured_buffer.window_frames(processor.window_seconds, sample_rate)
+        elif isinstance(processor, audio_effects.Looper):
+            looper.recording_frames(processor.maximum_recording_seconds, sample_rate)
         elif isinstance(processor, audio_effects.DynamicEQ):
             band = dynamic_eq.band_definition(processor)
             filters.parameters([band], sample_rate, 1)
@@ -1892,7 +1934,7 @@ def native_live_graph(
             ),
         )
         else 5
-        if isinstance(p, audio_effects.Limiter)
+        if isinstance(p, (audio_effects.Limiter, audio_effects.Looper))
         else 3
         for p in ordered
     ]
@@ -2077,6 +2119,14 @@ def native_live_graph(
                 {"reverse": 0, "scrub": 1, "stutter": 2}[processor.mode],
                 captured_buffer.window_frames(
                     processor.window_seconds, definition.sample_rate
+                ),
+                processor.maximum_pending_actions,
+            ]
+        elif isinstance(processor, audio_effects.Looper):
+            kinds.append(28)
+            parameters[node, [3, 4]] = [
+                looper.recording_frames(
+                    processor.maximum_recording_seconds, definition.sample_rate
                 ),
                 processor.maximum_pending_actions,
             ]
@@ -2545,6 +2595,18 @@ def _initial_state(
             channels,
         )
         if isinstance(processor, audio_effects.CapturedBuffer)
+        else None,
+        looper=LooperState(
+            samples=[
+                [0.0] * channels
+                for _ in range(
+                    looper.recording_frames(
+                        processor.maximum_recording_seconds, sample_rate
+                    )
+                )
+            ]
+        )
+        if isinstance(processor, audio_effects.Looper)
         else None,
         phaser=PhaserState(
             stages=[[0.0] * channels for _ in range(6)], feedback=[0.0] * channels

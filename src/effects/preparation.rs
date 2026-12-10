@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
 use ufor::codec::{self, Format};
-use ufor::effects::actions::PreparedAction;
+use ufor::effects::actions::{LooperCommand, PreparedAction};
 use ufor::effects::topology::Topology;
 use ufor::envelfo::PreparationLimits;
 use ufor::identifier::Identifier;
@@ -179,9 +179,18 @@ impl PreparedEffectGraph {
                     [offset, 2.0, *index as f64, 0.0, 0.0, 0.0]
                 }
                 PreparedAction::Stop => [offset, 3.0, 0.0, 0.0, 0.0, 0.0],
-                PreparedAction::Looper { .. } => {
-                    return Err(invalid("Looper actions are unavailable in this renderer"));
-                }
+                PreparedAction::Looper { processor, command } => [
+                    offset,
+                    6.0,
+                    self.nodes[processor] as f64,
+                    match command {
+                        LooperCommand::Record => 0.0,
+                        LooperCommand::Play => 1.0,
+                        LooperCommand::Stop => 2.0,
+                    },
+                    0.0,
+                    0.0,
+                ],
                 PreparedAction::Capture { processor, release } => [
                     offset,
                     if release { 5.0 } else { 4.0 },
