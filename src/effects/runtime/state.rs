@@ -472,6 +472,12 @@ impl EffectRuntime {
                         .expect("prepared hysteresis distortion");
                     value.set_item("hysteresis_distortion", rows(distortion.states.view()))?;
                 }
+                38 => {
+                    let plate = self.plate_reverbs[node]
+                        .as_ref()
+                        .expect("prepared plate reverb");
+                    value.set_item("plate_reverb", plate.export_state())?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1326,6 +1332,12 @@ impl EffectRuntime {
                         distortion.states.view_mut(),
                         field(value, "hysteresis_distortion")?.extract()?,
                     )?;
+                }
+                38 => {
+                    let plate = snapshot.plate_reverbs[node]
+                        .as_mut()
+                        .expect("prepared plate reverb");
+                    plate.import_state(field(value, "plate_reverb")?.extract()?)?;
                 }
                 31 => {
                     let lofi = snapshot.lofi[node].as_mut().expect("prepared LoFi");

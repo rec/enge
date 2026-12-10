@@ -224,6 +224,9 @@ class ProcessorState(BaseModel):
     hysteresis_distortion: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    plate_reverb: tuple[int, list[float], list[list[float]]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -299,6 +302,25 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: np.float32(p.phase_increment(self.sample_rate))
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
+        }
+
+    @cached_property
+    def plate_reverb_settings(self) -> dict[str, tuple[float, ...]]:
+        return {
+            p.name: (
+                float(p.predelay_seconds),
+                p.input_gain,
+                p.dry_gain,
+                p.wet_gain,
+                p.tone_hz,
+                p.damping_hz,
+                p.tail_density,
+                p.decay,
+                p.modulation_hz,
+                float(p.modulation_seconds),
+            )
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.PlateReverb)
         }
 
     @cached_property
@@ -587,6 +609,7 @@ class OfflineEffects:
         self.delayed: dict[tuple[str, str], float] = {}
         self.native_runtime: _native.EffectRuntime | None = None
         self._native_state_changed = False
+        self._plate_reverbs: dict[str, _native.PlateReverb] = {}
         if backend == "native":
             self.native_runtime = _native.EffectRuntime(
                 *native_live_graph(definition),
@@ -594,8 +617,13 @@ class OfflineEffects:
                 maximum_block_frames=definition.definition.maximum_block_frames,
             )
             configure_native_generators(self.native_runtime, definition)
+            self._native_state_changed = bool(definition.plate_reverb_settings)
         else:
             self.controls, self.sources = self._reference_generators()
+            self._plate_reverbs = {
+                n: _native.PlateReverb(definition.sample_rate, p)
+                for n, p in definition.plate_reverb_settings.items()
+            }
 
     def advance(
         self,
@@ -678,11 +706,17 @@ class OfflineEffects:
 
     def snapshot(self) -> EffectSnapshot:
         controls = self.controls
+        processors = self.processors
+        if self._plate_reverbs:
+            processors = processors | {
+                n: processors[n].model_copy(update={"plate_reverb": p.export_state()})
+                for n, p in self._plate_reverbs.items()
+            }
         return EffectSnapshot(
             definition=self.definition.definition,
             sample_rate=self.definition.sample_rate,
             frame=self.frame,
-            processors=self.processors,
+            processors=processors,
             ended_inputs=self.ended_inputs,
             stopped_at=self.stopped_at,
             tempo_map=self.definition.tempo_map,
@@ -1012,6 +1046,14 @@ class OfflineEffects:
                 snapshot.native_generator_state,
             )
         else:
+            plates = {}
+            for name, parameters in self.definition.plate_reverb_settings.items():
+                memory = snapshot.processors[name].plate_reverb
+                if memory is None:
+                    raise EngineError("Missing plate reverb snapshot")
+                plate = _native.PlateReverb(self.definition.sample_rate, parameters)
+                plate.import_state(memory)
+                plates[name] = plate
             controls, sources = self._reference_generators()
             if snapshot.native_generator_state is not None:
                 self._replay_reference(controls, sources, snapshot)
@@ -1021,6 +1063,7 @@ class OfflineEffects:
                 controls.patches = snapshot.patches
                 controls.graphs = snapshot.graphs
             self.controls, self.sources = controls, sources
+            self._plate_reverbs = plates
         self.frame = snapshot.frame
         self._processors = snapshot.processors
         self._native_state_changed = False
@@ -1708,6 +1751,15 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.PlateReverb):
+            dry = ports["input"]
+            wet, drained = self._plate_reverbs[processor.name].advance(
+                dry.tolist(), ended["input"]
+            )
+            return (
+                np.zeros_like(dry) if drained else _mix(dry, np.asarray(wet), mix),
+                drained,
+            )
         if isinstance(processor, audio_effects.HysteresisDistortion):
             dry = ports["input"]
             assert state.hysteresis_distortion is not None
@@ -2443,6 +2495,8 @@ def native_live_graph(
         if isinstance(p, (audio_effects.Granulator, audio_effects.SpectralFreeze))
         else 16
         if isinstance(p, audio_effects.Reverb)
+        else 12
+        if isinstance(p, audio_effects.PlateReverb)
         else 6
         if isinstance(p, audio_effects.Waveshaper)
         else 7
@@ -2832,6 +2886,11 @@ def native_live_graph(
                 processor.depth,
                 processor.dry,
                 processor.wet,
+            ]
+        elif isinstance(processor, audio_effects.PlateReverb):
+            kinds.append(38)
+            parameters[node, [0, *range(3, 12)]] = definition.plate_reverb_settings[
+                processor.name
             ]
         elif isinstance(processor, audio_effects.HysteresisDistortion):
             kinds.append(37)

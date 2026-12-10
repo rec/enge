@@ -275,6 +275,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<performance::PreparedSynthScore>()?;
     module.add_class::<effects::runtime::EffectRuntime>()?;
     module.add_class::<effects::runtime::hysteresis_distortion::HysteresisKernel>()?;
+    module.add_class::<effects::runtime::plate_reverb::PlateReverb>()?;
     module.add_function(wrap_pyfunction!(
         effects::runtime::sympathetic_strings::prepare_sympathetic_strings,
         module

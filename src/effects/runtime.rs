@@ -21,6 +21,7 @@ mod oversampled_gate;
 mod peak_follower_limiter;
 mod phaser;
 mod pitch_tracker;
+pub(crate) mod plate_reverb;
 mod rectifier;
 mod resonant;
 mod reverb;
@@ -60,6 +61,7 @@ use oversampled_gate::OversampledGate;
 use peak_follower_limiter::PeakFollowerLimiter;
 use phaser::Phaser;
 use pitch_tracker::PitchTracker;
+use plate_reverb::PlateReverb;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -127,6 +129,7 @@ pub(crate) struct EffectRuntime {
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
     hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
+    plate_reverbs: Vec<Option<PlateReverb>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -266,6 +269,7 @@ pub(crate) struct EffectSnapshot {
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
     hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
+    plate_reverbs: Vec<Option<PlateReverb>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
@@ -666,7 +670,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| !matches!(*v, 0..=37 | 40..=45))
+        if kinds.iter().any(|v| !matches!(*v, 0..=38 | 40..=45))
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -823,8 +827,21 @@ impl EffectRuntime {
         let mut oversampled_compressors = vec![None; nodes];
         let mut sympathetic_strings = vec![None; nodes];
         let mut hysteresis_distortions = vec![None; nodes];
+        let mut plate_reverbs = vec![None; nodes];
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 38 {
+                if widths[node + inputs] != 2 || parameters.shape()[1] < 12 {
+                    return Err(PyValueError::new_err(
+                        "Invalid plate reverb layout or settings",
+                    ));
+                }
+                let values = parameters.as_array();
+                plate_reverbs[node] = Some(PlateReverb::new(
+                    rate,
+                    [0, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|column| values[[node, column]]),
+                )?);
+            }
             if *kind == 37 {
                 if parameters.shape()[1] < 6 {
                     return Err(PyValueError::new_err(
@@ -1847,6 +1864,7 @@ impl EffectRuntime {
             oversampled_compressors,
             sympathetic_strings,
             hysteresis_distortions,
+            plate_reverbs,
             frequency_shifters,
             captured_buffers,
             loopers,
@@ -2176,6 +2194,12 @@ impl EffectRuntime {
                     buffered_drained = self.hysteresis_distortions[node]
                         .as_mut()
                         .expect("prepared hysteresis distortion")
+                        .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
+                }
+                38 => {
+                    buffered_drained = self.plate_reverbs[node]
+                        .as_mut()
+                        .expect("prepared plate reverb")
                         .process(&mut self.wet[..channels], self.port_ended[[node, 0]])?;
                 }
                 28 => {
@@ -2582,7 +2606,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 | 33..=37 | 40..=44 => buffered_drained,
+                        27..=31 | 33..=38 | 40..=44 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2781,7 +2805,7 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=37 | 40 | 41 | 43 | 44) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=38 | 40 | 41 | 43 | 44) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
@@ -3173,6 +3197,7 @@ impl EffectRuntime {
             oversampled_compressors: self.oversampled_compressors.clone(),
             sympathetic_strings: self.sympathetic_strings.clone(),
             hysteresis_distortions: self.hysteresis_distortions.clone(),
+            plate_reverbs: self.plate_reverbs.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
@@ -3297,6 +3322,15 @@ impl EffectRuntime {
                 .zip(&snapshot.phasers)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .plate_reverbs
+                .iter()
+                .zip(&snapshot.plate_reverbs)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
                     _ => true,
                 })
@@ -3532,6 +3566,7 @@ impl EffectRuntime {
             .clone_from(&snapshot.sympathetic_strings);
         self.hysteresis_distortions
             .clone_from(&snapshot.hysteresis_distortions);
+        self.plate_reverbs.clone_from(&snapshot.plate_reverbs);
         self.frequency_shifters
             .clone_from(&snapshot.frequency_shifters);
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
