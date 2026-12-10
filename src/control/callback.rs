@@ -129,14 +129,12 @@ pub(crate) fn fill_callback_control(
     }
     output[cursor..].fill(f64::from(value));
     state.smooth(output, smooth_frames);
-    if step == 0.0 {
-        // Keep the rounded target for the next callback, but do not feed a
-        // floating-point overshoot into the bounded modulation route.
-        for value in output {
-            *value = value.clamp(bounds.0, bounds.1);
-        }
-        state.current = f64::from(state.current).clamp(bounds.0, bounds.1) as f32;
+    // Keep the rounded target for the next callback, but do not feed a
+    // floating-point overshoot into the bounded modulation route.
+    for value in output {
+        *value = value.clamp(bounds.0, bounds.1);
     }
+    state.current = f64::from(state.current).clamp(bounds.0, bounds.1) as f32;
     Ok(())
 }
 
@@ -166,6 +164,27 @@ fn fill_linear_ramp(output: &mut [f64], mut value: f32, increment: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{CallbackControlState, fill_callback_control};
+
+    #[test]
+    fn a_rounded_step_endpoint_stays_in_the_route_domain() {
+        for smoothing in [0, 96] {
+            let mut state = CallbackControlState::new(1.0);
+            let mut output = [0.0; 256];
+            fill_callback_control(
+                &[1.0, 0.0],
+                1.0 / 6.0,
+                smoothing,
+                0.0,
+                [(100, 1.0)],
+                &mut state,
+                &mut output,
+            )
+            .unwrap();
+            assert!(state.target < 0.0);
+            assert!(output.iter().all(|v| (0.0..=1.0).contains(v)));
+            assert_eq!(output[255], 0.0);
+        }
+    }
 
     #[test]
     fn a_rounded_ramp_endpoint_retargets_the_next_callback() {
