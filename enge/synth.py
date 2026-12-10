@@ -79,7 +79,7 @@ from . import (
     filters,
     native,
 )
-from .lfo import lfo_samples
+from .lfo import lfo_samples, parabolic_wave
 
 
 class EngineError(ValueError):
@@ -3331,6 +3331,8 @@ def _waveform_angles(oscillator: Oscillator, angles: np.ndarray) -> np.ndarray:
     phase = (angles / (2 * np.pi)) % 1
     if oscillator.waveform == Waveform.square:
         return np.where(phase < float(oscillator.duty_cycle), 1.0, -1.0)
+    if oscillator.waveform == Waveform.parabolic:
+        return parabolic_wave(phase)
     duty = float(oscillator.duty_cycle)
     if duty == 0:
         return 1 - 2 * phase

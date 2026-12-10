@@ -699,6 +699,7 @@ impl PreparedOscillator {
             Waveform::Sine => 0,
             Waveform::Square => 1,
             Waveform::Triangle => 2,
+            Waveform::Parabolic => 3,
         };
         (waveform, self.0.duty_cycle_f64())
     }

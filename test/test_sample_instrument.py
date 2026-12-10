@@ -416,7 +416,8 @@ def test_live_loop_exit_holds_the_terminal_sample_at_the_release_tick(
 
 
 @pytest.mark.parametrize(
-    ("shape", "fallback"), [("triangle", 3), ("square", 0), ("square", (1 << 63) - 1)]
+    ("shape", "fallback"),
+    [("triangle", 3), ("parabolic", 3), ("square", 0), ("square", (1 << 63) - 1)],
 )
 def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
     backend: Literal["numpy", "native"], tmp_path: Path, shape: str, fallback: int
@@ -543,6 +544,9 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
             if shape == "square"
             else 1 - 2 * abs(phase / phase_scale - 0.5)
         )
+        if shape == "parabolic":
+            centered = 2 * phase / phase_scale - 1
+            wave = 0.5 - 2 * centered * (1 - abs(centered))
         gain += np.where(frames >= frame, wave, 0)
     expected = gain[:, None] * np.array([0.125, 0.09375])
     check_audio(

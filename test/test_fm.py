@@ -404,11 +404,12 @@ def test_instrument_lfo_rate_and_reset_modulate_fm_across_restore(
         np.testing.assert_allclose(replay, persistent_actual[24925:], atol=0)
 
 
-def test_fm_operator_waveforms_match_in_both_backends() -> None:
+@pytest.mark.parametrize("waveform", ["triangle", "parabolic"])
+def test_fm_operator_waveforms_match_in_both_backends(waveform: str) -> None:
     raw = score().model_dump()
     profile = raw["body"]["voices"][0]["fm"]
     profile["operators"][0]["waveform"] = "square"
-    profile["operators"][1]["waveform"] = "triangle"
+    profile["operators"][1]["waveform"] = waveform
     document = SynthInstrumentScore.model_validate(raw)
     actions = synth_trace.prepare(document.body, [trigger()], seed=0).actions
 

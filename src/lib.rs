@@ -44,6 +44,7 @@ fn oscillator_waveform(code: u8) -> Option<Waveform> {
         0 => Some(Waveform::Sine),
         1 => Some(Waveform::Square),
         2 => Some(Waveform::Triangle),
+        3 => Some(Waveform::Parabolic),
         _ => None,
     }
 }

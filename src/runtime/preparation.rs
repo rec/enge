@@ -541,6 +541,7 @@ fn lfo(value: &envelfo::Lfo, beat: bool, sample_rate: f64) -> PyResult<lfo::LFO>
         envelfo::Waveform::Sine => lfo::Shape::Sine,
         envelfo::Waveform::Square => lfo::Shape::Square,
         envelfo::Waveform::Triangle => lfo::Shape::Triangle,
+        envelfo::Waveform::Parabolic => lfo::Shape::Parabolic,
     };
     body.duty = exact(value.duty_cycle())?;
     body.phase = exact(value.phase())?;

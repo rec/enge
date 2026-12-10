@@ -46,6 +46,7 @@ from .dynamics import GateState
 from .effect_controls import EffectControlPlan
 from .frequency_shifter import FrequencyShifterState
 from .highpass import HighpassState
+from .lfo import parabolic_wave
 from .limiter import LimiterState
 from .mixer import MixerState
 from .multiband import MultibandState
@@ -2786,4 +2787,6 @@ def _delay_waveform(waveform: Waveform, phase: np.ndarray) -> np.ndarray:
         return np.sin(2 * np.pi * phase)
     if waveform == Waveform.square:
         return np.where(phase < 0.5, 1.0, -1.0)
+    if waveform == Waveform.parabolic:
+        return parabolic_wave(phase)
     return np.where(phase < 0.5, 4 * phase - 1, 3 - 4 * phase)

@@ -1272,14 +1272,15 @@ impl EffectRuntime {
         for row in modulated_delays.as_array().rows() {
             let node = row[0] as usize;
             let history_frames = row[1] as usize;
-            let waveform = row[2] as u8;
+            let waveform_code = row[2] as u8;
+            let waveform = crate::oscillator_waveform(waveform_code)
+                .ok_or_else(|| PyValueError::new_err("Invalid live modulated delay waveform"))?;
             if row[0] != node as f64
                 || node >= nodes
                 || kinds[node] != 6
                 || row[1] != history_frames as f64
                 || history_frames == 0
-                || row[2] != waveform as f64
-                || waveform > 2
+                || row[2] != waveform_code as f64
                 || row.iter().skip(3).any(|v| !(0.0..1.0).contains(v))
                 || prepared_modulated_delays[node].is_some()
                 || parameters.ncols() < 7
@@ -1292,11 +1293,7 @@ impl EffectRuntime {
                 history: Array2::zeros((history_frames, widths[node + inputs])),
                 write: 0,
                 phase: 0.0,
-                waveform: match waveform {
-                    0 => Waveform::Sine,
-                    1 => Waveform::Square,
-                    _ => Waveform::Triangle,
-                },
+                waveform,
                 phase_offsets: row.iter().skip(3).copied().collect(),
                 state_floor: parameters[[node, 6]],
                 non_silent: 0,

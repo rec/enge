@@ -146,9 +146,12 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             carrier = names[self.definition.fm.carrier]
             waveforms = np.array(
                 [
-                    {Waveform.sine: 0, Waveform.square: 1, Waveform.triangle: 2}[
-                        o.waveform
-                    ]
+                    {
+                        Waveform.sine: 0,
+                        Waveform.square: 1,
+                        Waveform.triangle: 2,
+                        Waveform.parabolic: 3,
+                    }[o.waveform]
                     for o in operators
                 ],
                 dtype=np.uint8,
@@ -720,7 +723,7 @@ def graph_fm_samples(
         or not 2 <= operators <= 6
         or envelopes.shape != frequencies.shape
         or waveforms.shape != (operators,)
-        or not np.all((0 <= waveforms) & (waveforms <= 2))
+        or not np.all((0 <= waveforms) & (waveforms <= 3))
         or edge_indices.shape != (len(frequencies), len(edges))
         or phases.shape != (operators, 2)
         or history.shape != (len(edges),)
@@ -745,13 +748,15 @@ def graph_fm_samples(
             angle = 2 * np.pi * position[operator] / sample_rate + offset
             phase = (angle / (2 * np.pi)) % 1
             waveform = waveforms[operator]
-            sample = (
-                np.sin(angle)
-                if waveform == 0
-                else (1.0 if phase < 0.5 else -1.0)
-                if waveform == 1
-                else (4 * phase - 1 if phase < 0.5 else 3 - 4 * phase)
-            )
+            if waveform == 0:
+                sample = np.sin(angle)
+            elif waveform == 1:
+                sample = 1.0 if phase < 0.5 else -1.0
+            elif waveform == 2:
+                sample = 4 * phase - 1 if phase < 0.5 else 3 - 4 * phase
+            else:
+                centered = 2 * phase - 1
+                sample = -4 * centered * (1 - abs(centered))
             outputs[operator] = envelopes[i, operator] * sample
             if operator == carrier:
                 carrier_sample = sample

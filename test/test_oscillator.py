@@ -30,6 +30,9 @@ def test_phase_survives_long_pitch_changes_and_restoration(
         expected = np.sin(2 * np.pi * phase)
     elif waveform == Waveform.square:
         expected = np.where(positions < rate * 256, 1.0, -1.0)
+    elif waveform == Waveform.parabolic:
+        triangle = 1 - 4 * np.abs((phase + 0.25) % 1 - 0.5)
+        expected = triangle * (2 - np.abs(triangle))
     else:
         expected = np.where(phase < 0.5, 4 * phase - 1, 3 - 4 * phase)
 

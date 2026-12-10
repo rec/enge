@@ -90,6 +90,8 @@ def lfo_samples(
             values = np.sin(2 * np.pi * phase)
         elif definition.shape == Waveform.square:
             values = np.full(end - begin, 1 if span[4] else -1)
+        elif definition.shape == Waveform.parabolic:
+            values = parabolic_wave(phase)
         else:
             values = 2 * phase - 1 if span[4] else 1 - 2 * phase
         output[begin:end, 0] = np.clip(values, -1, 1)
@@ -107,6 +109,11 @@ def lfo_samples(
         )
     output[:, 0] = definition.center + definition.depth * output[:, 0]
     return output
+
+
+def parabolic_wave(phase: np.ndarray) -> np.ndarray:
+    centered = 2 * phase - 1
+    return -4 * centered * (1 - np.abs(centered))
 
 
 def _phase_spans(

@@ -569,7 +569,10 @@ def test_native_live_runtime_owns_tap_delay_state(tmp_path: Path) -> None:
     np.testing.assert_allclose(replay, actual[23928:], atol=0)
 
 
-def test_native_live_runtime_owns_modulated_delay_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("waveform", ["sine", "parabolic"])
+def test_native_live_runtime_owns_modulated_delay_state(
+    tmp_path: Path, waveform: str
+) -> None:
     start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
     source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
     graph = effects.serial_graph(
@@ -582,6 +585,7 @@ def test_native_live_runtime_owns_modulated_delay_state(tmp_path: Path) -> None:
                 depth_seconds=0.001,
                 maximum_delay_seconds=0.005,
                 rate_hz=5,
+                waveform=waveform,
                 channel_phase_offsets=[0, 0.5],
                 feedback=0.3,
             )
