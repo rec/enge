@@ -19,7 +19,12 @@ from ufor.samples.enums import Direction, LoopCrossfadeMode, LoopMode, PlaybackM
 from ufor.samples.loop_points import ResolvedLoopPoints
 from ufor.samples.playback import Playback, Slice
 from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFilter
-from ufor.samples.source import BandLimitedSource, GeneratedSource, SineSource
+from ufor.samples.source import (
+    BandLimitedSource,
+    GeneratedSource,
+    SilenceSource,
+    SineSource,
+)
 from ufor.segments import Segment
 
 from . import _native, filters, native, synth
@@ -394,6 +399,10 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
     def generated_profile(self) -> Self:
         if len(self.routes) != 1:
             raise EngineError("Generated voices require mono routing")
+        if not isinstance(
+            self.generator, (SineSource, BandLimitedSource, SilenceSource)
+        ):
+            raise EngineError("Unsupported generated sampler source")
         if self.reference_pitch_hz is None:
             if isinstance(self.generator, SineSource):
                 raise EngineError("Generated sine requires a reference pitch")
