@@ -179,6 +179,9 @@ impl PreparedEffectGraph {
                     [offset, 2.0, *index as f64, 0.0, 0.0, 0.0]
                 }
                 PreparedAction::Stop => [offset, 3.0, 0.0, 0.0, 0.0, 0.0],
+                PreparedAction::Looper { .. } => {
+                    return Err(invalid("Looper actions are unavailable in this renderer"));
+                }
                 PreparedAction::Capture { processor, release } => [
                     offset,
                     if release { 5.0 } else { 4.0 },
