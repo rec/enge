@@ -2108,6 +2108,7 @@ class PersistentSampler(OfflineSampler):
                         p,
                         (
                             audio_effects.Gain,
+                            audio_effects.Filter,
                             audio_effects.TapDelay,
                             audio_effects.ChannelMatrix,
                         ),
@@ -2116,8 +2117,8 @@ class PersistentSampler(OfflineSampler):
                 )
             ):
                 raise synth.EngineError(
-                    f"Sampler effect bus {bus.name} supports static gain, tap delay, "
-                    "and channel matrix processors"
+                    f"Sampler effect bus {bus.name} supports static gain, filter, "
+                    "tap delay, and channel matrix processors"
                 )
         common = self.common_settings
         for slot in self.definition.document.body.slots:

@@ -9,20 +9,22 @@ from test_synth import check_audio
 from ufor import audio_effects, instrument_trace
 from ufor.events import PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
+from ufor.samples.processing import FilterResponse, ResonantFilter
 
 from enge import effects, live, sample_instrument
 from enge.synth import EngineError
 
 
 @pytest.mark.parametrize(
-    ("gain_db", "generated", "matrix"),
+    ("gain_db", "generated", "matrix", "filter_bus"),
     [
-        (0.0, False, False),
-        (-6.0, False, False),
-        (-6.0, True, False),
-        (0.0, False, True),
+        (0.0, False, False, False),
+        (-6.0, False, False, False),
+        (-6.0, True, False, False),
+        (0.0, False, True, False),
+        (0.0, False, False, True),
     ],
-    ids=["identity", "gain", "generated-shaped", "matrix"],
+    ids=["identity", "gain", "generated-shaped", "matrix", "filter"],
 )
 def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     backend: Literal["numpy", "native"],
@@ -30,6 +32,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     gain_db: float,
     generated: bool,
     matrix: bool,
+    filter_bus: bool,
 ) -> None:
     rate = 48000
     raw = sample_score(frames=rate).model_dump(mode="json")
@@ -85,6 +88,18 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         if matrix
         else audio_effects.Gain(name="gain", gain_db=gain_db)
     )
+    if filter_bus:
+        trim = audio_effects.Filter(
+            name="filter",
+            filters=[
+                ResonantFilter(
+                    name="lowpass",
+                    response=FilterResponse.lowpass,
+                    cutoff_hz=rate / 4,
+                    q=0.5,
+                )
+            ],
+        )
     raw["body"]["effect_buses"] = [
         {
             "name": name,
@@ -139,6 +154,10 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     if matrix:
         expected[:file_frames, 2] += 0.25 * 0.5 * 0.5 * 0.5
         expected[4 : 4 + len(second), 2] += second * 0.5 * 0.5 * 0.25
+    if filter_bus:
+        # A lowpass at one quarter of the sample rate with Q=1/2 has
+        # denominator [1, 0, 0] and numerator [1/4, 1/2, 1/4].
+        expected[:, 3] = np.convolve(expected[:, 3], [0.25, 0.5, 0.25])[:rate]
     for frame in range(48, rate, 48):
         decay = 0.5 ** (frame // 48 - 1)
         expected[frame : frame + file_frames, 0] += 0.25 * decay * 0.75
