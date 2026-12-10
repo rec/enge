@@ -460,6 +460,12 @@ impl EffectRuntime {
                         .expect("prepared oversampled compressor");
                     value.set_item("oversampled_compressor", rows(compressor.states.view()))?;
                 }
+                36 => {
+                    let strings = self.sympathetic_strings[node]
+                        .as_ref()
+                        .expect("prepared sympathetic strings");
+                    value.set_item("sympathetic_strings", rows(strings.states.view()))?;
+                }
                 5 | 8 | 17 => {
                     let delay = self.tap_delays[node].as_ref().expect("prepared tap delay");
                     let state = PyDict::new(py);
@@ -1295,6 +1301,15 @@ impl EffectRuntime {
                     restore_rows(
                         compressor.states.view_mut(),
                         field(value, "oversampled_compressor")?.extract()?,
+                    )?;
+                }
+                36 => {
+                    let strings = snapshot.sympathetic_strings[node]
+                        .as_mut()
+                        .expect("prepared sympathetic strings");
+                    restore_rows(
+                        strings.states.view_mut(),
+                        field(value, "sympathetic_strings")?.extract()?,
                     )?;
                 }
                 31 => {

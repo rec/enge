@@ -119,6 +119,8 @@ class ActionQueue:
 
 class LiveRuntimeSnapshot: ...
 
+def prepare_sympathetic_strings(rate: float, count: int) -> list[list[float]]: ...
+
 class EffectRuntime:
     def __init__(
         self,

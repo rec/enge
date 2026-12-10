@@ -274,6 +274,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(performance::prepare_synth_trace, module)?)?;
     module.add_class::<performance::PreparedSynthScore>()?;
     module.add_class::<effects::runtime::EffectRuntime>()?;
+    module.add_function(wrap_pyfunction!(
+        effects::runtime::sympathetic_strings::prepare_sympathetic_strings,
+        module
+    )?)?;
     module.add_class::<live::LiveRuntimeSnapshot>()?;
     module.add_class::<queue::ActionQueue>()?;
     module.add_class::<runtime::generators::GeneratorBank>()?;

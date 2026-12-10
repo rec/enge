@@ -50,6 +50,7 @@ from . import (
     spectral_freeze,
     spectral_morph,
     spectral_transform,
+    sympathetic_strings,
     synth,
     transient,
     waveshaper,
@@ -217,6 +218,9 @@ class ProcessorState(BaseModel):
     oversampled_compressor: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    sympathetic_strings: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     frequency_shifter: FrequencyShifterState | None = None
     phaser: PhaserState | None = None
     highpass: HighpassState | None = None
@@ -292,6 +296,19 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: np.float32(p.phase_increment(self.sample_rate))
             for p in self.definition.processors
             if isinstance(p, audio_effects.AutoPan)
+        }
+
+    @cached_property
+    def sympathetic_strings_settings(self) -> dict[str, np.ndarray]:
+        return {
+            p.name: np.array(
+                _native.prepare_sympathetic_strings(
+                    self.sample_rate, p.count if p.wet else 0
+                ),
+                dtype=np.float32,
+            )
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.SympatheticStrings)
         }
 
     @cached_property
@@ -681,6 +698,17 @@ class OfflineEffects:
                     or any(len(row) != rectifier.STATE_WIDTH for row in memory)
                 ):
                     raise EngineError("Invalid rectifier snapshot")
+            if isinstance(processor, audio_effects.SympatheticStrings):
+                memory = snapshot.processors[processor.name].sympathetic_strings
+                if (
+                    memory is None
+                    or len(memory)
+                    != len(self.definition.sympathetic_strings_settings[processor.name])
+                    or any(
+                        len(row) != sympathetic_strings.STATE_WIDTH for row in memory
+                    )
+                ):
+                    raise EngineError("Invalid sympathetic strings snapshot")
             if isinstance(processor, audio_effects.OversampledCompressor):
                 memory = snapshot.processors[processor.name].oversampled_compressor
                 if (
@@ -1652,6 +1680,17 @@ class OfflineEffects:
             steps, advance = self.definition.lofi_settings[processor.name]
             wet, drained = lofi.process(state.lofi, dry, steps, advance, ended["input"])
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SympatheticStrings):
+            dry = ports["input"]
+            assert state.sympathetic_strings is not None
+            wet, drained = sympathetic_strings.process(
+                state.sympathetic_strings,
+                dry,
+                self.definition.sympathetic_strings_settings[processor.name],
+                processor.wet,
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.OversampledCompressor):
             dry = ports["input"]
             assert state.oversampled_compressor is not None
@@ -2297,6 +2336,7 @@ def prepare(
     _ = prepared.auto_pan_advances
     _ = prepared.oversampled_gate_settings
     _ = prepared.oversampled_compressor_settings
+    _ = prepared.sympathetic_strings_settings
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
     _ = prepared.pitch_settings
@@ -2392,6 +2432,7 @@ def native_live_graph(
                 audio_effects.Bitcrusher,
                 audio_effects.Lofi,
                 audio_effects.SpectralDenoiser,
+                audio_effects.SympatheticStrings,
                 audio_effects.TransientShaper,
             ),
         )
@@ -2751,6 +2792,9 @@ def native_live_graph(
                 processor.dry,
                 processor.wet,
             ]
+        elif isinstance(processor, audio_effects.SympatheticStrings):
+            kinds.append(36)
+            parameters[node, [0, 3]] = [processor.count, processor.wet]
         elif isinstance(processor, audio_effects.OversampledCompressor):
             kinds.append(35)
             parameters[node, [0, 3, 4, 5, 6, 7]] = (
@@ -3179,6 +3223,12 @@ def _initial_state(
         if isinstance(processor, audio_effects.Lofi)
         else None,
         auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
+        sympathetic_strings=[
+            [0.0] * sympathetic_strings.STATE_WIDTH
+            for _ in range(processor.count if processor.wet else 0)
+        ]
+        if isinstance(processor, audio_effects.SympatheticStrings)
+        else None,
         oversampled_compressor=[
             [0.0] * oversampled_compressor.STATE_WIDTH for _ in range(channels)
         ]
