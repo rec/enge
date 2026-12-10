@@ -381,8 +381,9 @@ with their own operator/envelope models, shared clocks, scoped controls and
 snapshots. See the [supported Yamaha profile and known limits](doc/yamaha-profile.md).
 Further Yamaha fidelity and performance-mode expansion are deferred.
 
-The white-noise engine in [noise.py](enge/noise.py) accepts uFor `NoiseVoice`
-definitions (`noise: "white"`, mapping `pitch_tracking: false`). Prepare the score
+The noise engine in [noise.py](enge/noise.py) accepts uFor `NoiseVoice`
+definitions with `noise: "white"`, `"pink"` or `"brown"` and
+`pitch_tracking: false`. Prepare the score
 with `noise.prepare(score)`, construct `noise.OfflineNoise(prepared,
 backend="native")` for Rust or omit the backend for NumPy, then use the same
 `advance`, `snapshot`, and `restore` operations. See the
@@ -391,12 +392,13 @@ backend="native")` for Rust or omit the backend for NumPy, then use the same
 
 Each prepared note carries its own deterministic stream key derived from the
 performance seed. Block sizes, muting, and snapshot continuation preserve that
-stream. The source is mono uniform white noise, with existing resonant filters
-before the amplitude envelope/gain and channel routes. Cutoff, Q, and amplitude
-support controls and LFOs. Pitch does not affect noise; source tuning is rejected.
-NumPy generates random samples using vectorized integer arithmetic; Rust owns
-its buffers and performs the full voice DSP with the GIL released. Neither
-backend normalizes or clips, and pink/brown noise are not implemented.
+stream. The source is mono. The authored filter order puts resonant filters
+before or after amplitude processing, and channel routes follow both. Cutoff,
+Q, and amplitude support controls and LFOs. Pitch does not affect noise.
+Both offline backends and the persistent native engine use uFor's source
+formulas. Brown noise retains its previous raw sample per active voice in
+snapshots. Offline snapshots restore into their original backend.
+Authored gain sets source level.
 
 Run `uv run pytest test/test_noise.py` for shared regressions and the two-second
 filtered-noise demo. Verified 48 kHz WAVs produce listenable

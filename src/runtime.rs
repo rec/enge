@@ -2,6 +2,7 @@
 
 use crate::amplitude::{Amplitude, AmplitudeState};
 use crate::error::{NativeError, NativeResult};
+use crate::noise;
 use engelfo::envelope::Envelope;
 use engelfo::lfo::Command;
 use engelfo::patch::PatchState;
@@ -22,6 +23,7 @@ use ufor::modulation::{Interpolation, Point};
 use ufor::oscillator::{advance_phase, sample_at_angle};
 use ufor::samples::controls::FrameRamp;
 use ufor::samples::processing::FilterBoundary;
+use ufor::synth::NoiseKind;
 use ufor::synth_pitch;
 
 use generators::GeneratorBank;
@@ -215,6 +217,7 @@ pub struct SynthRuntimeSnapshot {
     rate: f64,
     waveform: Waveform,
     source_kind: u8,
+    noise_kind: NoiseKind,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -256,7 +259,8 @@ pub struct SynthRuntimeSnapshot {
     graph_outputs: Vec<f64>,
     graph_history: Vec<f64>,
     noise_keys: Vec<u64>,
-    noise_counters: Vec<u64>,
+    noise_counters: Vec<u128>,
+    noise_previous: Vec<f64>,
     gains: Vec<f64>,
     active: Vec<bool>,
     ages: Vec<usize>,
@@ -284,6 +288,7 @@ pub struct SynthRuntime {
     filter_after_amplitude: bool,
     waveform: Waveform,
     source_kind: u8,
+    noise_kind: NoiseKind,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -308,7 +313,8 @@ pub struct SynthRuntime {
     graph_outputs: Vec<f64>,
     graph_history: Vec<f64>,
     noise_keys: Vec<u64>,
-    noise_counters: Vec<u64>,
+    noise_counters: Vec<u128>,
+    noise_previous: Vec<f64>,
     gains: Vec<f64>,
     active: Vec<bool>,
     ages: Vec<usize>,
@@ -387,6 +393,7 @@ impl SynthRuntime {
             rate,
             waveform,
             source_kind: 0,
+            noise_kind: NoiseKind::White,
             amplitude_definitions: vec![amplitude],
             amplitude_states,
             filter_after_amplitude,
@@ -425,6 +432,7 @@ impl SynthRuntime {
             graph_history: Vec::new(),
             noise_keys: vec![0; slots],
             noise_counters: vec![0; slots],
+            noise_previous: vec![0.0; slots],
             gains: vec![0.0; slots],
             active: vec![false; slots],
             ages: vec![0; slots],
@@ -624,7 +632,7 @@ impl SynthRuntime {
 
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rate, routes, envelope, minimum_hold_frames, controls, control_smoothing, generators, filters, parameters, context_capacity, filter_after_amplitude=false, *, max_records=10000))]
+    #[pyo3(signature = (rate, routes, envelope, minimum_hold_frames, controls, control_smoothing, generators, filters, parameters, context_capacity, filter_after_amplitude=false, *, max_records=10000, noise="white"))]
     fn noise(
         rate: f64,
         routes: PyReadonlyArray2<'_, f64>,
@@ -638,6 +646,7 @@ impl SynthRuntime {
         context_capacity: usize,
         filter_after_amplitude: bool,
         max_records: usize,
+        noise: &str,
     ) -> PyResult<Self> {
         let mut runtime = Self::new(
             rate,
@@ -656,6 +665,7 @@ impl SynthRuntime {
             max_records,
         )?;
         runtime.source_kind = 2;
+        runtime.noise_kind = noise::parse_kind(noise)?;
         Ok(runtime)
     }
 
@@ -748,6 +758,7 @@ impl SynthRuntime {
             rate: self.rate,
             waveform: self.waveform,
             source_kind: self.source_kind,
+            noise_kind: self.noise_kind,
             duty: self.duty,
             fm_phase_offsets: self.fm_phase_offsets,
             graph_operators: self.graph_operators.clone(),
@@ -790,6 +801,7 @@ impl SynthRuntime {
             graph_history: self.graph_history.clone(),
             noise_keys: self.noise_keys.clone(),
             noise_counters: self.noise_counters.clone(),
+            noise_previous: self.noise_previous.clone(),
             gains: self.gains.clone(),
             active: self.active.clone(),
             ages: self.ages.clone(),
@@ -835,6 +847,7 @@ impl SynthRuntime {
         self.graph_history.clone_from(&snapshot.graph_history);
         self.noise_keys.clone_from(&snapshot.noise_keys);
         self.noise_counters.clone_from(&snapshot.noise_counters);
+        self.noise_previous.clone_from(&snapshot.noise_previous);
         self.gains.clone_from(&snapshot.gains);
         self.active.clone_from(&snapshot.active);
         self.ages.clone_from(&snapshot.ages);
@@ -892,6 +905,7 @@ impl SynthRuntime {
         if self.rate != snapshot.rate
             || self.waveform != snapshot.waveform
             || self.source_kind != snapshot.source_kind
+            || self.noise_kind != snapshot.noise_kind
             || self.amplitude_definitions != snapshot.amplitude_definitions
             || self.duty != snapshot.duty
             || self.fm_phase_offsets != snapshot.fm_phase_offsets
@@ -1156,16 +1170,18 @@ impl SynthRuntime {
                     }
                     carrier
                 } else {
-                    let index = self.noise_counters[voice];
-                    let mut word = self.noise_keys[voice]
-                        .wrapping_add(index.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
-                    word = (word ^ (word >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                    word = (word ^ (word >> 27)).wrapping_mul(0x94d049bb133111eb);
-                    word ^= word >> 31;
-                    self.noise_counters[voice] = index
-                        .checked_add(1)
-                        .ok_or(NativeError::Message("Persistent noise counter exhausted"))?;
-                    2.0 * ((word >> 11) as f64 / 9007199254740992.0) - 1.0
+                    let index = u64::try_from(self.noise_counters[voice])
+                        .map_err(|_| NativeError::Message("Persistent noise counter exhausted"))?;
+                    let sample = noise::sample(
+                        self.noise_kind,
+                        self.noise_keys[voice],
+                        index,
+                        self.rate,
+                        &mut self.noise_previous[voice],
+                    )
+                    .map_err(|_| NativeError::Message("Invalid persistent noise state"))?;
+                    self.noise_counters[voice] += 1;
+                    sample
                 };
                 let sample = if self.filter_after_amplitude {
                     self.filter_voice(voice, wave * self.gains[voice] * level * amplitude)?
@@ -1304,6 +1320,7 @@ impl SynthRuntime {
                 if self.source_kind == 2 {
                     self.noise_keys[voice] = action[3] as u64 | ((action[4] as u64) << 32);
                     self.noise_counters[voice] = 0;
+                    self.noise_previous[voice] = 0.0;
                     self.frequencies[voice] = 1.0;
                     self.gains[voice] = action[5];
                 } else {

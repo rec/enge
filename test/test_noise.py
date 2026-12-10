@@ -1,4 +1,5 @@
 import json
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -89,7 +90,7 @@ def test_noise_portable_vectors_and_exhaustion() -> None:
         expected = 2 * ((v["word"] >> 11) / 2**53) - 1
         assert expected == v["sample"]
         assert noise.noise_samples(v["key"], v["index"], 1)[0, 0] == expected
-        audio, _ = _native.render_noise(
+        audio, _, _ = _native.render_noise(
             v["key"],
             v["index"],
             48000,
@@ -177,11 +178,14 @@ def test_noise_dynamic_filter_and_minimum_hold_match_oracle(
 
 
 @pytest.mark.parametrize("order", ["before_amplitude", "after_amplitude"])
-def test_persistent_noise_matches_native_across_blocks_and_restore(
+@pytest.mark.parametrize("color", ["white", "pink", "brown"])
+def test_noise_backends_match_across_blocks_and_restore(
     tmp_path: Path,
     order: str,
+    color: str,
 ) -> None:
     raw = score().model_dump()
+    raw["body"]["voices"][0]["noise"] = color
     raw["body"]["voices"][0]["processing"]["filter_order"] = order
     raw["body"]["voices"][0]["minimum_hold_seconds"] = "72001/96000"
     document = SynthInstrumentScore.model_validate(raw)
@@ -190,28 +194,62 @@ def test_persistent_noise_matches_native_across_blocks_and_restore(
         change(12001, 1),
         trigger(17003, "second"),
         Release(tick=35003, ordinal=0, part="main", trigger_id="note"),
+        trigger(44001, "third"),
     ]
     actions = synth_trace.prepare(document.body, events, seed=19).actions
     prepared = noise.prepare(document)
-    expected = noise.OfflineNoise(prepared, "native").advance(actions, 0, 48000)
-    engine = noise.PersistentNoise(prepared, voices=4)
+    expected = noise.OfflineNoise(prepared, "numpy").advance(actions, 0, 48000)
+    cursor = 24001
+    for backend in ("numpy", "native"):
+        offline = noise.OfflineNoise(prepared, backend)
+        head = offline.advance([a for a in actions if a.tick < cursor], 0, cursor)
+        saved = noise.NoiseSnapshot.model_validate_json(
+            offline.snapshot().model_dump_json()
+        )
+        offline = noise.OfflineNoise(prepared, backend)
+        offline.restore(saved)
+        tail = offline.advance([a for a in actions if a.tick >= cursor], cursor, 48000)
+        check_audio(
+            tmp_path / f"offline-{color}-{backend}.wav",
+            np.concatenate([head, tail]),
+            expected,
+        )
+    engine = noise.PersistentNoise(prepared, voices=2)
     chunks = []
-    boundaries = [0, 997, 12002, 17004, 24001, 35004, 48000]
-    for start, end in zip(boundaries, boundaries[1:], strict=False):
+    boundaries = [0, 997, 12002, 17004, 24001, 35004, 42000, 48000]
+    for start, end in pairwise(boundaries):
         chunks.append(
             engine.advance([a for a in actions if start <= a.tick < end], start, end)
         )
         if end == 24001:
             snapshot = engine.snapshot()
     actual = np.concatenate(chunks)
-    restored = noise.PersistentNoise(prepared, voices=4)
+    restored = noise.PersistentNoise(prepared, voices=2)
     restored.restore(snapshot)
-    replay = restored.advance(
-        [a for a in actions if 24001 <= a.tick < 48000], 24001, 48000
+    replay = np.concatenate(
+        [
+            restored.advance([a for a in actions if start <= a.tick < end], start, end)
+            for start, end in pairwise([cursor, 42000, 48000])
+        ]
     )
 
-    check_audio(tmp_path / "persistent-noise.wav", actual, expected)
+    check_audio(tmp_path / f"persistent-{color}.wav", actual, expected)
     np.testing.assert_allclose(replay, actual[24001:], atol=0)
+
+
+def test_white_noise_reads_snapshots_without_brown_state() -> None:
+    old = noise.VoiceRenderer.start(definition(), 0).model_dump(
+        exclude={"brown_previous"}
+    )
+    assert noise.VoiceRenderer.model_validate(old).brown_previous is None
+
+
+def test_brown_noise_rejects_snapshots_without_accumulator() -> None:
+    prepared = definition().model_copy(update={"noise": "brown"})
+    renderer = noise.VoiceRenderer.start(prepared, 0)
+    state = renderer.model_dump(exclude={"brown_previous"}) | {"frame_count": 1}
+    with pytest.raises(ValueError, match="requires a previous sample"):
+        noise.VoiceRenderer.model_validate(state)
 
 
 @pytest.mark.parametrize("playback", ["once", "loop", "ping_pong"])
@@ -332,16 +370,19 @@ def test_noise_demo_and_backend_parity(
     )
 
 
+@pytest.mark.parametrize("color", ["white", "pink", "brown"])
 def test_native_noise_has_no_python_dsp_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, color: str
 ) -> None:
-    prepared = definition()
+    prepared = definition().model_copy(update={"noise": color})
     expected = noise.VoiceRenderer.start(prepared, 7).render(48000, np.ones(48000))
 
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("Native noise called Python DSP")
 
     monkeypatch.setattr(noise, "noise_samples", forbidden)
+    monkeypatch.setattr(noise, "pink_sample", forbidden)
+    monkeypatch.setattr(noise, "brown_sample", forbidden)
     monkeypatch.setattr(synth.VoiceEnvelopeRenderer, "amplitude_samples", forbidden)
     monkeypatch.setattr(synth, "route_samples", forbidden)
     monkeypatch.setattr(filters, "filter_samples", forbidden)
@@ -453,7 +494,7 @@ def test_native_noise_owns_strided_buffers(tmp_path: Path) -> None:
     memory = np.zeros((1, 1, 2))
     values = np.tile([[[1200, 0.7]]], (96000, 1, 1))[::2]
     originals = [a.copy() for a in (gains, routes, spans, memory, values)]
-    audio, state = _native.render_noise(
+    audio, state, _ = _native.render_noise(
         13, 0, 48000, gains, spans, routes, ([0], memory, values)
     )
     expected = matrix_filter(

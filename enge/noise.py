@@ -1,4 +1,4 @@
-"""Deterministic white noise with shared envelope, filter, and control processing."""
+"""Deterministic noise with shared envelope, filter, and control processing."""
 
 from fractions import Fraction
 from typing import Literal, Self, cast
@@ -8,6 +8,7 @@ from envelfo import patch
 from pydantic import ConfigDict, Field, model_validator
 from ufor import instrument_trace, modulation
 from ufor.base import Model
+from ufor.noise import brown_sample, pink_sample
 from ufor.samples.processing import FilterOrder, Processing, ResonantFilter
 from ufor.synth import NoiseVoice, SynthInstrumentScore
 from ufor.synth_trace import VoiceStart
@@ -16,6 +17,7 @@ from . import _native, filters, native, synth
 
 
 class PreparedVoice(synth.PreparedVoiceEnvelope, frozen=True):
+    noise: Literal["white", "pink", "brown"] = "white"
     routes: list[list[float]]
     filters: list[ResonantFilter] = Field(default_factory=list)
 
@@ -32,7 +34,21 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
     backend: Literal["numpy", "native"] = "numpy"
     stream_key: int = Field(strict=True, ge=0, lt=2**64)
     frame_count: int = Field(default=0, strict=True, ge=0, le=2**64)
+    brown_previous: float | None = Field(default=None, ge=-1, le=1)
     filter_states: list[filters.FilterState] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def noise_state(self) -> Self:
+        if self.definition.noise == "brown":
+            if self.brown_previous is None or (
+                self.frame_count == 0 and self.brown_previous != 0
+            ):
+                raise ValueError(
+                    "Brown noise requires a previous sample, zero at onset"
+                )
+        elif self.brown_previous is not None:
+            raise ValueError("Only brown noise retains a previous sample")
+        return self
 
     @classmethod
     def start(
@@ -45,6 +61,7 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             definition=definition.model_copy(deep=True),
             stream_key=stream_key,
             backend=backend,
+            brown_previous=0.0 if definition.noise == "brown" else None,
             filter_states=filters.initial_states(definition.filters, 1),
         )
 
@@ -77,9 +94,7 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             backend=self.backend,
         )
         if self.backend == "native":
-            from . import _native
-
-            audio, memory = _native.render_noise(
+            audio, memory, previous = _native.render_noise(
                 self.stream_key,
                 self.frame_count,
                 definition.sample_rate,
@@ -93,10 +108,12 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
                     definition.sample_rate,
                 ),
                 definition.filter_order == FilterOrder.after_amplitude,
+                noise=definition.noise,
+                previous=0.0 if self.brown_previous is None else self.brown_previous,
             )
             states = filters.restored_states(memory)
         else:
-            audio = noise_samples(self.stream_key, self.frame_count, count)
+            audio, previous = self._source_samples(count)
             amplitudes = self.amplitude_samples(count) * gains
             if definition.filter_order == FilterOrder.after_amplitude:
                 audio *= amplitudes[:, None]
@@ -114,8 +131,36 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             raise synth.EngineError("Non-finite noise output")
         output[:count] = audio
         self.filter_states = states
+        if definition.noise == "brown":
+            self.brown_previous = previous
         self.frame_count += count
         return output
+
+    def _source_samples(self, count: int) -> tuple[np.ndarray, float]:
+        if self.definition.noise == "white":
+            return noise_samples(self.stream_key, self.frame_count, count), 0.0
+        if self.definition.noise == "pink":
+            samples = np.fromiter(
+                (
+                    pink_sample(self.stream_key, self.frame_count + i)
+                    for i in range(count)
+                ),
+                dtype=np.float64,
+                count=count,
+            )
+            return samples[:, None], 0.0
+        previous = self.brown_previous
+        assert previous is not None
+        samples = np.empty((count, 1))
+        for i in range(count):
+            previous = brown_sample(
+                self.stream_key,
+                self.frame_count + i,
+                previous,
+                self.definition.sample_rate,
+            )
+            samples[i, 0] = previous
+        return samples, previous
 
 
 class PreparedNoise(Model, frozen=True):
@@ -288,6 +333,7 @@ class OfflineNoise:
             sources=self.controls.sources(template, action),
             renderer=VoiceRenderer.start(
                 PreparedVoice(
+                    noise=template.noise,
                     sample_rate=self.definition.sample_rate,
                     envelope=template.envelope,
                     minimum_hold_seconds=template.minimum_hold_seconds,
@@ -441,6 +487,7 @@ class PersistentNoise(synth.PersistentSynth):
             parameters,
             context_capacity,
             template.processing.filter_order == FilterOrder.after_amplitude,
+            noise=template.noise,
         )
         for kind, mappings in enumerate(route_maps):
             self.runtime.set_route_maps(kind, mappings)

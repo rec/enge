@@ -400,6 +400,7 @@ class SynthRuntime:
         filter_after_amplitude: bool = False,
         *,
         max_records: int = 10000,
+        noise: str = "white",
     ) -> SynthRuntime: ...
     def process(
         self, frames: int, cutoff_hz: float, q: float, gain_db: float
@@ -864,4 +865,7 @@ def render_noise(
     routes: np.ndarray,
     filter_inputs: tuple[list[int], np.ndarray, np.ndarray],
     filter_after_amplitude: bool = False,
-) -> tuple[np.ndarray, np.ndarray]: ...
+    *,
+    noise: str = "white",
+    previous: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, float]: ...

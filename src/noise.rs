@@ -1,5 +1,4 @@
-//! noise-v1: counter-addressed SplitMix64 with shared filters and envelopes.
-//! Algorithm: https://prng.di.unimi.it/splitmix64.c (public domain).
+//! Portable noise sources with shared filters and envelopes.
 use crate::{envelope_amplitudes, envelope_spans, filters};
 use numpy::ndarray::Array2;
 use numpy::{
@@ -7,11 +6,36 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use ufor::error::Error;
+use ufor::noise::{brown_sample, pink_sample, white_sample};
+use ufor::synth::NoiseKind;
 
-type RenderedNoise<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>);
+type RenderedNoise<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>, f64);
+
+pub(crate) fn parse_kind(value: &str) -> PyResult<NoiseKind> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+pub(crate) fn sample(
+    kind: NoiseKind,
+    key: u64,
+    index: u64,
+    rate: f64,
+    previous: &mut f64,
+) -> Result<f64, Error> {
+    Ok(match kind {
+        NoiseKind::White => white_sample(key, index),
+        NoiseKind::Pink => pink_sample(key, index),
+        NoiseKind::Brown => {
+            *previous = brown_sample(key, index, *previous, rate)?;
+            *previous
+        }
+    })
+}
 
 #[pyfunction]
-#[pyo3(signature = (key, start, rate, gains, envelope, routes, filter_inputs, filter_after_amplitude=false))]
+#[pyo3(signature = (key, start, rate, gains, envelope, routes, filter_inputs, filter_after_amplitude=false, *, noise="white", previous=0.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_noise<'py>(
     py: Python<'py>,
@@ -23,7 +47,18 @@ pub fn render_noise<'py>(
     routes: PyReadonlyArray1<'py, f64>,
     filter_inputs: filters::Inputs<'py>,
     filter_after_amplitude: bool,
+    noise: &str,
+    mut previous: f64,
 ) -> PyResult<RenderedNoise<'py>> {
+    let kind = parse_kind(noise)?;
+    let valid_previous = if kind == NoiseKind::Brown && start != 0 {
+        (-1.0..=1.0).contains(&previous)
+    } else {
+        previous == 0.0
+    };
+    if !valid_previous {
+        return Err(PyValueError::new_err("Invalid noise accumulator"));
+    }
     let count = gains.len();
     let limit = 1_u128 << 64;
     if start > limit
@@ -40,16 +75,13 @@ pub fn render_noise<'py>(
     let routes: Vec<f64> = routes.as_array().iter().copied().collect();
     let spans = envelope_spans(envelope, count)?;
     let mut bank = filters::FilterBank::new(Some(filter_inputs), rate, count, 1)?;
-    let (audio, memory) = py.detach(move || -> PyResult<_> {
+    let (audio, memory, previous) = py.detach(move || -> PyResult<_> {
         let amplitudes = envelope_amplitudes(&spans, count);
         let mut audio = Array2::zeros((count, routes.len()));
         for i in 0..count {
             let index = (start + i as u128) as u64;
-            let mut word = key.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
-            word = (word ^ (word >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            word = (word ^ (word >> 27)).wrapping_mul(0x94d049bb133111eb);
-            word ^= word >> 31;
-            let mut source = [2.0 * ((word >> 11) as f64 / 9007199254740992.0) - 1.0];
+            let mut source = [sample(kind, key, index, rate, &mut previous)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?];
             let gain = amplitudes[i] * gains[i];
             if filter_after_amplitude {
                 source[0] *= gain;
@@ -66,7 +98,7 @@ pub fn render_noise<'py>(
         if audio.iter().any(|v| !v.is_finite()) {
             return Err(PyValueError::new_err("Non-finite noise output"));
         }
-        Ok((audio, bank.states))
+        Ok((audio, bank.states, previous))
     })?;
-    Ok((audio.into_pyarray(py), memory.into_pyarray(py)))
+    Ok((audio.into_pyarray(py), memory.into_pyarray(py), previous))
 }
