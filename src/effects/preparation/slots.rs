@@ -70,6 +70,7 @@ pub(super) fn parameters(processor: &Value) -> BTreeMap<String, usize> {
             ("freeze", 9),
         ],
         "spectral_freeze" => &[("freeze", 9)],
+        "spectral_morph" => &[("morph", 0)],
         "resonant_delay" => &[("decay_seconds", 3)],
         "tap_delay" | "matrix_delay" => &[("delay_seconds", 0), ("feedback", 3), ("damping_hz", 5)],
         "modulated_delay" => &[
@@ -86,6 +87,9 @@ pub(super) fn parameters(processor: &Value) -> BTreeMap<String, usize> {
         .collect();
     match kind {
         "filter" => add_named(processor, "filters", &["cutoff_hz", "q"], &mut slots),
+        "follower" | "pitch_tracker" if processor["sample_and_hold"].as_bool() == Some(true) => {
+            slots.insert("hold_command".to_owned(), 5);
+        }
         "equalizer" => {
             for (index, band) in processor["bands"]
                 .as_array()

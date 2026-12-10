@@ -6,6 +6,7 @@ import pytest
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
+from ufor.samples.processing import ResonantFilter
 from waveshaper_oracle import waveshaper_audio
 
 from enge import _native, effects, filters
@@ -159,11 +160,16 @@ def test_follower_linked_peak_attack_release_end_and_portable_replay(
     check_audio(tmp_path / "follower-replay.wav", replay, actual)
 
 
-def test_auto_wah_follows_a_sidechain_into_resonant_cutoff(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "response", ["bandpass", "notch"], ids=["auto-wah", "dynamic-notch"]
+)
+def test_follower_tracks_sidechain_into_resonant_cutoff(
+    tmp_path: Path, response: Literal["bandpass", "notch"]
+) -> None:
     raw = follower_graph().model_dump(mode="json")
     wah = {
         "name": "wah",
-        "response": "bandpass",
+        "response": response,
         "cutoff_hz": 400,
         "q": 2,
     }
@@ -189,15 +195,17 @@ def test_auto_wah_follows_a_sidechain_into_resonant_cutoff(tmp_path: Path) -> No
     attack = 0.8 * (1 - np.exp(-np.arange(1, 12001) / 240))
     release = attack[-1] * np.exp(-np.arange(1, 24001) / 480)
     cutoff = 400 + 2000 * np.concatenate([np.zeros(12000), attack, release])
-    processor = next(p for p in graph.processors if isinstance(p, audio_effects.Filter))
+    bandpass = [ResonantFilter.model_validate({**wah, "response": "bandpass"})]
     values = np.column_stack([cutoff, np.full_like(cutoff, 2)])[:, None, :]
     expected, _ = filters.filter_samples(
-        processor.filters,
-        filters.initial_states(processor.filters, 2),
+        bandpass,
+        filters.initial_states(bandpass, 2),
         source,
         values,
         48000,
     )
+    if response == "notch":
+        expected = source - expected
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=24000, ordinal=0, input="detector")
     ]
@@ -228,13 +236,13 @@ def test_auto_wah_follows_a_sidechain_into_resonant_cutoff(tmp_path: Path) -> No
                 )
             )
         check_audio(
-            tmp_path / f"auto-wah-{origin}-{target_backend}.wav",
+            tmp_path / f"{response}-{origin}-{target_backend}.wav",
             np.concatenate(blocks),
             expected,
         )
     actual, replay, drained = callback_audio(prepared, inputs, actions)
     assert not drained
-    check_audio(tmp_path / "auto-wah-live.wav", actual, expected)
+    check_audio(tmp_path / f"{response}-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
 
 

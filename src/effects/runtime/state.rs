@@ -1,16 +1,18 @@
 //! Canonical DSP state at the portable offline snapshot boundary.
 
-use super::{EffectRuntime, EffectSnapshot, looper};
+use super::spectral_transform::SpectralTransform;
+use super::{EffectRuntime, EffectSnapshot, looper, pitch_tracker};
 use numpy::ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use ufor::effects::SPECTRAL_FREEZE_WINDOW_FRAMES;
+use realfft::num_complex::Complex;
 use ufor::effects::actions::LooperCommand;
 use ufor::effects::delay::ReadHead;
 use ufor::effects::frequency_shifter::TAIL_FRAMES;
 use ufor::effects::mix::SelectorFade;
 use ufor::effects::peak::OctaveState;
+use ufor::effects::{SPECTRAL_DELAY_MAGNITUDE_FLOOR, SPECTRAL_FREEZE_WINDOW_FRAMES};
 
 impl EffectRuntime {
     pub(super) fn export_processors<'py>(
@@ -64,6 +66,9 @@ impl EffectRuntime {
             }
             value.set_item("route_delays", routes)?;
             value.set_item("follower_level", self.follower_levels[node])?;
+            if let Some(level) = self.held_follower_levels[node] {
+                value.set_item("held_follower_level", level)?;
+            }
             match kind {
                 27 => {
                     let buffer = self.captured_buffers[node]
@@ -131,10 +136,8 @@ impl EffectRuntime {
                     let freeze = self.spectral_freezes[node]
                         .as_ref()
                         .expect("prepared spectral freeze");
-                    let state = PyDict::new(py);
+                    let state = export_spectral_transform(py, &freeze.transform)?;
                     for (name, matrix) in [
-                        ("history", &freeze.history),
-                        ("overlap", &freeze.overlap),
                         ("previous_phase", &freeze.previous_phase),
                         ("previous_magnitude", &freeze.previous_magnitude),
                         ("held_phase", &freeze.held_phase),
@@ -144,9 +147,90 @@ impl EffectRuntime {
                         state.set_item(name, rows(matrix.view()))?;
                     }
                     state.set_item("frozen", freeze.frozen)?;
-                    state.set_item("end_frame", freeze.end_frame)?;
-                    state.set_item("tail_until", freeze.tail_until)?;
                     value.set_item("spectral_freeze", state)?;
+                }
+                40 => {
+                    let blur = self.spectral_blurs[node]
+                        .as_ref()
+                        .expect("prepared spectral blur");
+                    let state = export_spectral_transform(py, &blur.transform)?;
+                    state.set_item(
+                        "magnitudes",
+                        blur.magnitudes
+                            .axis_iter(Axis(0))
+                            .map(rows)
+                            .collect::<Vec<_>>(),
+                    )?;
+                    value.set_item("spectral_blur", state)?;
+                }
+                41 => {
+                    let delay = self.spectral_delays[node]
+                        .as_ref()
+                        .expect("prepared spectral delay");
+                    let state = export_spectral_transform(py, &delay.transform)?;
+                    state.set_item(
+                        "delayed",
+                        delay
+                            .bands
+                            .iter()
+                            .map(|band| {
+                                band.history
+                                    .outer_iter()
+                                    .map(|hop| {
+                                        hop.rows()
+                                            .into_iter()
+                                            .map(|r| {
+                                                r.iter().map(|c| [c.re, c.im]).collect::<Vec<_>>()
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>(),
+                    )?;
+                    state.set_item("active_bins", delay.active_bins)?;
+                    value.set_item("spectral_delay", state)?;
+                }
+                42 => {
+                    let morph = self.spectral_morphs[node]
+                        .as_ref()
+                        .expect("prepared spectral morph");
+                    let state = export_spectral_transform(py, &morph.transform)?;
+                    state.set_item("modulator", rows(morph.modulator.view()))?;
+                    state.set_item("modulator_end_frame", morph.modulator_end_frame)?;
+                    value.set_item("spectral_morph", state)?;
+                }
+                43 => {
+                    let repair = self.click_reducers[node]
+                        .as_ref()
+                        .expect("prepared click reducer");
+                    let state = PyDict::new(py);
+                    state.set_item("previous", &repair.previous)?;
+                    state.set_item("center", &repair.center)?;
+                    state.set_item("available", repair.available)?;
+                    value.set_item("click_reducer", state)?;
+                }
+                44 => {
+                    let repair = self.spectral_denoisers[node]
+                        .as_ref()
+                        .expect("prepared spectral denoiser");
+                    value.set_item(
+                        "spectral_denoiser",
+                        export_spectral_transform(py, &repair.transform)?,
+                    )?;
+                }
+                45 => {
+                    let tracker = self.pitch_trackers[node]
+                        .as_ref()
+                        .expect("prepared pitch tracker");
+                    let state = PyDict::new(py);
+                    state.set_item("history", &tracker.history)?;
+                    state.set_item("write", tracker.write)?;
+                    state.set_item("samples_in_group", tracker.samples_in_group)?;
+                    state.set_item("group_value", tracker.group_value)?;
+                    state.set_item("valid_groups", tracker.valid_groups)?;
+                    state.set_item("level", tracker.level)?;
+                    value.set_item("pitch_tracker", state)?;
                 }
                 24 => {
                     let multiband = self.multibands[node].as_ref().expect("prepared multiband");
@@ -951,9 +1035,8 @@ impl EffectRuntime {
                     let freeze = snapshot.spectral_freezes[node]
                         .as_mut()
                         .expect("prepared spectral freeze");
+                    import_spectral_transform(&mut freeze.transform, state, frame)?;
                     for (name, matrix) in [
-                        ("history", &mut freeze.history),
-                        ("overlap", &mut freeze.overlap),
                         ("previous_phase", &mut freeze.previous_phase),
                         ("previous_magnitude", &mut freeze.previous_magnitude),
                         ("held_phase", &mut freeze.held_phase),
@@ -963,18 +1046,153 @@ impl EffectRuntime {
                         restore_rows(matrix.view_mut(), field(state, name)?.extract()?)?;
                     }
                     freeze.frozen = field(state, "frozen")?.extract()?;
-                    freeze.end_frame = field(state, "end_frame")?.extract()?;
-                    freeze.tail_until = field(state, "tail_until")?.extract()?;
-                    if freeze.end_frame.is_some_and(|end| end >= frame)
-                        || freeze.tail_until > frame.saturating_add(SPECTRAL_FREEZE_WINDOW_FRAMES)
-                        || freeze
-                            .previous_magnitude
-                            .iter()
-                            .chain(freeze.held_magnitude.iter())
-                            .any(|value| *value < 0.0)
+                    if freeze
+                        .previous_magnitude
+                        .iter()
+                        .chain(freeze.held_magnitude.iter())
+                        .any(|value| *value < 0.0)
                     {
                         return Err(PyValueError::new_err("Invalid spectral freeze snapshot"));
                     }
+                }
+                42 => {
+                    let state = field(value, "spectral_morph")?;
+                    let state = state.cast::<PyDict>()?;
+                    let morph = snapshot.spectral_morphs[node]
+                        .as_mut()
+                        .expect("prepared spectral morph");
+                    import_spectral_transform(&mut morph.transform, state, frame)?;
+                    restore_rows(
+                        morph.modulator.view_mut(),
+                        field(state, "modulator")?.extract()?,
+                    )?;
+                    morph.modulator_end_frame = field(state, "modulator_end_frame")?.extract()?;
+                    if morph.modulator_end_frame.is_some_and(|end| end >= frame) {
+                        return Err(PyValueError::new_err("Invalid spectral morph snapshot"));
+                    }
+                }
+                43 => {
+                    let state = field(value, "click_reducer")?;
+                    let state = state.cast::<PyDict>()?;
+                    let repair = snapshot.click_reducers[node]
+                        .as_mut()
+                        .expect("prepared click reducer");
+                    let previous: Vec<f64> = field(state, "previous")?.extract()?;
+                    let center: Vec<f64> = field(state, "center")?.extract()?;
+                    let available: usize = field(state, "available")?.extract()?;
+                    if previous.len() != repair.previous.len()
+                        || center.len() != repair.center.len()
+                        || available > 2
+                        || previous.iter().chain(&center).any(|v| !v.is_finite())
+                    {
+                        return Err(PyValueError::new_err("Invalid click reducer snapshot"));
+                    }
+                    repair.previous = previous;
+                    repair.center = center;
+                    repair.available = available;
+                }
+                44 => {
+                    let state = field(value, "spectral_denoiser")?;
+                    let state = state.cast::<PyDict>()?;
+                    let repair = snapshot.spectral_denoisers[node]
+                        .as_mut()
+                        .expect("prepared spectral denoiser");
+                    import_spectral_transform(&mut repair.transform, state, frame)?;
+                }
+                45 => {
+                    let state = field(value, "pitch_tracker")?;
+                    let state = state.cast::<PyDict>()?;
+                    let tracker = snapshot.pitch_trackers[node]
+                        .as_mut()
+                        .expect("prepared pitch tracker");
+                    let history: Vec<f64> = field(state, "history")?.extract()?;
+                    let write: usize = field(state, "write")?.extract()?;
+                    let samples_in_group: usize = field(state, "samples_in_group")?.extract()?;
+                    let group_value: f64 = field(state, "group_value")?.extract()?;
+                    let valid_groups: usize = field(state, "valid_groups")?.extract()?;
+                    let level: f64 = field(state, "level")?.extract()?;
+                    if history.len() != pitch_tracker::WINDOW
+                        || history.iter().any(|v| !v.is_finite())
+                        || write >= pitch_tracker::WINDOW
+                        || !tracker.partial_group_is_valid(samples_in_group)
+                        || !group_value.is_finite()
+                        || valid_groups > pitch_tracker::WINDOW
+                        || !(0.0..=1.0).contains(&level)
+                    {
+                        return Err(PyValueError::new_err("Invalid pitch tracker snapshot"));
+                    }
+                    tracker.history = history;
+                    tracker.write = write;
+                    tracker.samples_in_group = samples_in_group;
+                    tracker.group_value = group_value;
+                    tracker.valid_groups = valid_groups;
+                    tracker.level = level;
+                }
+                40 => {
+                    let state = field(value, "spectral_blur")?;
+                    let state = state.cast::<PyDict>()?;
+                    let blur = snapshot.spectral_blurs[node]
+                        .as_mut()
+                        .expect("prepared spectral blur");
+                    import_spectral_transform(&mut blur.transform, state, frame)?;
+                    let history: Vec<Vec<Vec<f64>>> = field(state, "magnitudes")?.extract()?;
+                    if history.len() != blur.magnitudes.shape()[0]
+                        || history.iter().flatten().flatten().any(|value| *value < 0.0)
+                    {
+                        return Err(PyValueError::new_err("Invalid spectral blur snapshot"));
+                    }
+                    for (destination, source) in blur.magnitudes.axis_iter_mut(Axis(0)).zip(history)
+                    {
+                        restore_rows(destination, source)?;
+                    }
+                }
+                41 => {
+                    let state = field(value, "spectral_delay")?;
+                    let state = state.cast::<PyDict>()?;
+                    let delay = snapshot.spectral_delays[node]
+                        .as_mut()
+                        .expect("prepared spectral delay");
+                    import_spectral_transform(&mut delay.transform, state, frame)?;
+                    let values: Vec<Vec<Vec<Vec<[f64; 2]>>>> =
+                        field(state, "delayed")?.extract()?;
+                    if values.len() != delay.bands.len() {
+                        return Err(PyValueError::new_err("Invalid spectral delay snapshot"));
+                    }
+                    let mut active: usize = 0;
+                    for (band, values) in delay.bands.iter_mut().zip(values) {
+                        let shape = band.history.shape();
+                        if values.len() != shape[0]
+                            || values.iter().any(|hop| {
+                                hop.len() != shape[1] || hop.iter().any(|bin| bin.len() != shape[2])
+                            })
+                        {
+                            return Err(PyValueError::new_err("Invalid spectral delay history"));
+                        }
+                        for (slot, [re, im]) in band
+                            .history
+                            .iter_mut()
+                            .zip(values.into_iter().flatten().flatten())
+                        {
+                            let sample = Complex::new(re, im);
+                            let nonzero = re != 0.0 || im != 0.0;
+                            if !re.is_finite()
+                                || !im.is_finite()
+                                || (nonzero && sample.norm() < SPECTRAL_DELAY_MAGNITUDE_FLOOR)
+                            {
+                                return Err(PyValueError::new_err(
+                                    "Invalid spectral delay coefficient",
+                                ));
+                            }
+                            *slot = sample;
+                            active += usize::from(nonzero);
+                        }
+                    }
+                    if active != field(state, "active_bins")?.extract::<usize>()? {
+                        return Err(PyValueError::new_err(
+                            "Invalid spectral delay active-bin count",
+                        ));
+                    }
+                    delay.active_bins = active;
                 }
                 26 => {
                     let state = field(value, "frequency_shifter")?;
@@ -1356,9 +1574,59 @@ impl EffectRuntime {
                 return Err(PyValueError::new_err("Invalid follower level"));
             }
             snapshot.follower_levels[node] = level;
+            let held = match value.get_item("held_follower_level")? {
+                Some(level) => level.extract::<Option<f64>>()?,
+                None => None,
+            };
+            let kind = self.kinds[node];
+            if held.is_some_and(|level| {
+                !matches!(kind, 14 | 45)
+                    || self.parameters.get((node, 6)) != Some(&1.0)
+                    || !level.is_finite()
+                    || level < 0.0
+                    || (kind == 45 && level > 1.0)
+            }) {
+                return Err(PyValueError::new_err("Invalid held follower level"));
+            }
+            snapshot.held_follower_levels[node] = held;
         }
         self.restore(&snapshot)
     }
+}
+
+fn export_spectral_transform<'py>(
+    py: Python<'py>,
+    transform: &SpectralTransform,
+) -> PyResult<Bound<'py, PyDict>> {
+    let state = PyDict::new(py);
+    state.set_item("history", rows(transform.history.view()))?;
+    state.set_item("overlap", rows(transform.overlap.view()))?;
+    state.set_item("end_frame", transform.end_frame)?;
+    state.set_item("tail_until", transform.tail_until)?;
+    Ok(state)
+}
+
+fn import_spectral_transform(
+    transform: &mut SpectralTransform,
+    state: &Bound<'_, PyDict>,
+    frame: usize,
+) -> PyResult<()> {
+    restore_rows(
+        transform.history.view_mut(),
+        field(state, "history")?.extract()?,
+    )?;
+    restore_rows(
+        transform.overlap.view_mut(),
+        field(state, "overlap")?.extract()?,
+    )?;
+    transform.end_frame = field(state, "end_frame")?.extract()?;
+    transform.tail_until = field(state, "tail_until")?.extract()?;
+    if transform.end_frame.is_some_and(|end| end >= frame)
+        || transform.tail_until > frame.saturating_add(SPECTRAL_FREEZE_WINDOW_FRAMES)
+    {
+        return Err(PyValueError::new_err("Invalid spectral transform snapshot"));
+    }
+    Ok(())
 }
 
 fn rows(values: ArrayView2<'_, f64>) -> Vec<Vec<f64>> {

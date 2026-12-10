@@ -81,13 +81,17 @@ impl Controls {
         for (node, parameter, minimum, maximum) in &definitions.0 {
             if *node >= kinds.len()
                 || kinds.get(*node).is_some_and(|k| *k == 19)
+                || kinds.get(*node) == Some(&45)
                 || (kinds.get(*node) == Some(&4) && *parameter > 4)
+                || (kinds.get(*node) == Some(&14) && !matches!(*parameter, 0 | 3))
                 || (kinds.get(*node) == Some(&20) && *parameter > 3)
                 || (kinds.get(*node) == Some(&21) && *parameter > 4)
                 || (kinds.get(*node) == Some(&22) && *parameter > 3)
                 || (kinds.get(*node) == Some(&23) && *parameter > 3)
                 || (kinds.get(*node) == Some(&24) && !(7..25).contains(parameter))
                 || (kinds.get(*node) == Some(&25) && *parameter > 9)
+                || (matches!(kinds.get(*node), Some(40 | 41 | 43 | 44)) && *parameter != 1)
+                || (kinds.get(*node) == Some(&42) && *parameter > 1)
                 || (kinds.get(*node) == Some(&27)
                     && (*parameter > 2 || (*parameter == 0 && parameters[[*node, 3]] != 1.0)))
                 || *parameter >= parameters.ncols()
@@ -125,7 +129,8 @@ impl Controls {
                 || name.is_empty()
                 || routes.iter().any(|r: &Route| r.name == *name)
                 || (*source >= 0
-                    && (*source as usize >= destination.node || kinds[*source as usize] != 14))
+                    && (*source as usize >= destination.node
+                        || !matches!(kinds[*source as usize], 14 | 45)))
             {
                 return Err(PyValueError::new_err("Invalid effect control route"));
             }

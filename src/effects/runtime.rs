@@ -3,6 +3,7 @@
 mod auto_pan;
 mod bitcrusher;
 mod captured_buffer;
+mod click_reducer;
 pub(crate) mod controls;
 pub(crate) mod convolution;
 mod frequency_shifter;
@@ -18,10 +19,16 @@ mod oversampled_compressor;
 mod oversampled_gate;
 mod peak_follower_limiter;
 mod phaser;
+mod pitch_tracker;
 mod rectifier;
 mod resonant;
 mod reverb;
+mod spectral_blur;
+mod spectral_delay;
+mod spectral_denoiser;
 mod spectral_freeze;
+mod spectral_morph;
+mod spectral_transform;
 mod state;
 mod transient;
 mod waveshaper;
@@ -36,6 +43,7 @@ use crate::runtime::generators::GeneratorBank;
 use crate::runtime::routes::RoutePlan;
 use auto_pan::AutoPan;
 use captured_buffer::CapturedBuffer;
+use click_reducer::ClickReducer;
 use frequency_shifter::FrequencyShifter;
 use highpass::Highpass;
 use lofi::Lofi;
@@ -48,13 +56,18 @@ use oversampled_compressor::OversampledCompressor;
 use oversampled_gate::OversampledGate;
 use peak_follower_limiter::PeakFollowerLimiter;
 use phaser::Phaser;
+use pitch_tracker::PitchTracker;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rectifier::Rectifier;
 use reverb::Reverb;
 use rtrb::{Consumer, Producer, RingBuffer};
+use spectral_blur::SpectralBlur;
+use spectral_delay::SpectralDelay;
+use spectral_denoiser::SpectralDenoiser;
 use spectral_freeze::SpectralFreeze;
+use spectral_morph::SpectralMorph;
 use std::f64::consts::PI;
 use ufor::effects::SPECTRAL_FREEZE_WINDOW_FRAMES;
 use ufor::effects::actions::LooperCommand;
@@ -87,6 +100,8 @@ pub(crate) struct EffectRuntime {
     port_names: Vec<Vec<String>>,
     pub(crate) controls: controls::Controls,
     follower_levels: Vec<f64>,
+    held_follower_levels: Vec<Option<f64>>,
+    pitch_trackers: Vec<Option<PitchTracker>>,
     output_source: usize,
     pub(crate) parameters: Array2<f64>,
     resolved: Array2<f64>,
@@ -110,6 +125,11 @@ pub(crate) struct EffectRuntime {
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
     spectral_freezes: Vec<Option<SpectralFreeze>>,
+    spectral_blurs: Vec<Option<SpectralBlur>>,
+    spectral_delays: Vec<Option<SpectralDelay>>,
+    spectral_morphs: Vec<Option<SpectralMorph>>,
+    click_reducers: Vec<Option<ClickReducer>>,
+    spectral_denoisers: Vec<Option<SpectralDenoiser>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -218,6 +238,8 @@ pub(crate) struct EffectSnapshot {
     port_names: Vec<Vec<String>>,
     controls: controls::Controls,
     follower_levels: Vec<f64>,
+    held_follower_levels: Vec<Option<f64>>,
+    pitch_trackers: Vec<Option<PitchTracker>>,
     output_source: usize,
     parameters: Array2<f64>,
     generators: Option<EffectGenerators>,
@@ -240,6 +262,11 @@ pub(crate) struct EffectSnapshot {
     captured_buffers: Vec<Option<CapturedBuffer>>,
     loopers: Vec<Option<Looper>>,
     spectral_freezes: Vec<Option<SpectralFreeze>>,
+    spectral_blurs: Vec<Option<SpectralBlur>>,
+    spectral_delays: Vec<Option<SpectralDelay>>,
+    spectral_morphs: Vec<Option<SpectralMorph>>,
+    click_reducers: Vec<Option<ClickReducer>>,
+    spectral_denoisers: Vec<Option<SpectralDenoiser>>,
     phasers: Vec<Option<Phaser>>,
     highpasses: Vec<Option<Highpass>>,
     resonants: Vec<Option<resonant::ResonantDelay>>,
@@ -631,7 +658,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| *v > 35)
+        if kinds.iter().any(|v| !matches!(*v, 0..=35 | 40..=45))
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -702,7 +729,7 @@ impl EffectRuntime {
         for node in 0..nodes {
             let names = &port_names[node];
             let expected: &[&str] = match kinds[node] {
-                1 => &["carrier", "modulator"],
+                1 | 42 => &["carrier", "modulator"],
                 7 | 15 | 16 => &["input", "detector"],
                 13 => &["first", "second"],
                 _ => &["input"],
@@ -731,7 +758,7 @@ impl EffectRuntime {
                 if (source as usize)
                     .checked_sub(inputs)
                     .and_then(|n| kinds.get(n))
-                    .is_some_and(|k| *k == 14)
+                    .is_some_and(|k| matches!(*k, 14 | 45))
                 {
                     return Err(PyValueError::new_err(
                         "Follower analysis cannot feed an audio port",
@@ -1199,14 +1226,117 @@ impl EffectRuntime {
         let mut convolutions = (0..nodes).map(|_| None).collect::<Vec<_>>();
         let mut fft_planner = realfft::RealFftPlanner::new();
         let mut spectral_freezes = Vec::with_capacity(nodes);
+        let mut spectral_blurs = Vec::with_capacity(nodes);
+        let mut spectral_delays = Vec::with_capacity(nodes);
+        let mut spectral_morphs = Vec::with_capacity(nodes);
+        let mut click_reducers = Vec::with_capacity(nodes);
+        let mut spectral_denoisers = Vec::with_capacity(nodes);
+        let mut pitch_trackers = Vec::with_capacity(nodes);
         for (node, kind) in kinds.iter().enumerate() {
+            pitch_trackers.push(if *kind == 45 {
+                if widths[node + inputs] != 1
+                    || parameters.ncols() < 7
+                    || parameters[[node, 1]] != 1.0
+                    || parameters[[node, 2]] != 1.0
+                    || parameters[[node, 5]] != 0.0
+                    || !matches!(parameters[[node, 6]], 0.0 | 1.0)
+                {
+                    return Err(PyValueError::new_err("Invalid pitch tracker profile"));
+                }
+                Some(PitchTracker::new(
+                    rate,
+                    parameters[[node, 0]],
+                    parameters[[node, 3]],
+                    parameters[[node, 4]],
+                )?)
+            } else {
+                None
+            });
+            click_reducers.push(if *kind == 43 {
+                let threshold = parameters[[node, 0]];
+                if threshold <= 0.0 {
+                    return Err(PyValueError::new_err("Invalid click reducer threshold"));
+                }
+                Some(ClickReducer::new(widths[node + inputs], threshold))
+            } else {
+                None
+            });
+            spectral_denoisers.push(if *kind == 44 {
+                if parameters.ncols() < 4
+                    || !(0.0..=1.0).contains(&parameters[[node, 0]])
+                    || !(0.0..=1.0).contains(&parameters[[node, 3]])
+                {
+                    return Err(PyValueError::new_err("Invalid spectral denoiser profile"));
+                }
+                Some(SpectralDenoiser::new(
+                    &mut fft_planner,
+                    widths[node + inputs],
+                    parameters[[node, 0]],
+                    parameters[[node, 3]],
+                )?)
+            } else {
+                None
+            });
+            spectral_morphs.push(if *kind == 42 {
+                if !(0.0..=1.0).contains(&parameters[[node, 0]]) {
+                    return Err(PyValueError::new_err("Invalid spectral morph ratio"));
+                }
+                Some(SpectralMorph::new(&mut fft_planner, widths[node + inputs])?)
+            } else {
+                None
+            });
             spectral_freezes.push(if *kind == 29 {
-                if parameters.ncols() < 10 {
+                if parameters.ncols() < 10 || !matches!(parameters[[node, 8]], 0.0 | 1.0) {
                     return Err(PyValueError::new_err("Invalid spectral freeze profile"));
                 }
                 Some(SpectralFreeze::new(
                     &mut fft_planner,
                     widths[node + inputs],
+                    parameters[[node, 8]] == 1.0,
+                )?)
+            } else {
+                None
+            });
+            spectral_blurs.push(if *kind == 40 {
+                if parameters.ncols() < 5
+                    || !(1.0..=8.0).contains(&parameters[[node, 3]])
+                    || !(0.0..=8.0).contains(&parameters[[node, 4]])
+                    || parameters[[node, 3]].fract() != 0.0
+                    || parameters[[node, 4]].fract() != 0.0
+                {
+                    return Err(PyValueError::new_err("Invalid spectral blur profile"));
+                }
+                Some(SpectralBlur::new(
+                    &mut fft_planner,
+                    widths[node + inputs],
+                    parameters[[node, 3]] as usize,
+                    parameters[[node, 4]] as usize,
+                )?)
+            } else {
+                None
+            });
+            spectral_delays.push(if *kind == 41 {
+                let count = parameters[[node, 0]];
+                if !(1.0..=(SPECTRAL_FREEZE_WINDOW_FRAMES / 2 + 1) as f64).contains(&count)
+                    || count.fract() != 0.0
+                    || count as usize > (parameters.ncols() - 3) / 3
+                {
+                    return Err(PyValueError::new_err("Invalid spectral delay profile"));
+                }
+                let mut bands = Vec::with_capacity(count as usize);
+                for index in 0..count as usize {
+                    let start = 3 + 3 * index;
+                    let upper = parameters[[node, start]];
+                    let hops = parameters[[node, start + 1]];
+                    if upper <= 0.0 || hops < 0.0 || upper.fract() != 0.0 || hops.fract() != 0.0 {
+                        return Err(PyValueError::new_err("Invalid spectral delay band"));
+                    }
+                    bands.push((upper as usize, hops as usize, parameters[[node, start + 2]]));
+                }
+                Some(SpectralDelay::new(
+                    &mut fft_planner,
+                    widths[node + inputs],
+                    &bands,
                 )?)
             } else {
                 None
@@ -1287,6 +1417,10 @@ impl EffectRuntime {
                     || parameters[[node, 4]] <= 0.0
                     || parameters[[node, 4]] >= tail_thresholds[node]
                     || parameters[[node, 1]] != 1.0
+                    || parameters.get((node, 5)).is_some_and(|v| *v != 0.0)
+                    || parameters
+                        .get((node, 6))
+                        .is_some_and(|v| !matches!(*v, 0.0 | 1.0))
                     || parameters[[node, 2]] != 1.0)
             {
                 return Err(PyValueError::new_err("Invalid follower profile"));
@@ -1587,7 +1721,8 @@ impl EffectRuntime {
                 (0..parameters.ncols())
                     .map(|parameter| {
                         let dynamic = !matches!(kinds[node], 11 | 19)
-                            && ((!matches!(kinds[node], 12..=14) && matches!(parameter, 1 | 2))
+                            && ((!matches!(kinds[node], 12..=14 | 45)
+                                && matches!(parameter, 1 | 2))
                                 || match kinds[node] {
                                     0 => parameter == 0,
                                     2 => filter_rows
@@ -1611,7 +1746,12 @@ impl EffectRuntime {
                                         parameter >= 3 && parameter < 3 + 3 * port_names[node].len()
                                     }
                                     13 => parameter == 0,
-                                    14 => matches!(parameter, 0 | 3),
+                                    14 => {
+                                        matches!(parameter, 0 | 3)
+                                            || (parameter == 5
+                                                && parameters.get((node, 6)) == Some(&1.0))
+                                    }
+                                    45 => parameter == 5 && parameters[[node, 6]] == 1.0,
                                     15 => matches!(parameter, 0 | 3..=6),
                                     16 => matches!(parameter, 0 | 3..=5),
                                     18 => parameter == 3,
@@ -1621,7 +1761,7 @@ impl EffectRuntime {
                                     23 => matches!(parameter, 0 | 3),
                                     24 => (7..25).contains(&parameter),
                                     25 => matches!(parameter, 0 | 3..=9),
-                                    26 => parameter == 0,
+                                    26 | 42 => parameter == 0,
                                     27 => parameter == 0 && parameters[[node, 3]] == 1.0,
                                     29 => parameter == 9,
                                     _ => false,
@@ -1634,7 +1774,8 @@ impl EffectRuntime {
                             + if kinds[node] == 4 {
                                 if matches!(parameter, 0 | 3) { 24 } else { 48 }
                             } else if kinds[node] == 22
-                                || (matches!(kinds[node], 26 | 29) && matches!(parameter, 1 | 2))
+                                || (matches!(kinds[node], 26 | 29 | 40..=44)
+                                    && matches!(parameter, 1 | 2))
                             {
                                 intrinsic_latency(kinds[node], parameters.row(node))
                             } else {
@@ -1672,6 +1813,11 @@ impl EffectRuntime {
             captured_buffers,
             loopers,
             spectral_freezes,
+            spectral_blurs,
+            spectral_delays,
+            spectral_morphs,
+            click_reducers,
+            spectral_denoisers,
             phasers,
             highpasses,
             resonants,
@@ -1699,6 +1845,8 @@ impl EffectRuntime {
             port_names,
             controls,
             follower_levels: vec![0.0; nodes],
+            held_follower_levels: vec![None; nodes],
+            pitch_trackers,
             output_source,
             resolved: parameters.clone(),
             generators: None,
@@ -1853,7 +2001,7 @@ impl EffectRuntime {
                         self.port_values[[node, port, channel]] = self.values[[source, channel]];
                     }
                 }
-                if !matches!(self.kinds[node], 27..=29) {
+                if !matches!(self.kinds[node], 27..=29 | 40..=44) {
                     self.port_ended[[node, port]] &= controls_ended;
                 }
             }
@@ -1863,7 +2011,7 @@ impl EffectRuntime {
                 return Err(NativeError::Message("Invalid live effect mix"));
             }
             let mix = authored_mix * bypass;
-            if matches!(self.kinds[node], 11..=14) && (authored_mix != 1.0 || bypass != 1.0) {
+            if matches!(self.kinds[node], 11..=14 | 45) && (authored_mix != 1.0 || bypass != 1.0) {
                 return Err(NativeError::Message(
                     "Routing processors have no mix or bypass",
                 ));
@@ -1999,6 +2147,65 @@ impl EffectRuntime {
                             &mut self.wet[..channels],
                             frame,
                             freeze == 1.0,
+                            self.port_ended[[node, 0]],
+                        )?;
+                }
+                40 => {
+                    buffered_drained = self.spectral_blurs[node]
+                        .as_mut()
+                        .expect("prepared spectral blur")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            frame,
+                            self.port_ended[[node, 0]],
+                        )?;
+                }
+                41 => {
+                    buffered_drained = self.spectral_delays[node]
+                        .as_mut()
+                        .expect("prepared spectral delay")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            frame,
+                            self.port_ended[[node, 0]],
+                        )?;
+                }
+                42 => {
+                    let ports = self.port_values.index_axis(Axis(0), node);
+                    let mut modulator = ports.row(1);
+                    modulator.slice_axis_inplace(Axis(0), Slice::from(..channels));
+                    buffered_drained = self.spectral_morphs[node]
+                        .as_mut()
+                        .expect("prepared spectral morph")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            modulator,
+                            frame,
+                            self.resolved[[node, 0]],
+                            [self.port_ended[[node, 0]], self.port_ended[[node, 1]]],
+                        )?;
+                }
+                43 => {
+                    buffered_drained = self.click_reducers[node]
+                        .as_mut()
+                        .expect("prepared click reducer")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            self.port_ended[[node, 0]],
+                        );
+                }
+                44 => {
+                    buffered_drained = self.spectral_denoisers[node]
+                        .as_mut()
+                        .expect("prepared spectral denoiser")
+                        .process(
+                            &mut self.dry[..channels],
+                            &mut self.wet[..channels],
+                            frame,
                             self.port_ended[[node, 0]],
                         )?;
                 }
@@ -2233,21 +2440,48 @@ impl EffectRuntime {
                         *value *= gain;
                     }
                 }
-                14 => {
-                    let width = self.widths[first];
-                    let peak = (0..width)
-                        .map(|channel| self.port_values[[node, 0, channel]].abs())
-                        .fold(0.0, f64::max);
-                    self.follower_levels[node] = self.follower_coefficients[node]
-                        .advance(
-                            self.follower_levels[node],
-                            peak,
-                            [self.resolved[[node, 0]], self.resolved[[node, 3]]],
-                            rate,
-                            self.resolved[[node, 4]],
-                        )
-                        .map_err(|_| NativeError::Message("Invalid follower controls or level"))?;
-                    self.wet[0] = self.follower_levels[node];
+                14 | 45 => {
+                    let ended = self.port_ended[[node, 0]];
+                    let level = if let Some(tracker) = &mut self.pitch_trackers[node] {
+                        tracker.process(self.port_values[[node, 0, 0]], ended)
+                    } else {
+                        let width = self.widths[first];
+                        let peak = (0..width)
+                            .map(|channel| self.port_values[[node, 0, channel]].abs())
+                            .fold(0.0, f64::max);
+                        let level = self.follower_coefficients[node]
+                            .advance(
+                                self.follower_levels[node],
+                                peak,
+                                [self.resolved[[node, 0]], self.resolved[[node, 3]]],
+                                rate,
+                                self.resolved[[node, 4]],
+                            )
+                            .map_err(|_| {
+                                NativeError::Message("Invalid follower controls or level")
+                            })?;
+                        self.follower_levels[node] = if ended && level < self.tail_thresholds[node]
+                        {
+                            0.0
+                        } else {
+                            level
+                        };
+                        self.follower_levels[node]
+                    };
+                    if self.parameters.get((node, 6)) == Some(&1.0) {
+                        match self.resolved[[node, 5]] {
+                            0.0 => {}
+                            1.0 => self.held_follower_levels[node] = Some(level),
+                            2.0 => self.held_follower_levels[node] = None,
+                            _ => {
+                                return Err(NativeError::Message(
+                                    "Invalid follower capture command",
+                                ));
+                            }
+                        }
+                        self.parameters[[node, 5]] = 0.0;
+                    }
+                    self.wet[0] = self.held_follower_levels[node].unwrap_or(level);
                 }
                 _ => {
                     let position = self.resolved[[node, 0]];
@@ -2298,7 +2532,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 | 33..=35 => buffered_drained,
+                        27..=31 | 33..=35 | 40..=44 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2354,15 +2588,13 @@ impl EffectRuntime {
                     }
             };
             self.ended[node + inputs] = drained;
-            if drained && self.kinds[node] == 14 {
-                self.follower_levels[node] = 0.0;
-            }
             for channel in 0..channels {
-                self.values[[node + inputs, channel]] = if drained {
-                    0.0
-                } else {
-                    (1.0 - mix) * self.dry[channel] + mix * self.wet[channel]
-                };
+                self.values[[node + inputs, channel]] =
+                    if drained && !matches!(self.kinds[node], 14 | 45) {
+                        0.0
+                    } else {
+                        (1.0 - mix) * self.dry[channel] + mix * self.wet[channel]
+                    };
             }
         }
         Ok(())
@@ -2408,6 +2640,16 @@ impl EffectRuntime {
         if matches!(kind, 4 | 5) {
             if action[3..] != [0.0, 0.0, 0.0] {
                 return Err(NativeError::Message("Invalid capture action"));
+            }
+            if matches!(self.kinds[node], 14 | 45) && self.parameters.get((node, 6)) == Some(&1.0) {
+                if self.stopped {
+                    if kind == 5 {
+                        return Ok(());
+                    }
+                    return Err(NativeError::Message("Capture requires a running graph"));
+                }
+                self.parameters[[node, 5]] = if kind == 5 { 2.0 } else { 1.0 };
+                return Ok(());
             }
             let buffer = self.captured_buffers[node]
                 .as_mut()
@@ -2459,6 +2701,9 @@ impl EffectRuntime {
                 "Multiband crossover profile is fixed and always wet",
             ));
         }
+        if self.kinds[node] == 45 {
+            return Err(NativeError::Message("Pitch tracker parameters are fixed"));
+        }
         if self.kinds[node] == 25 && parameter > 9 {
             return Err(NativeError::Message("Invalid dynamic EQ parameter action"));
         }
@@ -2486,9 +2731,16 @@ impl EffectRuntime {
         {
             return Err(NativeError::Message("Invalid scrub position action"));
         }
-        if matches!(self.kinds[node], 28..=35) && !matches!(parameter, 1 | 2) {
+        if matches!(self.kinds[node], 28..=35 | 40 | 41 | 43 | 44) && !matches!(parameter, 1 | 2) {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
+            ));
+        }
+        if self.kinds[node] == 42
+            && (parameter > 2 || (parameter == 0 && !(0.0..=1.0).contains(&action[4])))
+        {
+            return Err(NativeError::Message(
+                "Invalid spectral morph parameter action",
             ));
         }
         if self.kinds[node] == 18 && !matches!(parameter, 1..=3) {
@@ -2849,6 +3101,8 @@ impl EffectRuntime {
             port_names: self.port_names.clone(),
             controls: self.controls.clone(),
             follower_levels: self.follower_levels.clone(),
+            held_follower_levels: self.held_follower_levels.clone(),
+            pitch_trackers: self.pitch_trackers.clone(),
             output_source: self.output_source,
             parameters: self.parameters.clone(),
             generators: self.generators.clone(),
@@ -2871,6 +3125,11 @@ impl EffectRuntime {
             captured_buffers: self.captured_buffers.clone(),
             loopers: self.loopers.clone(),
             spectral_freezes: self.spectral_freezes.clone(),
+            spectral_blurs: self.spectral_blurs.clone(),
+            spectral_delays: self.spectral_delays.clone(),
+            spectral_morphs: self.spectral_morphs.clone(),
+            click_reducers: self.click_reducers.clone(),
+            spectral_denoisers: self.spectral_denoisers.clone(),
             phasers: self.phasers.clone(),
             highpasses: self.highpasses.clone(),
             resonants: self.resonants.clone(),
@@ -2910,6 +3169,26 @@ impl EffectRuntime {
             || self.controls.definitions != snapshot.controls.definitions
             || self.output_source != snapshot.output_source
             || self.filter_rows != snapshot.filter_rows
+            || self
+                .spectral_delays
+                .iter()
+                .zip(&snapshot.spectral_delays)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .spectral_blurs
+                .iter()
+                .zip(&snapshot.spectral_blurs)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        a.radius != b.radius || a.magnitudes.raw_dim() != b.magnitudes.raw_dim()
+                    }
+                    (None, None) => false,
+                    _ => true,
+                })
             || self.granulators.len() != snapshot.granulators.len()
             || self.tap_delays.len() != snapshot.tap_delays.len()
             || self.modulated_delays.len() != snapshot.modulated_delays.len()
@@ -3120,6 +3399,22 @@ impl EffectRuntime {
                     _ => true,
                 })
             || self.parameters.raw_dim() != snapshot.parameters.raw_dim()
+            || self
+                .kinds
+                .iter()
+                .enumerate()
+                .any(|(node, kind)| match *kind {
+                    43 => self.parameters[[node, 0]] != snapshot.parameters[[node, 0]],
+                    44 => [0, 3].into_iter().any(|slot| {
+                        self.parameters[[node, slot]] != snapshot.parameters[[node, slot]]
+                    }),
+                    14 => self.parameters.get((node, 6)) != snapshot.parameters.get((node, 6)),
+                    29 => self.parameters[[node, 8]] != snapshot.parameters[[node, 8]],
+                    45 => [0, 3, 4, 6].into_iter().any(|slot| {
+                        self.parameters[[node, slot]] != snapshot.parameters[[node, slot]]
+                    }),
+                    _ => false,
+                })
             || self.crossfader_laws.iter().enumerate().any(|(node, law)| {
                 law.is_some_and(|law| snapshot.parameters[[node, 3]] != f64::from(u8::from(law)))
             })
@@ -3142,6 +3437,9 @@ impl EffectRuntime {
         self.parameters.assign(&snapshot.parameters);
         self.controls.clone_from(&snapshot.controls);
         self.follower_levels.clone_from(&snapshot.follower_levels);
+        self.held_follower_levels
+            .clone_from(&snapshot.held_follower_levels);
+        self.pitch_trackers.clone_from(&snapshot.pitch_trackers);
         self.generators.clone_from(&snapshot.generators);
         self.ramps.assign(&snapshot.ramps);
         self.filter_states.assign(&snapshot.filter_states);
@@ -3165,6 +3463,12 @@ impl EffectRuntime {
         self.captured_buffers.clone_from(&snapshot.captured_buffers);
         self.loopers.clone_from(&snapshot.loopers);
         self.spectral_freezes.clone_from(&snapshot.spectral_freezes);
+        self.spectral_blurs.clone_from(&snapshot.spectral_blurs);
+        self.spectral_delays.clone_from(&snapshot.spectral_delays);
+        self.spectral_morphs.clone_from(&snapshot.spectral_morphs);
+        self.click_reducers.clone_from(&snapshot.click_reducers);
+        self.spectral_denoisers
+            .clone_from(&snapshot.spectral_denoisers);
         self.phasers.clone_from(&snapshot.phasers);
         self.highpasses.clone_from(&snapshot.highpasses);
         self.resonants.clone_from(&snapshot.resonants);
@@ -3196,7 +3500,8 @@ fn intrinsic_latency(kind: u8, parameters: numpy::ndarray::ArrayView1<'_, f64>) 
     match kind {
         4 => 48,
         26 => ufor::effects::frequency_shifter::LATENCY,
-        29 => SPECTRAL_FREEZE_WINDOW_FRAMES,
+        29 | 40..=42 | 44 => SPECTRAL_FREEZE_WINDOW_FRAMES,
+        43 => 1,
         19 => parameters[0] as usize,
         22 => parameters[4] as usize,
         _ => 0,

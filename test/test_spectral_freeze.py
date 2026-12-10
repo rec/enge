@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
@@ -8,7 +9,7 @@ from ufor import audio_effects
 from enge import effects
 
 
-def spectral_graph() -> effects.PreparedEffects:
+def spectral_graph(octave_up: bool = False) -> effects.PreparedEffects:
     return effects.prepare(
         effects.serial_graph(
             audio_effects.AttachmentScope.master,
@@ -17,7 +18,7 @@ def spectral_graph() -> effects.PreparedEffects:
                 channels=["left", "right"],
                 source=audio_effects.MainStream(),
             ),
-            [audio_effects.SpectralFreeze(name="spectrum")],
+            [audio_effects.SpectralFreeze(name="spectrum", octave_up=octave_up)],
             48000,
         ),
         48000,
@@ -54,14 +55,17 @@ def test_spectral_freeze_reconstructs_unfrozen_input_at_declared_latency(
     np.testing.assert_array_equal(actual, replay)
 
 
+@pytest.mark.parametrize("octave_up", [False, True], ids=["captured", "shimmer"])
 def test_spectral_freeze_holds_the_capture_through_input_end_and_replays(
-    tmp_path: Path,
+    tmp_path: Path, octave_up: bool
 ) -> None:
-    prepared = spectral_graph()
+    prepared = spectral_graph(octave_up)
     frames = np.arange(48000)
     angle = 2 * np.pi * frames / 48000
     signal = np.where(frames < 13000, np.sin(750 * angle), np.sin(1500 * angle))
     source = np.column_stack([0.24 * signal, 0.12 * signal])
+    if octave_up:
+        source[:, 1] = 0.12 * np.sin(16875 * angle)
     source[25003:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.FreezeAction(
@@ -78,8 +82,15 @@ def test_spectral_freeze_holds_the_capture_through_input_end_and_replays(
     held = expected[28000:32000, 0]
     old_tone = abs(np.vdot(np.exp(750j * angle[28000:32000]), held))
     new_tone = abs(np.vdot(np.exp(1500j * angle[28000:32000]), held))
-    assert old_tone > 100
-    assert old_tone > 50 * new_tone
+    expected_tone, other_tone = (
+        (new_tone, old_tone) if octave_up else (old_tone, new_tone)
+    )
+    assert expected_tone > 100
+    assert expected_tone > 50 * other_tone
+    if octave_up:
+        window = slice(4096, 7500)
+        np.testing.assert_allclose(expected[window], source[3072:6476], atol=1e-12)
+        assert np.max(np.abs(expected[28000:32000, 1])) < 0.001
     assert not np.any(expected[36000:])
     for origin in ("numpy", "native"):
         destination = "native" if origin == "numpy" else "numpy"

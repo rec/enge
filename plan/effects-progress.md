@@ -47,12 +47,10 @@ alignment. Graph-local audio assets/timebases reuse uFor types. Effect preparati
 accepts caller-decoded arrays by asset ID, validates dimensions and matching
 sample rates, copies audio immutably and fingerprints it for snapshots.
 
-## Remaining catalogue families
+## Catalogue families
 
 Repeated entries in the catalogue refer to the same implementation. Each row
-remains open until its named variants have implementations or explicit presets,
-contracts and relevant verification. Existing partial foundations are recorded
-without treating them as complete families.
+records the selected profile, reusable compositions and their verification.
 
 | ID | Family / named variants | State or dependency |
 | --- | --- | --- |
@@ -81,19 +79,19 @@ without treating them as complete families.
 | T3 | Reverse, scrub, stutter | Complete selected triggered CapturedBuffer modes with continuous recording, two prepared captured regions, fixed 64-frame transitions, shortened overlap-repeat period, literal scrub position and latency-aligned bounded command FIFO. Shared contract `d9a0a5c`, required enveLFO metadata pin `0ac7b57`; uFor passes 2,092 tests. Twenty-three new cases and the full 3,570-test enge suite pass, with 29 optional skips, covering traversal, replay, pending commands, capacity errors, maximum two-second capture and audio-end isolation from follower controls. Zero detached DSP heap operations in 24,703 successful and 68 failed calls. All twelve ordinary timing runs have zero misses, including the maximum window at every buffer size. See [the profile](../doc/captured-buffer.md). |
 | T4 | Looper | Prepared frame-timed record, play and stop in both render backends and native live. The focused allocation audit covers exact period, recording capacity, aligned commands, bypass and replay. See [looper](../doc/looper.md). |
 | F1 | Spectral freeze | Verified fixed-hop capture and release, latency-compensated reconstruction and bypass, portable checkpoint exchange and native live replay. The full callback audit passed 3,923 tests with 29 optional skips. See [spectral freeze](../doc/spectral-freeze.md). |
-| F2 | Spectral blur | Pending FFT framing and bounded time/frequency smoothing. |
+| F2 | Spectral blur | Verified bounded causal time and frequency smoothing on the shared transform, with a transparent zero-smoothing setting and checkpoint replay. See [spectral blur](../doc/spectral-blur.md). |
 | F3 | Vocoder / cross-synthesis | Verified the matched bandpass carrier/modulator profile with per-band amplitude followers, independent input endings and native replay. See [follower effects](../doc/follower-effects.md). |
 | F4 | Graphic, parametric and shelving EQ | Ordered named RBJ bands share sampler coefficient definitions and reuse filter state across NumPy, native offline and native live. The focused callback audit passed 93 tests, including the static sampler buses and sampler ramp regressions. See [equalizer and tilt](../doc/equalizer-effects.md). |
 | F5 | Tilt EQ / tone control | Complementary shelves preserve steady-state pivot gain. Paired gain automation, input-end decay and checkpoint replay are verified. See [equalizer and tilt](../doc/equalizer-effects.md). |
 | F6 | Comb, notch bank, tuned resonator bank | Verified a feed-forward comb, serial notches and a parallel bank with independent tuning, damping and decay. The final audible fixed tap now survives input end. See [filter banks](../doc/filter-bank-effects.md). |
 | F7 | Formant / vowel filter | Verified two named three-band vowel recipes against their parallel bandpass transfer, including input end and cross-backend checkpoints. See [filter banks](../doc/filter-bank-effects.md). |
 | F8 | Auto-wah / envelope filter | Follower-to-cutoff composition works with a self or host sidechain. The bandpass profile has an analytical cutoff regression, cross-backend offline restore and exact native live replay. See [follower effects](../doc/follower-effects.md). |
-| F9 | Dynamic notch / spectral suppression | Pending detector-driven filtering/masking. |
-| M1 | Ring / cross modulation and generated-carrier amplitude modulation | Multiply exists; generated carrier/DC-removal/depth profiles pending. |
-| M2 | Auto-pan / spatial LFO | Verified the prepared mono-to-stereo equal-power pan with shared oscillator and snapshot replay. See [prepared motion profiles](../doc/vibrato-tremolo.md). |
+| F9 | Dynamic notch / spectral suppression | Verified a sidechain follower sweeping a notch and the band-focused DynamicEQ suppression profile. See [follower effects](../doc/follower-effects.md) and [dynamic EQ](../doc/dynamic-eq.md). |
+| M1 | Ring / cross modulation and generated-carrier amplitude modulation | Verified external carrier/modulator multiplication, optional modulator DC removal, and a generated bipolar carrier. The existing tremolo profile supplies unipolar amplitude modulation. See [ring modulation](../doc/ring-modulation.md). |
+| M2 | Auto-pan / spatial LFO | Verified the prepared mono-to-stereo equal-power pan with shared oscillator and the native and NumPy stereo auto-pan processor. See [prepared motion profiles](../doc/vibrato-tremolo.md). |
 | M3 | Step sequencer, rhythmic/trance gate | Verified repeating beat-time gain steps, exact host tempo-change boundaries and live replay. See [prepared motion profiles](../doc/vibrato-tremolo.md). |
-| M4 | Sidechain pump, audio-triggered and event-triggered | Pending follower/event-to-envelope integration; forms remain explicit. |
-| M5 | Sample-and-hold modulation | Shared enveLFO execution exists; audio/control capture profile pending. |
+| M4 | Sidechain pump, audio-triggered and event-triggered | Verified audio-keyed release and same-frame event-triggered gain dips with ordered recovery ramps. See [sidechain pump](../doc/sidechain-pump.md). |
+| M5 | Sample-and-hold modulation | Verified shared enveLFO capture of host controls and frame-timed capture of audio follower levels. Replay covers an action still passing through upstream alignment and a held level after detector input end. See [effect control hold](../doc/effect-control-hold.md). |
 | M6 | Follower-controlled gain/filter/delay/drive | Verified declared follower routes for gain, filter cutoff, moving delay and shaper drive, including detector ending and live snapshot replay. See [follower effects](../doc/follower-effects.md). |
 | S1 | Stereo panner, width, rotation, binaural balance | Verified static equal-power mono pan, stereo width, orthogonal rotation and attenuation-only balance. See [utility effects](../doc/utility-effects.md). |
 | S2 | Surround up/down-mix | Verified explicit stereo/5.1/7.1 matrices in NumPy, native offline and native live, with headroom, input end and live snapshot coverage. See [utility effects](../doc/utility-effects.md). |
@@ -101,18 +99,30 @@ without treating them as complete families.
 | S4 | Binaural / HRTF | Verified caller-supplied directional left/right responses and host-controlled interpolation between two prepared directions, with aligned tails and snapshot replay. See [convolution effects](../doc/convolution-effects.md). |
 | S5 | Doppler / distance | Verified a host-supplied receding trajectory via fractional delay, distance gain and a lowpass cutoff ramp. See [delay effects](../doc/delay-effects.md). |
 | S6 | Early reflections | Verified a sparse no-feedback multitap profile with per-reflection arrival, gain and placement, including the tail after input end and native replay. See [delay effects](../doc/delay-effects.md). |
-| R1 | Noise gate, hum/DC remover, click reducer, denoiser | Pending explicit conservative repair profiles; share U1/U6 where applicable. |
-| R2 | Vinyl, tape, radio, telephone, speaker simulation | Pending declared compositions/presets, adding state only where required. |
-| R3 | Glitch, buffer repeat, dropout, slice rearrangement | Pending bounded capture and deterministic scheduling. |
+| R1 | Noise gate, hum/DC remover, click reducer, denoiser | Verified a linked peak gate, mains notch and DC-blocking composition, isolated-click repair with one frame of lookahead, and bounded spectral noise subtraction. See [restoration effects](../doc/restoration-effects.md). |
+| R2 | Vinyl, tape, radio, telephone, speaker simulation | Verified filter, coloration, surface-noise and caller-supplied impulse response profiles. See [medium effects](../doc/medium-effects.md). |
+| R3 | Glitch, buffer repeat, dropout, slice rearrangement | Verified deterministic scrub, captured-buffer repeat and dropout without moving the read head. See [glitch effects](../doc/glitch-effects.md). |
 | R4 | Granular / particle delay | Verified the jittered delay-history profile and preserved the final sample of each draining grain in both runtimes. See [delay effects](../doc/delay-effects.md). |
-| R5 | Amplitude, pitch, shimmer and resonator freeze | Pending distinct capture/retention/release profiles. |
-| A1 | Spectral morph | Pending F3/FFT infrastructure and morph contract. |
+| R5 | Amplitude, pitch, shimmer and resonator freeze | Verified held amplitude and pitch controls, octave-up spectral shimmer, and capture of tuned resonator output. See [freeze variants](../doc/freeze-variants.md). |
+| A1 | Spectral morph | Verified carrier-phase magnitude morphing, independent input endings, warm bypass and cross-backend checkpoints. See [spectral morph](../doc/spectral-morph.md). |
 | A2 | Keyed reverb / ducked delay | The keyed compressor runs on the wet send before the dry/wet mixer. Both profiles have analytical wet-gain and input-end regressions across NumPy, native offline and native live, with live snapshot replay. See [compressor effects](../doc/compressor-effects.md). |
-| A3 | Audio-driven filter / pitch tracker | Pending analysis outputs, confidence and fallback policy; no implied MIDI extraction. |
-| A4 | Correlation, stereo linking, phase scope | Pending bounded analysis/metering outputs. |
-| F10 | Spectral delay | Pending bounded per-band/bin histories and phase reconstruction. |
+| A3 | Audio-driven filter / pitch tracker | Verified mono pitch tracking as an effect modulation source, with bounded analysis, confidence-based fallback, pitch hold and live replay. See [pitch tracking](../doc/pitch-tracker.md) and [follower-driven filters](../doc/follower-effects.md). |
+| A4 | Correlation, stereo linking, phase scope | Verified bounded post-block stereo correlation, linked-peak metering and phase-scope points over audio supplied by the host. See [stereo analysis](../doc/stereo-analysis.md). |
+| F10 | Spectral delay | Verified bounded per-band complex history, zero-hop passthrough, stable feedback, phase reconstruction, finite retirement and snapshot restore. See [spectral delay](../doc/spectral-delay.md). |
 
 ## Completion evidence
+
+The portable catalogue contract is in uFor `64cd968`. Its Python suite
+passed 2,504 tests with one platform skip, and 25 focused Rust tests passed.
+Enge's final integration suite passed 89 tests, including the stereo auto-pan,
+sampler-effect-bus and oversampled dynamics regressions. The detached callback
+audit recorded zero heap operations in 6,876 successful and eight failed
+callbacks.
+The full enge callback-audited run on the stereo auto-pan base passed
+3,966 tests with 29 optional Rubber Band skips. The ordinary synthetic
+spectral timing runs are recorded
+with the [blur](../doc/spectral-blur.md) and [delay](../doc/spectral-delay.md)
+profiles.
 
 The pre-effect performance gate fixes shared captured Patch cloning, reset and
 commands (`enveLFO 0c027e2`), measures native calls separately from detached DSP,

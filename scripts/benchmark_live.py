@@ -58,6 +58,8 @@ class Settings(BaseModel):
     capture_window_seconds: Annotated[
         PositiveSeconds, tyro.conf.arg(constructor=str)
     ] = Field(default=0.25, le=2)
+    spectral_blur: bool = False
+    spectral_delay: bool = False
     phaser: bool = False
     highpass: bool = False
     equalizer: bool = False
@@ -242,6 +244,24 @@ def main(settings: Settings) -> None:
                 name="capture",
                 mode=settings.capture,
                 window_seconds=settings.capture_window_seconds,
+            )
+        )
+    if settings.spectral_blur:
+        processors.append(
+            audio_effects.SpectralBlur(
+                name="blur", time_hops=8, frequency_radius_bins=8
+            )
+        )
+    if settings.spectral_delay:
+        processors.append(
+            audio_effects.SpectralDelay(
+                name="spectral-echo",
+                bands=[
+                    audio_effects.SpectralDelayBand(
+                        upper_bin=b, delay_hops=64, feedback=0.95
+                    )
+                    for b in (24, 128, 513)
+                ],
             )
         )
     if settings.nonlinear == "octave":
@@ -778,6 +798,8 @@ def main(settings: Settings) -> None:
         f" motion={settings.motion}"
         f" capture={settings.capture}"
         f" capture_window_seconds={settings.capture_window_seconds}"
+        f" spectral_blur={settings.spectral_blur}"
+        f" spectral_delay={settings.spectral_delay}"
         f" bitcrusher={settings.bitcrusher}"
         f" phaser={settings.phaser}"
         f" highpass={settings.highpass}"

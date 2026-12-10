@@ -1,23 +1,18 @@
 """NumPy reference for causal, fixed-hop spectral freeze."""
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict
 from ufor.audio_effects import SPECTRAL_FREEZE_HOP_FRAMES, SPECTRAL_FREEZE_WINDOW_FRAMES
 
+from . import spectral_transform
 
-class SpectralFreezeState(BaseModel):
-    history: list[list[float]]
-    overlap: list[list[float]]
+
+class SpectralFreezeState(spectral_transform.SpectralTransformState):
     previous_phase: list[list[float]]
     previous_magnitude: list[list[float]]
     held_phase: list[list[float]]
     held_magnitude: list[list[float]]
     phase_step: list[list[float]]
     frozen: bool = False
-    end_frame: int | None = None
-    tail_until: int = 0
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 def initial_state(channels: int) -> SpectralFreezeState:
@@ -66,19 +61,14 @@ def process(
     frame: int,
     freeze: bool,
     ended: bool,
+    octave_up: bool,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     size = SPECTRAL_FREEZE_WINDOW_FRAMES
-    index = frame % size
-    dry = np.asarray(state.history[index])
-    wet = np.asarray(state.overlap[index])
-    state.history[index] = source.tolist()
-    state.overlap[index] = [0.0] * len(source)
-    if ended and state.end_frame is None:
-        state.end_frame = frame
+    dry, wet = spectral_transform.push_frame(state, source, frame, ended)
     next_frame = frame + 1
-    has_input = state.end_frame is None or state.end_frame > max(0, next_frame - size)
+    has_input = spectral_transform.overlaps_input(state.end_frame, next_frame, size)
     if next_frame % SPECTRAL_FREEZE_HOP_FRAMES == 0:
-        _synthesize(state, next_frame, has_input, freeze)
+        _synthesize(state, next_frame, has_input, freeze, octave_up)
     return (
         dry,
         wet,
@@ -87,18 +77,19 @@ def process(
 
 
 def _synthesize(
-    state: SpectralFreezeState, next_frame: int, has_input: bool, freeze: bool
+    state: SpectralFreezeState,
+    next_frame: int,
+    has_input: bool,
+    freeze: bool,
+    octave_up: bool,
 ) -> None:
-    size = SPECTRAL_FREEZE_WINDOW_FRAMES
-    begin = next_frame % size
     previous_frozen = state.frozen
     state.frozen = freeze and (has_input or previous_frozen)
     if not has_input and not state.frozen:
         return
     spectrum = None
     if has_input:
-        history = np.asarray(state.history[begin:] + state.history[:begin])
-        spectrum = np.fft.rfft(history * _WINDOW[:, None], axis=0)
+        spectrum = spectral_transform.analyze(state.history, next_frame)
         phase = np.angle(spectrum)
         magnitude = np.abs(spectrum)
         if state.frozen and not previous_frozen:
@@ -109,24 +100,25 @@ def _synthesize(
             state.held_magnitude = magnitude.tolist()
         state.previous_phase = phase.tolist()
         state.previous_magnitude = magnitude.tolist()
-    if previous_frozen and state.frozen:
-        phase = (np.asarray(state.held_phase) + np.asarray(state.phase_step)) % (
-            2 * np.pi
-        )
-        state.held_phase = phase.tolist()
-        spectrum = np.asarray(state.held_magnitude) * np.exp(1j * phase)
+    if state.frozen and (previous_frozen or octave_up):
+        phase = np.asarray(state.held_phase)
+        if previous_frozen:
+            phase = (phase + np.asarray(state.phase_step)) % (2 * np.pi)
+            state.held_phase = phase.tolist()
+        magnitude = np.asarray(state.held_magnitude)
+        if octave_up:
+            bins = phase.shape[0]
+            stop = (bins + 1) // 2
+            spectrum = np.zeros(phase.shape, dtype=np.complex128)
+            spectrum[::2] = magnitude[:stop] * np.exp(2j * phase[:stop])
+            spectrum[0] = magnitude[0] * np.cos(phase[0])
+        else:
+            spectrum = magnitude * np.exp(1j * phase)
         spectrum[[0, -1]] = spectrum[[0, -1]].real
     assert spectrum is not None
-    computed = np.fft.irfft(spectrum, n=size, axis=0) * (_WINDOW[:, None] / 2)
-    for offset, sample in enumerate(computed):
-        index = (begin + offset) % size
-        state.overlap[index] = (state.overlap[index] + sample).tolist()
-    state.tail_until = next_frame + size
+    spectral_transform.overlap_add(state, spectrum, next_frame)
 
 
-_WINDOW = np.sin(
-    np.pi * np.arange(SPECTRAL_FREEZE_WINDOW_FRAMES) / SPECTRAL_FREEZE_WINDOW_FRAMES
-)
 _BIN_STEP = (
     2
     * np.pi

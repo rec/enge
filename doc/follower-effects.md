@@ -61,6 +61,13 @@ This composition has zero intrinsic latency. When the sidechain ends, the
 filter continues processing main audio while the cutoff returns to its base.
 Ordinary filter mix and bypass controls remain available during that release.
 
+For a moving notch, use the same cutoff route with the `notch` response.
+The wet output removes the bandpass component at the current cutoff and Q.
+The sidechain regression verifies this complement as the detector opens,
+ends, and releases across an offline or native live checkpoint. For
+suppression keyed to energy around a band, use the band detector and
+maximum cut of [DynamicEQ](dynamic-eq.md).
+
 ## Delay and drive control
 
 A follower can also drive `base_delay_seconds` on a `ModulatedDelay` or

@@ -20,6 +20,7 @@ from . import (
     auto_pan,
     bitcrusher,
     captured_buffer,
+    click_reducer,
     compressor,
     convolution,
     dynamic_eq,
@@ -39,16 +40,23 @@ from . import (
     oversampled_gate,
     peak_follower_limiter,
     phaser,
+    pitch_tracker,
     rectifier,
     resonant,
     routing,
+    spectral_blur,
+    spectral_delay,
+    spectral_denoiser,
     spectral_freeze,
+    spectral_morph,
+    spectral_transform,
     synth,
     transient,
     waveshaper,
 )
 from .bitcrusher import BitcrusherState
 from .captured_buffer import CapturedBufferState
+from .click_reducer import ClickReducerState
 from .convolution import ConvolutionState
 from .dynamics import GateState
 from .effect_controls import EffectControlPlan
@@ -61,7 +69,12 @@ from .mixer import MixerState
 from .multiband import MultibandState
 from .octave import OctaveState
 from .phaser import PhaserState
+from .pitch_tracker import PitchTrackerState
+from .spectral_blur import SpectralBlurState
+from .spectral_delay import SpectralDelayState
 from .spectral_freeze import SpectralFreezeState
+from .spectral_morph import SpectralMorphState
+from .spectral_transform import SpectralTransformState
 from .synth import EngineError
 from .transient import TransientState
 from .waveshaper import WaveshaperState
@@ -164,8 +177,23 @@ class ProcessorState(BaseModel):
     filter_states: list[filters.FilterState] = Field(default_factory=list)
     granulator: GranulatorState | None = None
     captured_buffer: CapturedBufferState | None = None
+    click_reducer: ClickReducerState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     looper: LooperState | None = Field(default=None, exclude_if=lambda v: v is None)
     spectral_freeze: SpectralFreezeState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    spectral_blur: SpectralBlurState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    spectral_delay: SpectralDelayState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    spectral_denoiser: SpectralTransformState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    spectral_morph: SpectralMorphState | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
     tap_delay: TapDelayState | None = None
@@ -202,6 +230,12 @@ class ProcessorState(BaseModel):
     multiband: MultibandState | None = None
     expansion_gain: float = Field(default=1.0, ge=0, le=1)
     follower_level: float = Field(default=0.0, ge=0)
+    held_follower_level: float | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
+    pitch_tracker: PitchTrackerState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     route_delays: dict[str, ControlDelayState] = Field(default_factory=dict)
     base_delays: dict[str, ControlDelayState] = Field(default_factory=dict)
     alignment: dict[str, AlignmentState] = Field(default_factory=dict)
@@ -311,6 +345,16 @@ class PreparedEffects(BaseModel, frozen=True):
             p.name: dynamic_eq.band_definition(p)
             for p in self.definition.processors
             if isinstance(p, audio_effects.DynamicEQ)
+        }
+
+    @cached_property
+    def pitch_settings(self) -> dict[str, pitch_tracker.PitchTrackerSettings]:
+        return {
+            p.name: pitch_tracker.prepare(
+                self.sample_rate, p.minimum_hz, p.maximum_hz, p.minimum_confidence
+            )
+            for p in self.definition.processors
+            if isinstance(p, audio_effects.PitchTracker)
         }
 
     @cached_property
@@ -434,6 +478,7 @@ class OfflineEffects:
                             audio_effects.Mixer,
                             audio_effects.Crossfader,
                             audio_effects.Follower,
+                            audio_effects.PitchTracker,
                         ),
                     )
                     else [("bypass", 1.0)]
@@ -454,11 +499,19 @@ class OfflineEffects:
                     "bypass",
                 }:
                     frames += 512
-                elif isinstance(processor, audio_effects.SpectralFreeze) and name in {
-                    "mix",
-                    "bypass",
-                }:
+                elif isinstance(
+                    processor,
+                    (
+                        audio_effects.SpectralFreeze,
+                        audio_effects.SpectralBlur,
+                        audio_effects.SpectralDelay,
+                        audio_effects.SpectralDenoiser,
+                        audio_effects.SpectralMorph,
+                    ),
+                ) and name in {"mix", "bypass"}:
                     frames += audio_effects.SPECTRAL_FREEZE_WINDOW_FRAMES
+                elif isinstance(processor, audio_effects.ClickReducer):
+                    frames += 1
                 elif isinstance(processor, audio_effects.Limiter):
                     frames += audio_effects.processor_latency(
                         processor, definition.sample_rate
@@ -740,6 +793,17 @@ class OfflineEffects:
                     state, len(layouts[processor.name]), snapshot.frame
                 )
                 continue
+            if isinstance(processor, audio_effects.SpectralBlur):
+                state = snapshot.processors[processor.name].spectral_blur
+                if state is None:
+                    raise EngineError("Missing spectral blur snapshot")
+                spectral_blur.validate_state(
+                    state,
+                    len(layouts[processor.name]),
+                    snapshot.frame,
+                    processor.time_hops,
+                )
+                continue
             if isinstance(processor, audio_effects.TransientShaper):
                 state = snapshot.processors[processor.name].transient
                 if state is None:
@@ -763,6 +827,50 @@ class OfflineEffects:
                 if state is None:
                     raise EngineError("Missing octave divider snapshot")
                 octave.validate_state(state, len(layouts[processor.name]))
+                continue
+            if isinstance(processor, audio_effects.SpectralDelay):
+                state = snapshot.processors[processor.name].spectral_delay
+                if state is None:
+                    raise EngineError("Missing spectral delay snapshot")
+                spectral_delay.validate_state(
+                    state, len(layouts[processor.name]), snapshot.frame, processor.bands
+                )
+                continue
+            if isinstance(processor, audio_effects.SpectralMorph):
+                state = snapshot.processors[processor.name].spectral_morph
+                if state is None:
+                    raise EngineError("Missing spectral morph snapshot")
+                spectral_morph.validate_state(
+                    state, len(layouts[processor.name]), snapshot.frame
+                )
+                continue
+            if isinstance(processor, audio_effects.ClickReducer):
+                memory = snapshot.processors[processor.name].click_reducer
+                channels = len(layouts[processor.name])
+                if (
+                    memory is None
+                    or len(memory.previous) != channels
+                    or len(memory.center) != channels
+                ):
+                    raise EngineError("Invalid click reducer snapshot")
+                continue
+            if isinstance(processor, audio_effects.PitchTracker):
+                memory = snapshot.processors[processor.name].pitch_tracker
+                settings = self.definition.pitch_settings[processor.name]
+                if (
+                    memory is None
+                    or len(memory.history) != pitch_tracker.WINDOW
+                    or memory.samples_in_group >= settings.group
+                ):
+                    raise EngineError("Invalid pitch tracker snapshot")
+                continue
+            if isinstance(processor, audio_effects.SpectralDenoiser):
+                memory = snapshot.processors[processor.name].spectral_denoiser
+                if memory is None:
+                    raise EngineError("Missing spectral denoiser snapshot")
+                spectral_transform.validate_state(
+                    memory, len(layouts[processor.name]), snapshot.frame
+                )
                 continue
             if isinstance(processor, audio_effects.Bitcrusher):
                 state = snapshot.processors[processor.name].bitcrusher
@@ -975,12 +1083,22 @@ class OfflineEffects:
                 if release:
                     return
                 raise ValueError("Capture requires live input")
-            state = self._processors[action.processor].captured_buffer
-            assert state is not None
             processor = _processor(graph, action.processor)
+            state = self._processors[action.processor]
+            if isinstance(
+                processor, (audio_effects.Follower, audio_effects.PitchTracker)
+            ):
+                state.parameters["hold_command"] = ParameterRamp(
+                    at=action.tick,
+                    start=2.0 if release else 1.0,
+                    target=0.0,
+                    duration=1,
+                )
+                return
             assert isinstance(processor, audio_effects.CapturedBuffer)
+            assert state.captured_buffer is not None
             captured_buffer.enqueue(
-                state,
+                state.captured_buffer,
                 action.tick + self.command_delays[action.processor],
                 release,
                 processor.maximum_pending_actions,
@@ -1109,8 +1227,13 @@ class OfflineEffects:
                 processor,
                 (
                     audio_effects.CapturedBuffer,
+                    audio_effects.ClickReducer,
                     audio_effects.Looper,
                     audio_effects.SpectralFreeze,
+                    audio_effects.SpectralBlur,
+                    audio_effects.SpectralDelay,
+                    audio_effects.SpectralDenoiser,
+                    audio_effects.SpectralMorph,
                 ),
             ):
                 port_ended = {p: False for p in port_ended}
@@ -1318,19 +1441,38 @@ class OfflineEffects:
                 ports["input"],
                 ended["input"],
             )
-        if isinstance(processor, audio_effects.Follower):
-            state.follower_level = follower.process(
-                state.follower_level,
-                ports["input"],
-                self._value(processor, "attack_seconds", frame),
-                self._value(processor, "release_seconds", frame),
-                self.definition.sample_rate,
-                processor.state_floor,
-            )
-            drained = ended["input"] and state.follower_level < processor.tail_threshold
-            if drained:
-                state.follower_level = 0.0
-            return np.array([state.follower_level]), drained
+        if isinstance(processor, (audio_effects.Follower, audio_effects.PitchTracker)):
+            drained = ended["input"]
+            if isinstance(processor, audio_effects.Follower):
+                state.follower_level = follower.process(
+                    state.follower_level,
+                    ports["input"],
+                    self._value(processor, "attack_seconds", frame),
+                    self._value(processor, "release_seconds", frame),
+                    self.definition.sample_rate,
+                    processor.state_floor,
+                )
+                drained &= state.follower_level < processor.tail_threshold
+                if drained:
+                    state.follower_level = 0.0
+                level = state.follower_level
+            else:
+                assert state.pitch_tracker is not None
+                level = pitch_tracker.process(
+                    state.pitch_tracker,
+                    float(ports["input"][0]),
+                    self.definition.pitch_settings[processor.name],
+                    drained,
+                )
+            if processor.sample_and_hold:
+                match self._value(processor, "hold_command", frame):
+                    case 1.0:
+                        state.held_follower_level = level
+                    case 2.0:
+                        state.held_follower_level = None
+                if state.held_follower_level is not None:
+                    return np.array([state.held_follower_level]), drained
+            return np.array([level]), drained
         if isinstance(processor, audio_effects.ChannelMatrix):
             return routing.process(processor.coefficients, ports["input"]), ended[
                 "input"
@@ -1386,7 +1528,61 @@ class OfflineEffects:
                 self.delayed.get((processor.name, "freeze"), float(state.freeze_target))
             )
             dry, wet, drained = spectral_freeze.process(
-                state.spectral_freeze, ports["input"], frame, target, ended["input"]
+                state.spectral_freeze,
+                ports["input"],
+                frame,
+                target,
+                ended["input"],
+                processor.octave_up,
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SpectralBlur):
+            assert state.spectral_blur is not None
+            dry, wet, drained = spectral_blur.process(
+                state.spectral_blur,
+                ports["input"],
+                frame,
+                processor.frequency_radius_bins,
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SpectralDelay):
+            assert state.spectral_delay is not None
+            dry, wet, drained = spectral_delay.process(
+                state.spectral_delay,
+                ports["input"],
+                frame,
+                processor.bands,
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SpectralMorph):
+            assert state.spectral_morph is not None
+            dry, wet, drained = spectral_morph.process(
+                state.spectral_morph,
+                ports["carrier"],
+                ports["modulator"],
+                frame,
+                self._value(processor, "morph", frame),
+                ended["carrier"],
+                ended["modulator"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.ClickReducer):
+            assert state.click_reducer is not None
+            dry, wet, drained = click_reducer.process(
+                state.click_reducer, ports["input"], processor.threshold, ended["input"]
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
+        if isinstance(processor, audio_effects.SpectralDenoiser):
+            assert state.spectral_denoiser is not None
+            dry, wet, drained = spectral_denoiser.process(
+                state.spectral_denoiser,
+                ports["input"],
+                frame,
+                processor.noise_magnitude,
+                processor.minimum_gain,
+                ended["input"],
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, (audio_effects.Gate, audio_effects.Expander)):
@@ -1984,8 +2180,6 @@ def prepare(
     authored = definition
     native_graph = _native.PreparedEffectGraph(authored.model_dump_json())
     definition = synth.expand_patch_outputs(authored)
-    if any(isinstance(p, audio_effects.PitchTracker) for p in definition.processors):
-        raise EngineError("Pitch trackers require an enge analysis renderer")
     order, layouts, channels, latencies = native_graph.topology(sample_rate)
     if tempo_map is None and any(
         g.clock == "beats" for g in definition.envelfos.values()
@@ -2105,6 +2299,7 @@ def prepare(
     _ = prepared.oversampled_compressor_settings
     _ = prepared.lofi_settings
     _ = prepared.multiband_coefficients
+    _ = prepared.pitch_settings
     return prepared
 
 
@@ -2139,7 +2334,7 @@ def native_live_graph(
     connections = {(c.processor, c.port): c.source for c in graph.connections}
     widths = [
         3 + 3 * len(p.bands)
-        if isinstance(p, audio_effects.Equalizer)
+        if isinstance(p, (audio_effects.Equalizer, audio_effects.SpectralDelay))
         else 10
         if isinstance(p, audio_effects.DynamicEQ)
         else 25
@@ -2152,8 +2347,10 @@ def native_live_graph(
         if isinstance(p, audio_effects.ResonantDelay)
         else 6
         if isinstance(p, audio_effects.Expander)
-        else 5
+        else (7 if p.sample_and_hold else 5)
         if isinstance(p, audio_effects.Follower)
+        else 7
+        if isinstance(p, audio_effects.PitchTracker)
         else 3 + 3 * len(p.inputs)
         if isinstance(p, audio_effects.Mixer)
         else 4
@@ -2194,6 +2391,7 @@ def native_live_graph(
                 audio_effects.Highpass,
                 audio_effects.Bitcrusher,
                 audio_effects.Lofi,
+                audio_effects.SpectralDenoiser,
                 audio_effects.TransientShaper,
             ),
         )
@@ -2204,6 +2402,7 @@ def native_live_graph(
                 audio_effects.Limiter,
                 audio_effects.Looper,
                 audio_effects.PeakFollowerLimiter,
+                audio_effects.SpectralBlur,
             ),
         )
         else 3
@@ -2216,7 +2415,7 @@ def native_live_graph(
         else ["first", "second"]
         if isinstance(p, audio_effects.Crossfader)
         else ["carrier", "modulator"]
-        if isinstance(p, audio_effects.Multiply)
+        if isinstance(p, (audio_effects.Multiply, audio_effects.SpectralMorph))
         else ["input", "detector"]
         if isinstance(
             p, (audio_effects.Compressor, audio_effects.Gate, audio_effects.Expander)
@@ -2360,6 +2559,16 @@ def native_live_graph(
                 processor.release_seconds,
                 processor.state_floor,
             ]
+            if processor.sample_and_hold:
+                parameters[node, 6] = 1.0
+        elif isinstance(processor, audio_effects.PitchTracker):
+            kinds.append(45)
+            parameters[node, [0, 3, 4, 6]] = [
+                processor.minimum_hz,
+                processor.maximum_hz,
+                processor.minimum_confidence,
+                float(processor.sample_and_hold),
+            ]
         elif isinstance(processor, audio_effects.Mixer):
             kinds.append(12)
             parameters[node, 0] = processor.switch_fade_frames
@@ -2404,6 +2613,35 @@ def native_live_graph(
             ]
         elif isinstance(processor, audio_effects.SpectralFreeze):
             kinds.append(29)
+            parameters[node, 8] = float(processor.octave_up)
+        elif isinstance(processor, audio_effects.SpectralBlur):
+            kinds.append(40)
+            parameters[node, [3, 4]] = [
+                processor.time_hops,
+                processor.frequency_radius_bins,
+            ]
+        elif isinstance(processor, audio_effects.SpectralMorph):
+            kinds.append(42)
+            parameters[node, 0] = processor.morph
+        elif isinstance(processor, audio_effects.ClickReducer):
+            kinds.append(43)
+            parameters[node, 0] = processor.threshold
+        elif isinstance(processor, audio_effects.SpectralDenoiser):
+            kinds.append(44)
+            parameters[node, [0, 3]] = [
+                processor.noise_magnitude,
+                processor.minimum_gain,
+            ]
+        elif isinstance(processor, audio_effects.SpectralDelay):
+            kinds.append(41)
+            parameters[node, 0] = len(processor.bands)
+            for index, band in enumerate(processor.bands):
+                start = 3 + 3 * index
+                parameters[node, start : start + 3] = [
+                    band.upper_bin,
+                    band.delay_hops,
+                    band.feedback,
+                ]
         elif isinstance(processor, audio_effects.FrequencyShifter):
             kinds.append(26)
             parameters[node, 0] = processor.shift_hz
@@ -2800,6 +3038,11 @@ def _initial_state(
             attack_seconds=processor.attack_seconds,
             release_seconds=processor.release_seconds,
         )
+        if processor.sample_and_hold:
+            values["hold_command"] = 0.0
+    elif isinstance(processor, audio_effects.PitchTracker):
+        if processor.sample_and_hold:
+            values["hold_command"] = 0.0
     elif isinstance(processor, audio_effects.Mixer):
         values.update(
             {
@@ -2874,6 +3117,8 @@ def _initial_state(
             values[f"{band.name}-frequency_hz"] = band.frequency_hz
             values[f"{band.name}-gain_db"] = band.gain_db
             values[f"{band.name}-{width_name}"] = width
+    elif isinstance(processor, audio_effects.SpectralMorph):
+        values["morph"] = processor.morph
     elif isinstance(processor, audio_effects.Granulator):
         values.update(
             duration_seconds=processor.duration_seconds,
@@ -2970,6 +3215,26 @@ def _initial_state(
         else None,
         spectral_freeze=spectral_freeze.initial_state(channels)
         if isinstance(processor, audio_effects.SpectralFreeze)
+        else None,
+        spectral_blur=spectral_blur.initial_state(channels, processor.time_hops)
+        if isinstance(processor, audio_effects.SpectralBlur)
+        else None,
+        spectral_delay=spectral_delay.initial_state(channels, processor.bands)
+        if isinstance(processor, audio_effects.SpectralDelay)
+        else None,
+        spectral_morph=spectral_morph.initial_state(channels)
+        if isinstance(processor, audio_effects.SpectralMorph)
+        else None,
+        click_reducer=ClickReducerState(
+            previous=[0.0] * channels, center=[0.0] * channels
+        )
+        if isinstance(processor, audio_effects.ClickReducer)
+        else None,
+        spectral_denoiser=spectral_transform.initial_state(channels)
+        if isinstance(processor, audio_effects.SpectralDenoiser)
+        else None,
+        pitch_tracker=PitchTrackerState()
+        if isinstance(processor, audio_effects.PitchTracker)
         else None,
         phaser=PhaserState(
             stages=[[0.0] * channels for _ in range(6)], feedback=[0.0] * channels
