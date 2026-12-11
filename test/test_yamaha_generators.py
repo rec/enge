@@ -1,3 +1,4 @@
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -17,18 +18,15 @@ from enge import yamaha_instrument
 def test_yamaha_patch_sources_follow_shared_time_and_restore(
     tmp_path: Path, kind: str, scope: str
 ) -> None:
-    raw = instrument(kind.removesuffix("-mono")).model_dump(mode="json")
+    plain, reference = shared_clock_reference(kind)
+    raw = plain.model_dump(mode="json")
     template = raw["body"]["voices"][0]
-    if kind.endswith("-mono"):
-        patch = bytearray.fromhex(template["patch"])
-        patch[63] = 1
-        template["patch"] = bytes(patch).hex()
     template["envelfos"] = {
         "gesture": {
             "kind": "patch",
             "scope": scope,
             "envelfos": {
-                "lfo": {"kind": "lfo", "rate": "40", "phase": "1/4"},
+                "lfo": {"kind": "lfo", "rate": "80", "phase": "1/4"},
                 "output": {
                     "kind": "affine",
                     "input": "lfo",
@@ -44,25 +42,15 @@ def test_yamaha_patch_sources_follow_shared_time_and_restore(
     ]
     template["modulation"] = modulation(scope)
     document = SynthInstrumentScore.model_validate(raw)
-    events = [
-        Trigger(
-            tick=t, ordinal=0, part="main", trigger_id=f"note-{t}", key=69, velocity=1
-        )
-        for t in (600, 1301)
-    ]
-    events.append(Release(tick=1601, ordinal=0, part="main", trigger_id="note-1301"))
-    plain = document.model_dump(mode="json")
-    plain["body"]["voices"][0].update(envelfos={}, bindings=[], modulation={})
-    split, stop = 1703, 4000
+    split, stop = 853, SHARED_CLOCK_END
     expected = np.zeros((48000, 2))
-    signal = 0.75 + 0.25 * np.sin(2 * np.pi * (0.25 + 40 * np.arange(stop) / 48000))
-    expected[:stop] = (
-        render(SynthInstrumentScore.model_validate(plain), events, stop)
-        * signal[:, None]
-    )
+    signal = 0.75 + 0.25 * np.sin(2 * np.pi * (0.25 + 80 * np.arange(stop) / 48000))
+    expected[:stop] = reference * signal[:, None]
     engine = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
     first = engine.advance(
-        synth_trace.prepare(document.body, events, seed=0).actions, 0, split
+        synth_trace.prepare(document.body, list(SHARED_CLOCK_EVENTS), seed=0).actions,
+        0,
+        split,
     )
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
@@ -203,12 +191,35 @@ def modulation(scope: str) -> dict[str, object]:
     }
 
 
+@cache
+def shared_clock_reference(kind: str) -> tuple[SynthInstrumentScore, np.ndarray]:
+    plain = instrument(kind.removesuffix("-mono"))
+    if kind.endswith("-mono"):
+        raw = plain.model_dump(mode="json")
+        template = raw["body"]["voices"][0]
+        patch = bytearray.fromhex(template["patch"])
+        patch[63] = 1
+        template["patch"] = bytes(patch).hex()
+        plain = SynthInstrumentScore.model_validate(raw)
+    reference = render(plain, list(SHARED_CLOCK_EVENTS), SHARED_CLOCK_END)
+    reference.setflags(write=False)
+    return plain, reference
+
+
 def render(
     document: SynthInstrumentScore, events: list[Trigger | Release], frames: int = 48000
 ) -> np.ndarray:
     return yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document)).advance(
         synth_trace.prepare(document.body, events, seed=0).actions, 0, frames
     )
+
+
+SHARED_CLOCK_END = 2000
+SHARED_CLOCK_EVENTS = (
+    Trigger(tick=300, ordinal=0, part="main", trigger_id="first", key=69, velocity=1),
+    Trigger(tick=651, ordinal=0, part="main", trigger_id="second", key=69, velocity=1),
+    Release(tick=801, ordinal=0, part="main", trigger_id="second"),
+)
 
 
 @pytest.mark.parametrize("kind", ["dx7", "tx81z", "wt11"])
