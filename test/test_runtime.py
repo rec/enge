@@ -746,7 +746,9 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
     tmp_path: Path, playback: str, named: bool, retrigger: str
 ) -> None:
     raw = lfo_score("synth", "voice").model_dump(mode="json")
-    raw["body"]["voices"][0]["envelfos"]["envelfo"] = {
+    voice = raw["body"]["voices"][0]
+    voice["envelope"]["release"][0]["duration"] = "1/40 s"
+    voice["envelfos"]["envelfo"] = {
         "kind": "stages",
         "initial_stage": "sweep",
         "stages": [
@@ -756,7 +758,7 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
                     "kind": "envelope",
                     "playback": playback,
                     "retrigger": retrigger,
-                    "segments": [{"duration": "1/4 s", "to": 1, "curve": 5}],
+                    "segments": [{"duration": "1/40 s", "to": 1, "curve": 5}],
                     "markers": [{"name": "quarter", "position": "1/4"}],
                 },
             },
@@ -765,7 +767,7 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
                 "envelfo": {
                     "kind": "envelope",
                     "initial": "current",
-                    "segments": [{"duration": "1/4 s", "to": 0, "curve": -5}],
+                    "segments": [{"duration": "1/40 s", "to": 0, "curve": -5}],
                 },
             },
         ],
@@ -778,7 +780,7 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
         ],
     }
     if named:
-        raw["body"]["voices"][0]["envelfos"]["envelfo"]["stages"][0]["envelfo"].update(
+        voice["envelfos"]["envelfo"]["stages"][0]["envelfo"].update(
             {
                 "markers": [
                     {"name": "start", "position": "1/4"},
@@ -792,7 +794,7 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
     events = [
         onset(0, pitch=0.1).model_copy(update={"controls": {}}),
         EnvelfoChange(
-            tick=13000,
+            tick=1300,
             ordinal=0,
             name="envelfo",
             part="main",
@@ -800,7 +802,7 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
             action="shift",
             offset=0.5,
         ),
-        Release(tick=19000, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=1900, ordinal=0, part="main", trigger_id="note"),
     ]
     actions = prepare_trace(document.body, events, seed=0).actions
     definition = prepare(document)
@@ -812,15 +814,13 @@ def test_staged_envelope_playback_and_release_match_persistent_native(
         actual[start:end] = renderer.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
-        if end == 9970:
+        if end == 997:
             snapshot = renderer.snapshot()
     check_audio(tmp_path / f"staged-envelope-{playback}-{named}.wav", actual, expected)
     restored = PersistentSynth(definition, voices=2)
     restored.restore(snapshot)
-    replay = restored.advance(
-        [a for a in actions if 9970 <= a.tick < 48000], 9970, 48000
-    )
-    np.testing.assert_allclose(replay, actual[9970:], atol=0)
+    replay = restored.advance([a for a in actions if 997 <= a.tick < 48000], 997, 48000)
+    np.testing.assert_allclose(replay, actual[997:], atol=0)
 
 
 @pytest.mark.parametrize(

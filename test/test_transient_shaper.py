@@ -26,14 +26,14 @@ def shaper_graph(attack: float = 6, sustain: float = -3) -> audio_effects.Effect
     )
 
 
-def stepped_audio() -> np.ndarray:
+def stepped_audio(step_down: int = 12003, step_up: int = 24007) -> np.ndarray:
     frames = np.arange(48000)
-    peak = np.where(frames < 12003, 0.25, np.where(frames < 24007, 0.0625, 0.5))
+    peak = np.where(frames < step_down, 0.25, np.where(frames < step_up, 0.0625, 0.5))
     carrier = 1 - 2 * ((frames // 137) % 2)
     return np.column_stack(
         [
-            carrier * peak * np.where(frames < 24007, 1, 0.5),
-            -carrier * peak * np.where(frames < 24007, 0.5, 1),
+            carrier * peak * np.where(frames < step_up, 1, 0.5),
+            -carrier * peak * np.where(frames < step_up, 0.5, 1),
         ]
     )
 
@@ -106,39 +106,45 @@ def test_gain_ramps_and_warm_bypass_follow_upstream_audio_and_stop(
         48000,
     )
     prepared = effects.prepare(graph, 48000)
-    frames = np.arange(48000)
-    source = stepped_audio()
-    dry = np.vstack([np.zeros((48, 2)), source[:-48]])
-    attack = 6 + 6 * np.clip((frames - 12051) / 7000, 0, 1)
-    sustain = -3 + 9 * np.clip((frames - 16055) / 6000, 0, 1)
+    bypass_at, attack_at, sustain_at, resume_at, stop_at = 1203, 2403, 3207, 3603, 7203
+    latency = 48
+    frames = np.arange(stop_at) - latency
+    source = stepped_audio(step_down=2403, step_up=4807)
+    dry = np.vstack([np.zeros((latency, 2)), source[: stop_at - latency]])
+    attack = 6 + 6 * np.clip((frames - attack_at) / 1400, 0, 1)
+    sustain = -3 + 9 * np.clip((frames - sustain_at) / 1200, 0, 1)
     wet = transient_audio(dry, attack, sustain)
-    mix = 1 - np.clip((frames - 6051) / 64, 0, 1) + np.clip((frames - 18051) / 64, 0, 1)
-    expected = (1 - mix[:, None]) * dry + mix[:, None] * wet
-    expected[36003:] = 0
+    mix = (
+        1
+        - np.clip((frames - bypass_at) / 64, 0, 1)
+        + np.clip((frames - resume_at) / 64, 0, 1)
+    )
+    expected = np.zeros_like(source)
+    expected[:stop_at] = (1 - mix[:, None]) * dry + mix[:, None] * wet
     actions: list[audio_effects.EffectAction] = [
         audio_effects.BypassAction(
-            tick=6003, ordinal=0, processor="shape", bypassed=True
+            tick=bypass_at, ordinal=0, processor="shape", bypassed=True
         ),
         audio_effects.ParameterAction(
-            tick=12003,
+            tick=attack_at,
             ordinal=0,
             processor="shape",
             parameter="attack_gain_db",
             value=12,
-            duration_frames=7000,
+            duration_frames=1400,
         ),
         audio_effects.ParameterAction(
-            tick=16007,
+            tick=sustain_at,
             ordinal=0,
             processor="shape",
             parameter="sustain_gain_db",
             value=6,
-            duration_frames=6000,
+            duration_frames=1200,
         ),
         audio_effects.BypassAction(
-            tick=18003, ordinal=0, processor="shape", bypassed=False
+            tick=resume_at, ordinal=0, processor="shape", bypassed=False
         ),
-        audio_effects.StopAction(tick=36003, ordinal=0),
+        audio_effects.StopAction(tick=stop_at, ordinal=0),
     ]
     for backend in BACKENDS:
         check_audio(
@@ -146,7 +152,9 @@ def test_gain_ramps_and_warm_bypass_follow_upstream_audio_and_stop(
             effects.process_audio(prepared, {"main": source}, actions, backend, 997),
             expected,
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=3503
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

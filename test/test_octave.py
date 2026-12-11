@@ -122,11 +122,13 @@ def test_invalid_divider_controls_silence_the_block_and_allow_restore(
 def test_divider_warm_bypass_follows_upstream_latency_and_stop_is_immediate(
     tmp_path: Path,
 ) -> None:
+    bypass_at, resume_at, stop_at = 1803, 3971, 6603
+    latency = 48
     frames = np.arange(48000)
     source = np.column_stack([0.5 * (1 - 2 * ((frames // h) % 2)) for h in (150, 100)])
-    dry = np.vstack([np.zeros((48, 2)), source[:-48]])
-    clock = np.maximum(frames - 48, 0)
-    level = np.where(frames < 48, 0, 0.5 * (1 - np.exp(-(clock + 1) / 48)))
+    dry = np.vstack([np.zeros((latency, 2)), source[:-latency]])
+    clock = np.maximum(frames - latency, 0)
+    level = np.where(frames < latency, 0, 0.5 * (1 - np.exp(-(clock + 1) / 48)))
     wet = np.column_stack(
         [
             np.where(
@@ -136,10 +138,12 @@ def test_divider_warm_bypass_follows_upstream_latency_and_stop_is_immediate(
         ]
     )
     mix = (
-        1 - np.clip((frames - 12051) / 64, 0, 1) + np.clip((frames - 24051) / 64, 0, 1)
+        1
+        - np.clip((clock - bypass_at) / 64, 0, 1)
+        + np.clip((clock - resume_at) / 64, 0, 1)
     )
     expected = (1 - mix[:, None]) * dry + mix[:, None] * wet
-    expected[36003:] = 0
+    expected[stop_at:] = 0
     graph = effects.serial_graph(
         audio_effects.AttachmentScope.master,
         graph_input(),
@@ -152,12 +156,12 @@ def test_divider_warm_bypass_follows_upstream_latency_and_stop_is_immediate(
     prepared = effects.prepare(graph, 48000)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.BypassAction(
-            tick=12003, ordinal=0, processor="octave", bypassed=True
+            tick=bypass_at, ordinal=0, processor="octave", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=24003, ordinal=0, processor="octave", bypassed=False
+            tick=resume_at, ordinal=0, processor="octave", bypassed=False
         ),
-        audio_effects.StopAction(tick=36003, ordinal=0),
+        audio_effects.StopAction(tick=stop_at, ordinal=0),
     ]
     for backend in BACKENDS:
         check_audio(
@@ -165,7 +169,9 @@ def test_divider_warm_bypass_follows_upstream_latency_and_stop_is_immediate(
             effects.process_audio(prepared, {"main": source}, actions, backend, 997),
             expected,
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=3203
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)
