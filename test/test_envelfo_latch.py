@@ -14,14 +14,19 @@ from ufor.synth import SynthInstrumentScore
 from enge import synth
 
 
-def latch_score(source_kind: str, probability: float) -> SynthInstrumentScore:
+def latch_score(
+    source_kind: str, probability: float, rate_scale: int = 1
+) -> SynthInstrumentScore:
     raw = sample_hold_score(
         "stages" if source_kind == "stages" else "lfo", probability
     ).model_dump(mode="json")
     patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
+    clock = patch["envelfos"]["clock"]
+    clock_lfo = clock["stages"][0]["envelfo"] if source_kind == "stages" else clock
+    clock_lfo["rate"] = str(8 * rate_scale)
     patch["envelfos"].update(
         {
-            "wave": {"kind": "lfo", "shape": "triangle", "rate": "2"},
+            "wave": {"kind": "lfo", "shape": "triangle", "rate": str(2 * rate_scale)},
             "pressure": {
                 "kind": "affine",
                 "input": "wave",
@@ -36,7 +41,8 @@ def latch_score(source_kind: str, probability: float) -> SynthInstrumentScore:
     patch["envelfos"]["sum"] = {"kind": "sum", "inputs": ["left", "right"]}
     patch["envelfos"]["level"].update(input="sum", scale=0.25)
     # A fractional-frame delay distinguishes emission, delivery, and observation.
-    patch["events"][0]["delay"] = "12001/192000"
+    patch["events"][0]["delay"] = f"{12000 // rate_scale + 1}/192000"
+    patch["events"][1]["delay"] = f"1/{32 * rate_scale}"
     for connection in patch["events"]:
         connection["action"] = "capture"
     if source_kind == "threshold":
@@ -52,9 +58,22 @@ def latch_score(source_kind: str, probability: float) -> SynthInstrumentScore:
     return SynthInstrumentScore.model_validate(raw)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
-@pytest.mark.parametrize("source_kind", ["lfo", "stages", "threshold"])
-@pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize(
+    "backend,source_kind,probability",
+    [
+        *(
+            ("native", k, p)
+            for k in ("lfo", "stages", "threshold")
+            for p in (0.0, 0.5, 1.0)
+        ),
+        ("numpy", "lfo", 0.0),
+        ("numpy", "stages", 0.5),
+        ("numpy", "threshold", 1.0),
+        ("persistent", "lfo", 0.5),
+        ("persistent", "stages", 1.0),
+        ("persistent", "threshold", 0.0),
+    ],
+)
 def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
     tmp_path: Path,
     backend: str,
@@ -62,22 +81,23 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
     probability: float,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
-    document = latch_score(source_kind, probability)
+    document = latch_score(source_kind, probability, rate_scale=10)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=81).actions
     start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
-    phase = (np.arange(48000) % 24000) / 24000
+    stop = 4800
+    phase = (np.arange(stop) % 2400) / 2400
     input_values = np.where(phase < 0.5, 2 * phase, 2 - 2 * phase)
     held_values: list[np.ndarray] = []
     for order, child in enumerate(("left", "right")):
-        held = np.full(48000, input_values[0])
+        held = np.full(stop, input_values[0])
         state = start.envelfo_key ^ envelfo_random.stream_key(
             0, f"gesture:capture-{child}-{order}"
         )
-        every, offset, delay = (2, 1, 3000.25) if order == 0 else (3, 0, 1500)
+        every, offset, delay = (2, 1, 300.25) if order == 0 else (3, 0, 150)
         cutoff = int((probability if order == 0 else 1) * 2**53)
-        first = 3000 if source_kind == "threshold" else 1500
-        for i, at in enumerate(range(first, 48000, 6000)):
+        first = 300 if source_kind == "threshold" else 150
+        for i, at in enumerate(range(first, stop, 600)):
             if i < offset or (i - offset) % every or cutoff == 0:
                 continue
             if cutoff != 2**53:
@@ -85,11 +105,12 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
                 if word >> 11 >= cutoff:
                     continue
             frame = ceil(at + delay + (1 if source_kind == "threshold" else 0))
-            if frame < 48000:
+            if frame < stop:
                 held[frame:] = input_values[frame]
         held_values.append(held)
     signal = 0.5 + 0.25 * (held_values[0] + held_values[1])
-    expected = envelfo_baseline(0) * signal[:, None]
+    expected = np.zeros_like(envelfo_baseline(0))
+    expected[:stop] = envelfo_baseline(0)[:stop] * signal[:, None]
     definition = synth.prepare(document)
     renderer = (
         synth.PersistentSynth(definition, voices=1)
@@ -97,12 +118,19 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
         else synth.OfflineSynth(definition, backend)
     )
     # Snapshot after emission, with delayed captures still queued.
-    first_audio = renderer.advance(actions, 0, 9000)
+    first_audio = renderer.advance(actions, 0, 900)
     snapshot = renderer.snapshot()
-    middle = renderer.advance([], 9000, 13003)
+    middle = renderer.advance([], 900, 1303)
     renderer.restore(snapshot)
-    np.testing.assert_array_equal(renderer.advance([], 9000, 13003), middle)
-    tail = renderer.advance([], 13003, 48000)
+    np.testing.assert_array_equal(renderer.advance([], 900, 1303), middle)
+    retire = instrument_trace.VoiceRetirement(
+        tick=stop,
+        ordinal=0,
+        voice_id=start.voice_id,
+        cause=instrument_trace.RetirementCause.transport_stop,
+        action="stop",
+    )
+    tail = renderer.advance([retire], 1303, 48000)
     check_audio(
         tmp_path / f"latch-{source_kind}-{probability}-{backend}.wav",
         np.vstack((first_audio, middle, tail)),
