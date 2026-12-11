@@ -330,9 +330,9 @@ class TX81ZRenderer:
         self.frequencies = np.array(frequencies)
         self.detune_offsets = np.array(detune_offsets)
         self.ratio_operators = [not a.fixed_frequency for _, a in self._patch_operators]
-        self.levels = np.array(
+        self._output_attenuation = np.array(
             [
-                tx81z_output_gain(o, algorithm, sounding_note, velocity)
+                _tx81z_output_attenuation(o, algorithm, sounding_note, velocity)
                 for o, _ in self._patch_operators
             ]
         )
@@ -488,11 +488,9 @@ class TX81ZRenderer:
                     frequencies[:, i] = (
                         frequencies[:, i] - detune_offsets[:, i]
                     ) * tuning + detune_offsets[:, i]
-        levels = self.levels
+        output_attenuation = self._output_attenuation
         if bias is not None:
-            levels = np.maximum(
-                2 ** (-127 / 8), self.levels * 2 ** (-bias.astype(float) / 8)
-            )
+            output_attenuation = np.minimum(127, output_attenuation + bias)
         if amount := self._globals["foot_volume"]:
             cc = (
                 np.zeros(frames, dtype=np.int64)
@@ -504,23 +502,25 @@ class TX81ZRenderer:
             attenuation_tl = (
                 np.asarray(_TX_VOLUME_ATTENUATION)[volume, None] * self._carrier_mask
             )
-            levels = np.maximum(
-                2 ** (-127 / 8), levels * 2 ** (-attenuation_tl.astype(float) / 8)
-            )
-        gains = 2 ** (-attenuation / 64) * (
-            levels[owners] if levels.ndim == 2 else levels
+            output_attenuation = np.minimum(127, output_attenuation + attenuation_tl)
+        # VCED total level uses eighths of an octave; the core uses sixty-fourths.
+        attenuation += 8 * (
+            output_attenuation[owners]
+            if output_attenuation.ndim == 2
+            else output_attenuation
         )
-        gains[quiet] = 0
+        attenuation[quiet] = 4096
         steps = np.rint(
             np.remainder(frequencies / (self.envelopes.clock_hz / 64), 1) * 2**20
         ).astype(np.int64)
-        output, self.operators = tx81z_operator_ticks(
+        output, self.operators = _tx81z_operator_rows(
             self._algorithm,
             self.waveforms,
             self.operators,
             steps,
-            gains,
+            attenuation,
             self._feedback_level,
+            native=True,
         )
         observed = np.concatenate([[[self.held_output]], output])[ends]
         if ticks:
@@ -557,7 +557,7 @@ class TX81ZRenderer:
         self.portamento = target.portamento
         self.frequencies = target.frequencies
         self.detune_offsets = target.detune_offsets
-        self.levels = target.levels
+        self._output_attenuation = target._output_attenuation
         for current, prepared in zip(
             self.envelopes.envelopes, target.envelopes.envelopes, strict=True
         ):
@@ -1288,6 +1288,12 @@ def tx81z_output_gain(
     provisional ROM-table extension. Envelope attenuation is separate; the
     renderer adds breath EG bias before TL saturation.
     """
+    return 2 ** (-_tx81z_output_attenuation(operator, algorithm, note, velocity) / 8)
+
+
+def _tx81z_output_attenuation(
+    operator: tx81z.TX81ZOperator, algorithm: int, note: int, velocity: int
+) -> int:
     if not 1 <= algorithm <= 8 or not 0 <= note <= 127 or not 0 <= velocity <= 127:
         raise EngineError("Invalid TX81Z algorithm, key or note-on velocity")
     scaling_note = note if note <= 108 else 97 + (note - 109) % 12
@@ -1299,7 +1305,7 @@ def tx81z_output_gain(
     _, _, carriers, _ = _tx81z_algorithm(algorithm)
     if operator.number - 1 in carriers:
         attenuation += _TX_CARRIER_ATTENUATION[algorithm - 1]
-    return 2 ** (-min(127, attenuation) / 8)
+    return min(127, attenuation)
 
 
 def tx81z_dac(samples: np.ndarray) -> np.ndarray:
@@ -1344,7 +1350,13 @@ def tx81z_operator_samples(
         raise EngineError("TX81Z requires positive frequencies and gains in 0..1")
     steps = np.rint(np.remainder(frequencies / sample_rate, 1) * 2**20).astype(np.int64)
     return _tx81z_operator_rows(
-        algorithm, waveforms, state, steps, gains, feedback, native=False
+        algorithm,
+        waveforms,
+        state,
+        steps,
+        _tx81z_gain_attenuation(gains, steps.shape),
+        feedback,
+        native=False,
     )
 
 
@@ -1361,13 +1373,18 @@ def tx81z_operator_ticks(
         steps.ndim != 2
         or steps.shape[1] != 4
         or not np.issubdtype(steps.dtype, np.integer)
-        or np.any(steps < 0)
     ):
         raise EngineError(
             "TX81Z native steps require four nonnegative integers per tick"
         )
     return _tx81z_operator_rows(
-        algorithm, waveforms, state, steps, gains, feedback, native=True
+        algorithm,
+        waveforms,
+        state,
+        steps,
+        _tx81z_gain_attenuation(gains, steps.shape),
+        feedback,
+        native=True,
     )
 
 
@@ -1446,12 +1463,22 @@ def _tx81z_algorithm(number: int) -> tuple[list[int], list[list[int]], list[int]
     return prepare_tx81z_algorithm(number)
 
 
+def _tx81z_gain_attenuation(gains: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    if (
+        gains.shape != shape
+        or not np.all(np.isfinite(gains))
+        or np.any((gains < 0) | (gains > 1))
+    ):
+        raise EngineError("TX81Z requires positive frequencies and gains in 0..1")
+    return np.rint(-64 * np.log2(np.maximum(gains, 2.0**-64))).astype(np.int64)
+
+
 def _tx81z_operator_rows(
     algorithm: int,
     waveforms: list[int],
     state: TX81ZState,
     steps: np.ndarray,
-    gains: np.ndarray,
+    attenuation: np.ndarray,
     feedback: int,
     *,
     native: bool,
@@ -1460,16 +1487,13 @@ def _tx81z_operator_rows(
         raise EngineError("Invalid TX81Z algorithm or feedback")
     if len(waveforms) != 4 or any(w not in range(8) for w in waveforms):
         raise EngineError("TX81Z requires four waveform numbers from 0 through 7")
-    if (
-        gains.shape != steps.shape
-        or not np.all(np.isfinite(gains))
-        or np.any((gains < 0) | (gains > 1))
-    ):
-        raise EngineError("TX81Z requires positive frequencies and gains in 0..1")
+    if native and np.any(steps < 0):
+        raise EngineError(
+            "TX81Z native steps require four nonnegative integers per tick"
+        )
     if not len(steps):
         return np.empty((0, 1)), state.model_copy(deep=True)
     mask = 2**20 - 1
-    attenuation = np.rint(-64 * np.log2(np.maximum(gains, 2.0**-64))).astype(np.int64)
     # Only the low phase bits affect feedback lookup, even for an imported state.
     history = [v & mask for v in state.feedback]
     output, phases, returned_history = render_tx81z_operators(

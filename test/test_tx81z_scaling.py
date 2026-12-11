@@ -134,6 +134,7 @@ def test_tx81z_breath_uses_measured_attenuation_before_saturation(
         48000, breath=(cc + 0.25 * (cc < 127)) / 127, foot=np.full(48000, 64 / 127)
     )
     check_audio(tmp_path / "breath.wav", actual, expected[:, None])
+    np.testing.assert_array_equal(actual[:, 0], expected)
     default = TX81ZRenderer(voice, additional, 69, 127).render(48000)
     explicit = TX81ZRenderer(voice, additional, 69, 127).render(
         48000, breath=np.zeros(48000)
@@ -178,6 +179,7 @@ def test_tx81z_foot_range_attenuates_only_carriers(
     check_audio(tmp_path / "foot-range.wav", np.concatenate([before, after]), expected)
     note.restore(saved)
     replay = note.render(30997, foot=foot[17003:])
+    np.testing.assert_array_equal(replay, after)
     check_audio(
         tmp_path / "foot-replay.wav", np.concatenate([before, replay]), expected
     )
