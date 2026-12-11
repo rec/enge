@@ -4,7 +4,7 @@ import numpy as np
 from test_effects import graph_input
 from test_modulated_multitap import replay_audio
 from ufor import audio_effects
-from ufor.samples.processing import FilterResponse, ResonantFilter
+from ufor.samples.processing import FilterResponse, ResonantFilter, biquad_coefficients
 
 from enge import effects
 
@@ -16,28 +16,35 @@ def test_hum_and_dc_repair_preserves_the_passband(tmp_path: Path) -> None:
     source = np.column_stack([signal, -signal / 2])
     end = 14703
     source[end:] = 0
+    cutoff = 20
+    notch = ResonantFilter(
+        name="mains", response=FilterResponse.notch, cutoff_hz=60, q=3
+    )
     graph = effects.serial_graph(
         audio_effects.AttachmentScope.master,
         graph_input(),
         [
-            audio_effects.Highpass(name="dc", cutoff_hz=20),
-            audio_effects.Filter(
-                name="hum",
-                filters=[
-                    ResonantFilter(
-                        name="mains", response=FilterResponse.notch, cutoff_hz=60, q=3
-                    )
-                ],
-            ),
+            audio_effects.Highpass(name="dc", cutoff_hz=cutoff),
+            audio_effects.Filter(name="hum", filters=[notch]),
         ],
         rate,
     )
-    prepared = effects.prepare(graph, rate)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
     ]
-    renderer = effects.OfflineEffects(prepared)
-    expected = renderer.advance({"main": source}, actions, 0, rate)
+    # Zero padding lets the two filter tails decay before the FFT wraps them.
+    fft_size = 65536
+    z = np.exp(-2j * np.pi * np.arange(fft_size // 2 + 1) / fft_size)
+    g = np.tan(np.pi * cutoff / rate)
+    pole = (1 - g) / (1 + g)
+    highpass = (1 + pole) / 2 * (1 - z) / (1 - pole * z)
+    c = biquad_coefficients(notch, rate)
+    notch_response = (c.b0 + c.b1 * z + c.b2 * z**2) / (1 + c.a1 * z + c.a2 * z**2)
+    expected = np.fft.irfft(
+        np.fft.rfft(source, n=fft_size, axis=0) * (highpass * notch_response)[:, None],
+        n=fft_size,
+        axis=0,
+    )[:rate]
     window = slice(9600, 14400)
     result = expected[window, 0]
     hum, passband = (
@@ -47,7 +54,6 @@ def test_hum_and_dc_repair_preserves_the_passband(tmp_path: Path) -> None:
     assert abs(np.mean(result)) < 1e-6
     assert hum < 1e-5
     assert 0.099 < passband < 0.101
-    assert renderer.drained
     replay_audio(tmp_path, graph, source, actions, expected, True, split=12003)
 
 
