@@ -1280,8 +1280,11 @@ def test_delayed_envelfo_events_report_queue_and_clock_limits(
             "initial_stage": "running",
             "stages": [{"name": "running", "envelfo": lfo}],
         }
-        voice["event_connections"][0]["every"] = 100
+        voice["event_connections"][0]["every"] = 2
         voice["event_connections"] *= 4096
+    elif delay == "1":
+        # Fill the 4096-event delayed queue across 64 pulses.
+        voice["event_connections"] *= 64
     document = SynthInstrumentScore.model_validate(raw)
     prepared = synth.prepare(document)
     actions = synth_trace.prepare(
@@ -1293,7 +1296,7 @@ def test_delayed_envelfo_events_report_queue_and_clock_limits(
             if backend == "persistent"
             else synth.OfflineSynth(prepared, backend)
         )
-        renderer.advance(actions, 0, 48000)
+        renderer.advance(actions, 0, 3 if burst else 66)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
