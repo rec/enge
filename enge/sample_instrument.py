@@ -3365,6 +3365,8 @@ def _layer_gain(slot: instrument.Slot, action: trace.VoiceStart) -> float:
 
 
 def _crossfade_weight(fade: crossfade.Crossfade, values: np.ndarray) -> np.ndarray:
+    if fade.start == fade.end:
+        return (values >= fade.start).astype(float)
     position = np.clip((values - fade.start) / (fade.end - fade.start), 0, 1)
     inward = fade.direction == enums.FadeDirection.fade_in
     weight = position if inward else 1 - position
