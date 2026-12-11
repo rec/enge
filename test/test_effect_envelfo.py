@@ -236,13 +236,18 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
 ) -> None:
     graph, parameter, default, depth = modulated_graph(kind)
     raw = graph.model_dump()
-    raw["envelfos"]["motion"]["rate"] = 20
+    half_period = 1200 if kind in {"grain", "resonant"} else 600
+    raw["envelfos"]["motion"]["rate"] = 24000 // half_period
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     raw.update(envelfos={}, bindings=[], modulation={})
     static = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
     source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
-    actions = [
+    active_end, split = 5 * half_period, 3 * half_period - 101
+    stop: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=active_end, ordinal=0)
+    ]
+    automation = [
         audio_effects.ParameterAction(
             tick=t,
             ordinal=0,
@@ -250,16 +255,13 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
             parameter=parameter,
             value=default + depth * (-1 if i % 2 else 1),
         )
-        for i, t in enumerate(range(0, 48000, 1200))
+        for i, t in enumerate(range(0, active_end, half_period))
     ]
     expected = effects.OfflineEffects(static, "native").advance(
-        {"main": source}, actions, 0, 48000
+        {"main": source}, [*automation, *stop], 0, 48000
     )
     restore = kind in {"gain", "fold", "grain", "damped-tap"}
-    split = 3499
     for backend in ("numpy", "native"):
-        # Five square-wave half-periods cover the reference backend's transitions.
-        end = 6000 if backend == "numpy" else 48000
         renderer = effects.OfflineEffects(prepared, backend)
         if restore:
             head = renderer.advance({"main": source[:split]}, [], 0, split)
@@ -268,12 +270,13 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
             )
             renderer.restore(saved)
             actual = np.concatenate(
-                [head, renderer.advance({"main": source[split:end]}, [], split, end)]
+                [head, renderer.advance({"main": source[split:]}, stop, split, 48000)]
             )
         else:
-            actual = renderer.advance({"main": source[:end]}, [], 0, end)
+            actual = renderer.advance({"main": source}, stop, 0, 48000)
+        assert renderer.drained
         if backend == "numpy":
-            np.testing.assert_allclose(actual, expected[:end], atol=1e-10, rtol=1e-9)
+            np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-9)
         else:
             check_audio(tmp_path / "offline-envelfo.wav", actual, expected)
 
@@ -285,15 +288,25 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
     for start in range(0, split, 997):
         runtime.process_into(actual[start : min(start + 997, split)])
     saved_native = runtime.snapshot() if restore else None
-    for start in range(split, 48000, 997):
+    for start in range(split, active_end, 997):
+        runtime.process_into(actual[start : min(start + 997, active_end)])
+    stop_rows = effects.native_live_actions(
+        prepared, stop, active_end, active_end + 997
+    )
+    runtime.submit_effects(stop_rows)
+    for start in range(active_end, 48000, 997):
         runtime.process_into(actual[start : min(start + 997, 48000)])
+    assert runtime.effects_drained
     check_audio(tmp_path / "callback-envelfo.wav", actual, expected)
     if saved_native is not None:
         runtime.restore(saved_native)
-        replay = actual.copy()
-        for start in range(split, 48000, 521):
-            runtime.process_into(replay[start : min(start + 521, 48000)])
-        np.testing.assert_array_equal(replay, actual)
+        replay_end = active_end + 521
+        replay = np.empty_like(actual[:replay_end])
+        for start in range(split, active_end, 521):
+            runtime.process_into(replay[start : min(start + 521, active_end)])
+        runtime.submit_effects(stop_rows)
+        runtime.process_into(replay[active_end:])
+        np.testing.assert_array_equal(replay[split:], actual[split:replay_end])
 
 
 @pytest.mark.parametrize("clock", ["seconds", "beats"])
@@ -592,7 +605,7 @@ def test_effect_snapshot_preserves_pending_patch_delivery(tmp_path: Path) -> Non
     expected[:active_end] = effects.OfflineEffects(prepared).advance(
         {"main": source[:active_end]}, [], 0, active_end
     )
-    # The threshold rises at frame 900, so the left capture is still queued at the split.
+    # The threshold rises at frame 900, so the left capture is queued at the split.
     assert expected[1201, 0] != expected[1202, 0]
     stop = audio_effects.StopAction(tick=active_end, ordinal=0)
     for origin, target in (("numpy", "native"), ("native", "numpy")):
