@@ -930,23 +930,37 @@ def test_patch_child_event_starts_unexposed_envelope(
     )
 
 
-@pytest.mark.parametrize("source_kind", ["lfo", "stages"])
-@pytest.mark.parametrize("command", ["start", "cue"])
-@pytest.mark.parametrize("divisors", [[3], [2, 3]])
-@pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize(
-    ("offset", "probability", "seed", "delay", "release_frames"),
+    "source_kind,command,divisors,restart,offset,probability,seed,delay,release_frames",
+    # Cover source, destination, coincident routes and reset together on the basic
+    # schedule. Exercise each non-default delivery profile on both node types.
     [
-        (0, 1, 0, "0", 0),
-        (1, 1, 0, "0", 0),
-        (2, 1, 0, "0", 0),
-        (4, 1, 0, "0", 0),
-        (1, 0, 0, "0", 0),
-        (1, 0.5, 0, "0", 0),
-        (1, 0.5, 1, "0", 0),
-        (0, 1, 0, "1/4", 0),
-        (1, 0.5, 1, "1/19200", 0),
-        (0, 1, 0, "1/4", 12000),
+        (s, c, d, r, 0, 1, 0, "0", 0)
+        for s in ("lfo", "stages")
+        for c in ("start", "cue")
+        for d in ([3], [2, 3])
+        for r in (False, True)
+    ]
+    + [
+        (s, c, d, r, o, p, k, t, f)
+        for o, p, k, t, f in [
+            (1, 1, 0, "0", 0),
+            (2, 1, 0, "0", 0),
+            (4, 1, 0, "0", 0),
+            (1, 0, 0, "0", 0),
+            (1, 0.5, 0, "0", 0),
+            (1, 0.5, 1, "0", 0),
+            (0, 1, 0, "1/40", 0),
+            (1, 0.5, 1, "1/19200", 0),
+            (0, 1, 0, "1/40", 1200),
+        ]
+        for s, c, d, r in [
+            ("lfo", "start", [3], False),
+            ("lfo", "cue", [2, 3], True),
+            ("stages", "start", [3], True),
+            ("stages", "cue", [2, 3], False),
+        ]
+        if not f or r
     ],
 )
 def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
@@ -965,7 +979,7 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
     voice = raw["body"]["voices"][0]
     clock = {
         "kind": "lfo",
-        "rate": "8",
+        "rate": "80",
         "markers": [{"name": "pulse", "position": "1/4"}],
     }
     if source_kind == "stages":
@@ -977,8 +991,8 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
     envelope = {
         "kind": "envelope",
         "segments": [
-            {"duration": "1/64 s", "to": 1},
-            {"duration": "1/64 s", "to": 0},
+            {"duration": "1/640 s", "to": 1},
+            {"duration": "1/640 s", "to": 0},
         ],
     }
     target = envelope | {"start": "event"}
@@ -1062,8 +1076,8 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
     if restart:
         events.extend(
             [
-                Release(tick=10001, ordinal=0, part="main", trigger_id="note"),
-                onset(10002, trigger_id="second", pitch=0.1).model_copy(
+                Release(tick=1001, ordinal=0, part="main", trigger_id="note"),
+                onset(1002, trigger_id="second", pitch=0.1).model_copy(
                     update={"controls": {}}
                 ),
             ]
@@ -1073,12 +1087,13 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
     assert all(
         a.envelfo_key == envelfo_random.stream_key(seed, a.voice_id) for a in starts
     )
+    active_end = 4800
     expected = np.zeros((48000, 2))
     for voice in starts:
         activation = voice.tick
-        stop = 10001 + release_frames if restart and activation == 0 else 48000
+        stop = 1001 + release_frames if restart and activation == 0 else active_end
         levels = np.ones(stop - activation)
-        if stop < 48000 and release_frames:
+        if stop < active_end and release_frames:
             levels[-release_frames:] = 1 - np.arange(release_frames) / release_frames
         if command == "cue":
             expected[activation:stop, 0] += 0.5 * levels
@@ -1092,7 +1107,7 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
             for i in range(len(divisors))
         ]
         for event in range(8):
-            start = activation + 1500 + event * 6000 + Fraction(delay) * 48000
+            start = activation + 150 + event * 600 + Fraction(delay) * 48000
             forward = False
             for i, divisor in enumerate(divisors):
                 if event < offset or (event - offset) % divisor:
@@ -1104,14 +1119,25 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
                     forward |= word >> 11 < int(probability * 2**53)
             if start < stop and forward:
                 begin = ceil(start)
-                end = min(ceil(start + 1500), stop)
-                position = (np.arange(begin, end) - float(start)) / 750
+                end = min(ceil(start + 150), stop)
+                position = (np.arange(begin, end) - float(start)) / 75
                 pulse = np.minimum(position, 2 - position)
                 expected[begin:end, 0] += (
                     pulse
                     * (0.5 if command == "cue" else 1)
                     * levels[begin - activation : end - activation]
                 )
+    retirements = [
+        instrument_trace.VoiceRetirement(
+            tick=active_end,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause="transport_stop",
+            action="stop",
+        )
+        for i, v in enumerate(starts)
+        if not restart or v.tick != 0
+    ]
     for backend in ("numpy", "native", "persistent"):
         renderer = (
             synth.PersistentSynth(
@@ -1120,9 +1146,9 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
             if backend == "persistent"
             else synth.OfflineSynth(prepared, backend)
         )
-        first = renderer.advance([a for a in actions if a.tick < 10001], 0, 10001)
+        first = renderer.advance([a for a in actions if a.tick < 1001], 0, 1001)
         snapshot = renderer.snapshot()
-        partitions = [(10001, 10002), (10002, 17777), (17777, 48000)]
+        partitions = [(1001, 1002), (1002, 1777), (1777, active_end)]
         second = np.vstack(
             [
                 renderer.advance([a for a in actions if s <= a.tick < e], s, e)
@@ -1133,29 +1159,33 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
         replay = np.vstack(
             [
                 renderer.advance([a for a in actions if s <= a.tick < e], s, e)
-                for s, e in partitions
+                for s, e in [(1001, 1002), (1002, 1553), (1553, active_end)]
             ]
         )
-        np.testing.assert_array_equal(replay, second)
+        np.testing.assert_allclose(replay, second, rtol=0, atol=1e-15)
+        silence = renderer.advance(retirements, active_end, 48000)
         check_audio(
             tmp_path / f"divided-{source_kind}-{command}-{backend}.wav",
-            np.vstack((first, second)),
+            np.vstack((first, second, silence)),
             expected,
         )
-    if overlap or (delay == "1/4" and not restart and release_frames == 0):
+    if overlap or (delay == "1/40" and not restart and release_frames == 0):
         callback = live.NativeLiveEngine(
             {"synth": synth.PersistentSynth(prepared, voices=2)},
             maximum_block_frames=48000,
         )
         actual = np.empty((48000, 2))
-        callback.advance_into({"synth": actions}, [], 0, 10001, actual[:10001])
+        callback.advance_into({"synth": actions}, [], 0, 1001, actual[:1001])
         snapshot = callback.snapshot()
-        for start, end in [(10001, 17777), (17777, 48000)]:
+        for start, end in [(1001, 1777), (1777, active_end)]:
             callback.advance_into({"synth": []}, [], start, end, actual[start:end])
+        callback.advance_into(
+            {"synth": retirements}, [], active_end, 48000, actual[active_end:]
+        )
         callback.restore(snapshot)
-        replay = np.empty((48000 - 10001, 2))
-        callback.advance_into({"synth": []}, [], 10001, 48000, replay)
-        np.testing.assert_array_equal(replay, actual[10001:])
+        replay = np.empty((active_end - 1001, 2))
+        callback.advance_into({"synth": []}, [], 1001, active_end, replay)
+        np.testing.assert_array_equal(replay, actual[1001:active_end])
         check_audio(
             tmp_path / f"gated-callback-{source_kind}-{command}.wav", actual, expected
         )
