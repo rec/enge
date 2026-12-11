@@ -1236,20 +1236,29 @@ def test_patch_division_is_first_aligned_independent_and_snapshot_safe(
 
 
 @pytest.mark.parametrize(
-    ("backend", "delay", "error", "burst"),
+    ("delay", "error", "burst", "backends"),
     [
-        ("numpy", "1", "Delayed Envelfo event capacity exceeded", False),
-        ("native", "1", "Delayed Envelfo event capacity exceeded", False),
-        ("persistent", "1", "Delayed Envelfo event capacity exceeded", False),
-        ("persistent", "1/" + str(10**400), "64-bit domain", False),
-        ("persistent", str(10**400), "64-bit domain", False),
-        ("numpy", "1/192000", "Envelfo event capacity exceeded", True),
-        ("native", "1/192000", "Envelfo event capacity exceeded", True),
-        ("persistent", "1/192000", "Envelfo event capacity exceeded", True),
+        (
+            "1",
+            "Delayed Envelfo event capacity exceeded",
+            False,
+            ("numpy", "native", "persistent"),
+        ),
+        ("1/" + str(10**400), "64-bit domain", False, ("persistent",)),
+        (str(10**400), "64-bit domain", False, ("persistent",)),
+        (
+            "1/192000",
+            "Envelfo event capacity exceeded",
+            True,
+            ("numpy", "native", "persistent"),
+        ),
     ],
 )
 def test_delayed_envelfo_events_report_queue_and_clock_limits(
-    backend: str, delay: str, error: str, burst: bool
+    delay: str,
+    error: str,
+    burst: bool,
+    backends: tuple[Literal["numpy", "native", "persistent"], ...],
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
@@ -1318,13 +1327,14 @@ def test_delayed_envelfo_events_report_queue_and_clock_limits(
     actions = synth_trace.prepare(
         document.body, [onset(0).model_copy(update={"controls": {}})], seed=0
     ).actions
-    with pytest.raises(ValueError, match=error):
-        renderer = (
-            synth.PersistentSynth(prepared, voices=1)
-            if backend == "persistent"
-            else synth.OfflineSynth(prepared, backend)
-        )
-        renderer.advance(actions, 0, 3 if burst else 66)
+    for backend in backends:
+        with pytest.raises(ValueError, match=error):
+            renderer = (
+                synth.PersistentSynth(prepared, voices=1)
+                if backend == "persistent"
+                else synth.OfflineSynth(prepared, backend)
+            )
+            renderer.advance(actions, 0, 3 if burst else 66)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
