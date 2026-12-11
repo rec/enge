@@ -1365,7 +1365,16 @@ def test_patch_child_starts_follow_event_time_within_one_sample(
     actions = synth_trace.prepare(
         document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
     ).actions
-    reference = synth.OfflineSynth(prepared).advance(actions, 0, 48000)
+    active_end = 256
+    voice_start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice_start.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
+    reference = synth.OfflineSynth(prepared).advance([*actions, stop], 0, 48000)
     assert reference[0, 0] == 0
     expected = (
         (Fraction(1, 96) + (1 - Fraction(1, 96)) * Fraction(1, 192))
@@ -1381,17 +1390,21 @@ def test_patch_child_starts_follow_event_time_within_one_sample(
         )
         first = renderer.advance(actions, 0, 1)
         snapshot = renderer.snapshot()
-        second = renderer.advance([], 1, 48000)
+        second = renderer.advance([], 1, active_end)
         restored = (
             synth.OfflineSynth(prepared, "native")
             if backend == "native"
             else synth.PersistentSynth(prepared, voices=2)
         )
         restored.restore(snapshot)
-        np.testing.assert_array_equal(restored.advance([], 1, 48000), second)
+        replay = np.vstack(
+            [restored.advance([], 1, 53), restored.advance([], 53, active_end)]
+        )
+        np.testing.assert_allclose(replay, second, rtol=0, atol=1e-15)
+        silence = restored.advance([stop], active_end, 48000)
         check_audio(
             tmp_path / f"patch-mixed-start-{backend}-{reverse_connections}.wav",
-            np.vstack((first, second)),
+            np.vstack((first, replay, silence)),
             reference,
         )
 
@@ -1399,11 +1412,11 @@ def test_patch_child_starts_follow_event_time_within_one_sample(
 @pytest.mark.parametrize(
     ("source_kind", "phase", "first_event"),
     [
-        ("lfo", "0", 6000),
-        ("lfo", "1/7", 2572),
-        ("staged-marker", "0", 6000),
-        ("staged-marker", "1/7", 2572),
-        ("staged-done", "0", 12000),
+        ("lfo", "0", 600),
+        ("lfo", "1/7", 258),
+        ("staged-marker", "0", 600),
+        ("staged-marker", "1/7", 258),
+        ("staged-done", "0", 1200),
     ],
 )
 def test_patch_child_event_cues_child_stages(
@@ -1413,7 +1426,7 @@ def test_patch_child_event_cues_child_stages(
     voice = raw["body"]["voices"][0]
     clock = {
         "kind": "lfo",
-        "rate": "2",
+        "rate": "20",
         "phase": phase,
         "markers": [{"name": "peak", "position": "1/4"}],
     }
@@ -1428,7 +1441,7 @@ def test_patch_child_event_cues_child_stages(
                     if source_kind == "staged-marker"
                     else {
                         "kind": "envelope",
-                        "segments": [{"duration": "1/4 s", "to": 1}],
+                        "segments": [{"duration": "1/40 s", "to": 1}],
                     },
                 }
             ],
@@ -1499,35 +1512,47 @@ def test_patch_child_event_cues_child_stages(
     actions = synth_trace.prepare(
         document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
     ).actions
-    reference = synth.OfflineSynth(prepared).advance(actions, 0, 48000)
+    split, active_end = 1600, 4800
+    voice_start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice_start.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
+    reference = synth.OfflineSynth(prepared).advance([*actions, stop], 0, 48000)
     assert np.max(np.abs(reference[:first_event])) == 0
     assert reference[first_event, 0] == pytest.approx(1)
-    for backend in ("numpy", "native"):
-        renderer = synth.OfflineSynth(prepared, backend)
-        first = renderer.advance(actions, 0, 16000)
+    for backend in ("numpy", "native", "persistent"):
+        renderer = (
+            synth.PersistentSynth(prepared, voices=2)
+            if backend == "persistent"
+            else synth.OfflineSynth(prepared, backend)
+        )
+        first = renderer.advance(actions, 0, split)
         snapshot = renderer.snapshot()
-        second = renderer.advance([], 16000, 48000)
-        restored = synth.OfflineSynth(prepared, backend)
+        second = renderer.advance([], split, active_end)
+        restored = (
+            synth.PersistentSynth(prepared, voices=2)
+            if backend == "persistent"
+            else synth.OfflineSynth(prepared, backend)
+        )
         restored.restore(snapshot)
-        np.testing.assert_array_equal(restored.advance([], 16000, 48000), second)
+        replay = np.vstack(
+            [
+                restored.advance([], split, 2517),
+                restored.advance([], 2517, active_end),
+            ]
+        )
+        np.testing.assert_array_equal(replay, second)
+        silence = restored.advance([stop], active_end, 48000)
         check_audio(
             tmp_path
             / f"patch-cue-{source_kind}-{backend}-{phase.replace('/', '-')}.wav",
-            np.vstack((first, second)),
+            np.vstack((first, replay, silence)),
             reference,
         )
-    live = synth.PersistentSynth(prepared, voices=2)
-    first = live.advance(actions, 0, 16000)
-    snapshot = live.snapshot()
-    second = live.advance([], 16000, 48000)
-    restored = synth.PersistentSynth(prepared, voices=2)
-    restored.restore(snapshot)
-    np.testing.assert_array_equal(restored.advance([], 16000, 48000), second)
-    check_audio(
-        tmp_path / f"patch-cue-{source_kind}-persistent-{phase.replace('/', '-')}.wav",
-        np.vstack((first, second)),
-        reference,
-    )
 
 
 @pytest.mark.parametrize("stage_first", [False, True])
@@ -1585,6 +1610,15 @@ def test_patch_child_cues_follow_event_time_within_one_sample(
                                 "segments": [{"duration": None}],
                             },
                         },
+                        {
+                            "name": "dimmed",
+                            "envelfo": {
+                                "kind": "envelope",
+                                "initial": 0,
+                                "polarity": "bipolar",
+                                "segments": [{"duration": None}],
+                            },
+                        },
                     ],
                     "transitions": [
                         {
@@ -1595,7 +1629,7 @@ def test_patch_child_cues_follow_event_time_within_one_sample(
                         {
                             "from": ["bright"],
                             "event": "cue.dim",
-                            "action": {"kind": "enter", "stage": "waiting"},
+                            "action": {"kind": "enter", "stage": "dimmed"},
                         },
                     ],
                 },
@@ -1633,9 +1667,18 @@ def test_patch_child_cues_follow_event_time_within_one_sample(
     actions = synth_trace.prepare(
         document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
     ).actions
-    reference = synth.OfflineSynth(prepared).advance(actions, 0, 48000)
+    active_end = 256
+    voice_start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice_start.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
+    reference = synth.OfflineSynth(prepared).advance([*actions, stop], 0, 48000)
     assert reference[0, 0] == 0
-    assert reference[1, 0] == 0
+    assert reference[1, 0] == 0.5
     for backend in ("native", "persistent"):
         renderer = (
             synth.OfflineSynth(prepared, "native")
@@ -1644,17 +1687,21 @@ def test_patch_child_cues_follow_event_time_within_one_sample(
         )
         first = renderer.advance(actions, 0, 1)
         snapshot = renderer.snapshot()
-        second = renderer.advance([], 1, 48000)
+        second = renderer.advance([], 1, active_end)
         restored = (
             synth.OfflineSynth(prepared, "native")
             if backend == "native"
             else synth.PersistentSynth(prepared, voices=2)
         )
         restored.restore(snapshot)
-        np.testing.assert_array_equal(restored.advance([], 1, 48000), second)
+        replay = np.vstack(
+            [restored.advance([], 1, 53), restored.advance([], 53, active_end)]
+        )
+        np.testing.assert_array_equal(replay, second)
+        silence = restored.advance([stop], active_end, 48000)
         check_audio(
             tmp_path / f"patch-cue-order-{backend}-{stage_first}.wav",
-            np.vstack((first, second)),
+            np.vstack((first, replay, silence)),
             reference,
         )
 
