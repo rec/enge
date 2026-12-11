@@ -43,14 +43,27 @@ def source_audio(input_end: int) -> np.ndarray:
     return source
 
 
+@pytest.fixture(scope="module")
+def crossover_reference() -> tuple[np.ndarray, list[np.ndarray]]:
+    source = source_audio(CROSSOVER_INPUT_END)
+    # Allow over 85 ms for the 200 Hz crossover tail before cutting the oracle.
+    reference = bands(source[: CROSSOVER_INPUT_END + 4096])
+    source.setflags(write=False)
+    for band in reference:
+        band.setflags(write=False)
+    return source, reference
+
+
 @pytest.mark.parametrize("compress", [False, True])
 def test_multiband_matches_independent_transfers_and_linked_compression_across_replay(
-    tmp_path: Path, compress: bool
+    tmp_path: Path,
+    compress: bool,
+    crossover_reference: tuple[np.ndarray, list[np.ndarray]],
 ) -> None:
-    input_end, split = 9603, 4801
-    source = source_audio(input_end)
-    low, mid, high = bands(source)
-    expected = (
+    input_end, split = CROSSOVER_INPUT_END, 4201
+    source, (low, mid, high) = crossover_reference
+    expected = np.zeros_like(source)
+    expected[: len(low)] = (
         low + mid + (compressed(high, -24, 4, 6, 0.001, 0.05) if compress else high)
     )
     prepared = effects.prepare(graph(compress), 48000)
@@ -216,3 +229,4 @@ def test_failed_multiband_callback_silences_latches_and_restores(
 
 
 BACKENDS: list[Literal["numpy", "native"]] = ["numpy", "native"]
+CROSSOVER_INPUT_END = 6403

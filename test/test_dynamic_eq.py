@@ -47,12 +47,18 @@ def source_audio(
 def test_dynamic_eq_matches_transfer_and_capped_dynamics_across_replay(
     tmp_path: Path, ratio: float
 ) -> None:
-    source = source_audio()
-    expected = bell_audio(source, static_band(source), ratio=ratio)
+    input_end, split = 6003, 3001
+    source = source_audio(burst_start=1203, burst_end=4507, input_end=input_end)
+    expected = source.copy()
+    if ratio != 1:
+        # The 1 kHz band response has settled well within this tail window.
+        last_frame = input_end + 1536
+        prefix = source[:last_frame]
+        expected[:last_frame] = bell_audio(prefix, static_band(prefix), ratio=ratio)
     prepared = effects.prepare(graph(ratio), 48000)
     assert prepared.latency_frames == 0
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
@@ -60,22 +66,24 @@ def test_dynamic_eq_matches_transfer_and_capped_dynamics_across_replay(
     ]
     for origin, target in pairs:
         first = effects.OfflineEffects(prepared, origin)
-        head = first.advance({"main": source[:23928]}, [], 0, 23928)
+        head = first.advance({"main": source[:split]}, [], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
         )
         second = effects.OfflineEffects(prepared, target)
         second.restore(saved)
-        tail = second.advance({"main": source[23928:]}, actions, 23928, 48000)
+        tail = second.advance({"main": source[split:]}, actions, split, 48000)
         assert second.drained
         actual = np.vstack([head, tail])
         if ratio == 1:
             np.testing.assert_array_equal(actual, source)
         check_audio(tmp_path / f"{origin}-{target}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_dynamic_eq_sweeps_q_and_scoped_frequency_through_warm_bypass(
@@ -261,32 +269,38 @@ def test_multiple_dynamic_eq_nodes_keep_independent_band_and_reduction_state(
         ],
         48000,
     )
-    source = source_audio()
+    input_end, split = 6003, 3001
+    source = source_audio(burst_start=1203, burst_end=4507, input_end=input_end)
     frames = np.arange(48000)
-    tone = 0.3 * np.sin(2 * np.pi * 4000 * frames / 48000) * (frames < 36003)
+    tone = 0.3 * np.sin(2 * np.pi * 4000 * frames / 48000) * (frames < input_end)
     source += np.column_stack([tone, tone * 0.5])
-    first = bell_audio(source, static_band(source))
-    expected = bell_audio(first, static_band(first, 4000, 2))
+    last_frame = input_end + 1536
+    prefix = source[:last_frame]
+    first = bell_audio(prefix, static_band(prefix))
+    expected = np.zeros_like(source)
+    expected[:last_frame] = bell_audio(first, static_band(first, 4000, 2))
     prepared = effects.prepare(definition, 48000)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     renderer = effects.OfflineEffects(prepared, "numpy")
-    head = renderer.advance({"main": source[:23928]}, [], 0, 23928)
+    head = renderer.advance({"main": source[:split]}, [], 0, split)
     saved = effects.EffectSnapshot.model_validate_json(
         renderer.snapshot().model_dump_json()
     )
     other = effects.OfflineEffects(prepared, "native")
     other.restore(saved)
     actual = np.vstack(
-        [head, other.advance({"main": source[23928:]}, actions, 23928, 48000)]
+        [head, other.advance({"main": source[split:]}, actions, split, 48000)]
     )
     assert other.drained
     check_audio(tmp_path / "portable.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_dynamic_eq_rejects_initial_tuning_outside_render_bounds() -> None:

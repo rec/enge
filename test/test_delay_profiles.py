@@ -401,7 +401,11 @@ def test_nonfinite_tap_feedback_fails_before_retaining_history(
     check_audio(tmp_path / "overflow.wav", output, np.zeros_like(output))
     runtime.restore(saved)
     source = np.full_like(output, 0.01)
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    stop = [audio_effects.StopAction(tick=2403, ordinal=0)]
+    runtime.submit_effects(effects.native_live_actions(prepared, stop, 0, 48000))
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, stop, 0, 48000
+    )
     runtime.process_into(output, [source])
     check_audio(tmp_path / "recovered.wav", output, expected)
 
@@ -417,7 +421,7 @@ def test_invalid_damping_action_silences_callback_and_restores(
     )
     saved = runtime.snapshot()
     runtime.submit_effects(
-        np.array([[12003, 0, 0, 5, 24000 if enabled else 1200, 0]], dtype=np.float64)
+        np.array([[1003, 0, 0, 5, 24000 if enabled else 1200, 0]], dtype=np.float64)
     )
     source = np.zeros((48000, 2))
     source[0] = [0.2, -0.1]
@@ -427,8 +431,12 @@ def test_invalid_damping_action_silences_callback_and_restores(
     assert runtime.failed()
     check_audio(tmp_path / "failed.wav", output, np.zeros_like(output))
     runtime.restore(saved)
+    stop = [audio_effects.StopAction(tick=3603, ordinal=0)]
+    runtime.submit_effects(effects.native_live_actions(prepared, stop, 0, 48000))
     runtime.process_into(output, [source])
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, stop, 0, 48000
+    )
     check_audio(tmp_path / "recovered.wav", output, expected)
 
 
