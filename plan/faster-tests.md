@@ -37,6 +37,14 @@ For each implementation commit, report before/after CPU and elapsed time for the
 
 At the end, compare three warm runs of the baseline and candidate on the same machine and report medians, build settings, default suite contents and complete qualification cost. Publish the measured speedup and the largest remaining costs. A 100× result requires baseline aggregate CPU divided by candidate aggregate CPU to reach 100 for the stated workload.
 
+## December 11 measurement checkpoint
+
+At `83ad87d`, 1,010 cases from 40 changed test families passed on bolt.local using Python 3.13.12, the allocation-audit build and two pytest workers. With the build already installed, `/usr/bin/time -p` reported 69.57 seconds elapsed, 133.71 user CPU seconds and 3.17 system CPU seconds. The selected cases and per-case timings are in the local `target/faster-tests-combined.xml` report.
+
+The same families accounted for 1,168 cases and 79.9 summed testcase minutes in the original report, or 64% of its reported test time. That figure includes worker contention. The combined run establishes current cost for the changed families. A matched full-suite CPU baseline, candidate measurement and speedup are still pending.
+
+For the seven changed multitap tests, one process used 7.20 CPU seconds in 7.27 elapsed seconds. Two workers used 9.33 CPU seconds in 5.72 elapsed seconds. Measure the complete candidate before changing the runner default.
+
 ## Additional work beyond the prompt
 
 None.
