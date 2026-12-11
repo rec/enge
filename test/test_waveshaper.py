@@ -93,22 +93,25 @@ def test_waveshaper_matches_independent_oversampling_and_drains(
     source = np.column_stack(
         (1.3 * np.cos(2 * np.pi * 997 * time), 0.9 * np.sin(2 * np.pi * 13001 * time))
     )
-    source[40000:] = 0
+    input_end = 2000
+    source[input_end:] = 0
     dry = np.concatenate((np.zeros((48, 2)), source[:-48]))
     expected = 0.4 * dry + 0.6 * waveshaper_audio(source, 3, bias, -3, curve)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         assert renderer.drained
-        assert renderer.stopped_at == 40096
+        assert renderer.stopped_at == input_end + 96
         check_audio(tmp_path / f"oversampled-{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=1237
+    )
     assert drained
     check_audio(tmp_path / "oversampled-callback.wav", actual, expected)
-    check_audio(tmp_path / "oversampled-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize("origin,target", [("numpy", "native"), ("native", "numpy")])
@@ -198,7 +201,7 @@ def test_waveshaper_aligns_branch_audio_controls_and_portable_state(
     )
     if origin == "native":
         callback, replay, drained = callback_audio(
-            prepared, {"main": np.pad(source, padding)}, actions
+            prepared, {"main": np.pad(source, padding)}, actions, split=813
         )
         assert drained
         check_audio(tmp_path / "aligned-callback.wav", callback, expected_wav)
@@ -217,11 +220,20 @@ def test_waveshaper_control_changes_follow_their_dsp_stage(tmp_path: Path) -> No
     source = np.column_stack(
         [0.8 * np.sin(2 * np.pi * f * time / 48000) for f in (997, 9001)]
     )
-    drive = 2 + 3 * np.clip((time - 10000) / 512, 0, 1)
-    bias = 0.4 * np.clip((time - 18000) / 512, 0, 1)
-    output_db = -6 * np.clip((time - 28000) / 64, 0, 1)
-    mix = 1 - 0.5 * np.clip((time - 12048) / 64, 0, 1)
-    bypass = 1 - np.clip((time - 36048) / 64, 0, 1)
+    drive_at, mix_at, bias_at, gain_at, bypass_at, input_end = (
+        400,
+        1100,
+        1600,
+        2300,
+        3000,
+        3600,
+    )
+    source[input_end:] = 0
+    drive = 2 + 3 * np.clip((time - drive_at) / 512, 0, 1)
+    bias = 0.4 * np.clip((time - bias_at) / 512, 0, 1)
+    output_db = -6 * np.clip((time - gain_at) / 64, 0, 1)
+    mix = 1 - 0.5 * np.clip((time - mix_at - 48) / 64, 0, 1)
+    bypass = 1 - np.clip((time - bypass_at - 48) / 64, 0, 1)
     wet = waveshaper_audio(source, drive, bias, output_db)
     dry = np.concatenate((np.zeros((48, 2)), source[:-48]))
     expected = (1 - mix * bypass)[:, None] * dry + (mix * bypass)[:, None] * wet
@@ -235,25 +247,31 @@ def test_waveshaper_control_changes_follow_their_dsp_stage(tmp_path: Path) -> No
             duration_frames=d,
         )
         for t, p, v, d in [
-            (10000, "drive", 5, 512),
-            (12000, "mix", 0.5, 64),
-            (18000, "bias", 0.4, 512),
-            (28000, "output_gain_db", -6, 64),
+            (drive_at, "drive", 5, 512),
+            (mix_at, "mix", 0.5, 64),
+            (bias_at, "bias", 0.4, 512),
+            (gain_at, "output_gain_db", -6, 64),
         ]
     ]
-    actions.append(
-        audio_effects.BypassAction(
-            tick=36000, ordinal=0, processor="shape", bypassed=True
-        )
+    actions.extend(
+        [
+            audio_effects.BypassAction(
+                tick=bypass_at, ordinal=0, processor="shape", bypassed=True
+            ),
+            audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
+        ]
     )
     for backend in ("numpy", "native"):
-        actual = effects.OfflineEffects(prepared, backend).advance(
-            {"main": source}, actions, 0, 48000
-        )
+        renderer = effects.OfflineEffects(prepared, backend)
+        actual = renderer.advance({"main": source}, actions, 0, 48000)
+        assert renderer.drained
         check_audio(tmp_path / f"controls-{backend}.wav", actual, expected)
-    actual, replay, _ = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=1847
+    )
+    assert drained
     check_audio(tmp_path / "controls-callback.wav", actual, expected)
-    check_audio(tmp_path / "controls-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_oversampling_reduces_the_third_harmonic_foldback(tmp_path: Path) -> None:
@@ -403,29 +421,34 @@ def test_waveshaper_aligns_a_mono_detector_with_stereo_audio(tmp_path: Path) -> 
         [0.3 * np.cos(np.arange(48000) * f / 48000) for f in (631, 997)]
     )
     detector = np.full((48000, 1), 0.25)
-    detector[12000:] = 1
-    source[40000:] = 0
-    detector[40000:] = 0
+    detector_change, threshold_change, input_end = 600, 1100, 1800
+    detector[detector_change:] = 1
+    source[input_end:] = 0
+    detector[input_end:] = 0
     expected = np.concatenate((np.zeros((48, 2)), source[:-48]))
-    expected[12048:18048] *= 10 ** (-3 / 20)
-    expected[18048:] *= 10 ** (-6 / 20)
+    expected[detector_change + 48 : threshold_change + 48] *= 10 ** (-3 / 20)
+    expected[threshold_change + 48 :] *= 10 ** (-6 / 20)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=18000, ordinal=0, processor="duck", parameter="threshold_db", value=-12
+            tick=threshold_change,
+            ordinal=0,
+            processor="duck",
+            parameter="threshold_db",
+            value=-12,
         ),
-        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main"),
-        audio_effects.InputEndAction(tick=40000, ordinal=1, input="detector"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=1, input="detector"),
     ]
     inputs = {"main": source, "detector": detector}
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         actual = renderer.advance(inputs, actions, 0, 48000)
-        assert renderer.stopped_at == 40048
+        assert renderer.stopped_at == input_end + 48
         check_audio(tmp_path / f"detector-{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=937)
     assert drained
     check_audio(tmp_path / "detector-callback.wav", actual, expected)
-    check_audio(tmp_path / "detector-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,4 @@
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import pytest
@@ -31,6 +30,8 @@ def callback_audio(
     prepared: effects.PreparedEffects,
     inputs: dict[str, np.ndarray],
     actions: list[audio_effects.EffectAction],
+    *,
+    split: int = 23928,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     graph = prepared.definition
     channels = len(
@@ -49,7 +50,7 @@ def callback_audio(
     effects.configure_native_generators(runtime, prepared)
     frames = next(iter(inputs.values())).shape[0]
     actual = np.empty((frames, len(prepared.channels)))
-    for first, end in ((0, 23928), (23928, frames)):
+    for first, end in ((0, split), (split, frames)):
         if first:
             saved = runtime.snapshot()
         for start in range(first, end, 997):
@@ -65,7 +66,7 @@ def callback_audio(
     drained = runtime.effects_drained
     runtime.restore(saved)
     replay = actual.copy()
-    for start in range(23928, frames, 997):
+    for start in range(split, frames, 997):
         stop = min(start + 997, frames)
         batch = [a for a in actions if start <= a.tick < stop]
         if batch:
@@ -239,14 +240,9 @@ def test_native_stop_ends_a_frozen_tail_and_keeps_later_blocks_silent(
         "resonant",
     ],
 )
-@pytest.mark.parametrize(
-    "origin,target", [("numpy", "native"), ("native", "numpy"), ("native", "native")]
-)
 def test_effect_json_snapshots_preserve_dsp_across_backends(
     tmp_path: Path,
     kind: str,
-    origin: Literal["numpy", "native"],
-    target: Literal["numpy", "native"],
 ) -> None:
     graph = (
         compressor_graph(attack=0.01, release=0.1)
@@ -270,66 +266,70 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
     name = graph.processors[0].name
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=17003,
+            tick=1703,
             ordinal=0,
             processor=name,
             parameter="mix",
             value=0.35,
-            duration_frames=7000,
+            duration_frames=1200,
         ),
         audio_effects.ParameterAction(
-            tick=31007,
+            tick=3107,
             ordinal=0,
             processor=name,
             parameter="mix",
             value=0.8,
-            duration_frames=2300,
+            duration_frames=230,
         ),
+        audio_effects.StopAction(tick=6000, ordinal=0),
     ]
     if kind == "grain":
         actions.extend(
             [
                 audio_effects.ParameterAction(
-                    tick=15000,
+                    tick=1500,
                     ordinal=0,
                     processor=name,
                     parameter="duration_seconds",
                     value=0.06,
                 ),
                 audio_effects.FreezeAction(
-                    tick=18000, ordinal=0, processor=name, frozen=True
+                    tick=1800, ordinal=0, processor=name, frozen=True
                 ),
                 audio_effects.FreezeAction(
-                    tick=27003, ordinal=0, processor=name, frozen=False
+                    tick=2703, ordinal=0, processor=name, frozen=False
                 ),
             ]
         )
     actions.sort(key=lambda a: (a.tick, a.ordinal))
-    expected = effects.OfflineEffects(prepared, origin).advance(
+    expected = effects.OfflineEffects(prepared, "native").advance(
         inputs, actions, 0, 48000
     )
-    first = effects.OfflineEffects(prepared, origin)
-    head = first.advance(
-        {n: a[:23928] for n, a in inputs.items()},
-        [a for a in actions if a.tick < 23928],
-        0,
-        23928,
-    )
-    saved = effects.EffectSnapshot.model_validate_json(
-        first.snapshot().model_dump_json()
-    )
-    restored = effects.OfflineEffects(prepared, target)
-    restored.restore(saved)
-    tail = restored.advance(
-        {n: a[23928:] for n, a in inputs.items()},
-        [a for a in actions if a.tick >= 23928],
-        23928,
-        48000,
-    )
-    actual = np.concatenate((head, tail))
-    check_audio(tmp_path / "portable-state.wav", actual, expected)
-    if origin == target:
-        np.testing.assert_array_equal(actual, expected)
+    split = 2393
+    before = [a for a in actions if a.tick < split]
+    after = [a for a in actions if a.tick >= split]
+    for origin in ("numpy", "native"):
+        first = effects.OfflineEffects(prepared, origin)
+        head = first.advance(
+            {n: a[:split] for n, a in inputs.items()}, before, 0, split
+        )
+        saved = effects.EffectSnapshot.model_validate_json(
+            first.snapshot().model_dump_json()
+        )
+        targets = ("native",) if origin == "numpy" else ("numpy", "native")
+        for target in targets:
+            restored = effects.OfflineEffects(prepared, target)
+            restored.restore(saved)
+            tail = restored.advance(
+                {n: a[split:] for n, a in inputs.items()}, after, split, 48000
+            )
+            actual = np.concatenate((head, tail))
+            if origin == target:
+                np.testing.assert_array_equal(actual, expected)
+            else:
+                check_audio(
+                    tmp_path / f"portable-{origin}-{target}.wav", actual, expected
+                )
 
 
 def test_native_snapshot_rejection_preserves_the_running_graph(tmp_path: Path) -> None:
