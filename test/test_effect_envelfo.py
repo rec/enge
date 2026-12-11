@@ -408,6 +408,7 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
 def test_effect_routes_compose_over_an_automated_base_value(tmp_path: Path) -> None:
     graph, _, _, _ = modulated_graph("gain")
     raw = graph.model_dump()
+    raw["envelfos"]["motion"]["rate"] = "8"
     raw["modulation"]["parameters"][0].update(minimum=-24, maximum=6)
     raw["modulation"]["routes"].append(
         {
@@ -422,21 +423,26 @@ def test_effect_routes_compose_over_an_automated_base_value(tmp_path: Path) -> N
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
     source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
-    action = audio_effects.ParameterAction(
-        tick=10001,
-        ordinal=0,
-        processor="fx",
-        parameter="gain_db",
-        value=-9,
-        duration_frames=6000,
-    )
-    frames = np.arange(48000)
-    base = -6 - 3 * np.clip((frames - 10001) / 6000, 0, 1)
-    positive = (frames // 12000) % 2 == 0
+    active_end = 12000
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.ParameterAction(
+            tick=2501,
+            ordinal=0,
+            processor="fx",
+            parameter="gain_db",
+            value=-9,
+            duration_frames=1500,
+        ),
+        audio_effects.StopAction(tick=active_end, ordinal=0),
+    ]
+    frames = np.arange(active_end)
+    base = -6 - 3 * np.clip((frames - 2501) / 1500, 0, 1)
+    positive = (frames // 3000) % 2 == 0
     gain = (base + np.where(positive, 3, -3)) * np.where(positive, 1, 0.5)
-    expected = source * 10 ** (gain[:, None] / 20)
+    expected = np.zeros_like(source)
+    expected[:active_end] = source[:active_end] * 10 ** (gain[:, None] / 20)
     actual = effects.OfflineEffects(prepared).advance(
-        {"main": source}, [action], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
     check_audio(tmp_path / "automated-base.wav", actual, expected)
     runtime = _native.LiveRuntime([native_oscillator_runtime()], 997, 64, 4)
@@ -446,9 +452,10 @@ def test_effect_routes_compose_over_an_automated_base_value(tmp_path: Path) -> N
     actual = np.empty_like(source)
     for start in range(0, 48000, 997):
         end = min(start + 997, 48000)
-        if start <= action.tick < end:
+        batch = [a for a in actions if start <= a.tick < end]
+        if batch:
             runtime.submit_effects(
-                effects.native_live_actions(prepared, [action], start, end)
+                effects.native_live_actions(prepared, batch, start, end)
             )
         runtime.process_into(actual[start:end])
     check_audio(tmp_path / "automated-base-callback.wav", actual, expected)

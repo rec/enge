@@ -470,21 +470,39 @@ class OfflineEffects:
         connections = {
             (c.processor, c.port): c.source for c in definition.definition.connections
         }
-        followers = {
+        self._followers = {
             b.name: b.processor
             for b in definition.definition.bindings
             if isinstance(b, FollowerBinding)
+        }
+        self._source_domains = {
+            s.name: s for s in definition.definition.modulation.sources
         }
         parameters = {
             (p.target.name, p.target.parameter): p
             for p in definition.definition.modulation.parameters
         }
+        target_routes: dict[modulation.Target, list[modulation.Route]] = {}
+        for route in sorted(
+            definition.definition.modulation.routes, key=lambda r: (r.source, r.name)
+        ):
+            target_routes.setdefault(route.target, []).append(route)
+        self._node_controls: dict[
+            str, list[tuple[modulation.Parameter, list[modulation.Route]]]
+        ] = {}
+        for parameter in parameters.values():
+            routes = target_routes.get(parameter.target, [])
+            self._node_controls.setdefault(parameter.target.name, []).append(
+                (parameter, routes)
+            )
+        processor_ports: dict[str, dict[str, audio_effects.AudioSource]] = {}
         self.command_delays: dict[str, int] = {}
         for processor in definition.definition.processors:
             ports = {
                 p: connections[(processor.name, p)]
                 for p in audio_effects.processor_ports(processor)
             }
+            processor_ports[processor.name] = ports
             delays = {
                 p: 0
                 if isinstance(s, audio_effects.InputSource)
@@ -584,8 +602,8 @@ class OfflineEffects:
                 if route.target.name != processor.name:
                     continue
                 delay = arrival - (
-                    latencies[followers[route.source]]
-                    if route.source in followers
+                    latencies[self._followers[route.source]]
+                    if route.source in self._followers
                     else 0
                 )
                 if delay:
@@ -596,6 +614,10 @@ class OfflineEffects:
                         * delay,
                         remaining=delay,
                     )
+        processors = {p.name: p for p in definition.definition.processors}
+        self._reference_nodes = [
+            (processors[n], processor_ports[n]) for n in definition.order
+        ]
         self.waveshaper_coefficients = np.asarray(waveshaper.halfband_coefficients())
         self.frequency_shifter_coefficients = np.asarray(
             frequency_shifter.coefficients()
@@ -1276,21 +1298,17 @@ class OfflineEffects:
     def _value(
         self, processor: audio_effects.Processor, name: str, frame: int
     ) -> float:
-        return self.delayed.get(
-            (processor.name, name),
-            self.modulated.get(
-                (processor.name, name),
-                self.processors[processor.name].parameters[name].value(frame),
-            ),
-        )
+        target = (processor.name, name)
+        value = self.delayed.get(target, self.modulated.get(target))
+        if value is not None:
+            return value
+        return self.processors[processor.name].parameters[name].value(frame)
 
     def _process_frame(
         self, input_audio: dict[str, np.ndarray], index: int, frame: int
     ) -> tuple[np.ndarray, bool]:
         graph = self.definition.definition
-        processors = {p.name: p for p in graph.processors}
         self.delayed.clear()
-        connections = {(c.processor, c.port): c.source for c in graph.connections}
         audio: dict[str, np.ndarray] = {}
         ended: dict[str, bool] = {}
         for input in graph.inputs:
@@ -1302,15 +1320,14 @@ class OfflineEffects:
             ended[input.name] = input.name in self.ended_inputs
         processor_audio: dict[str, np.ndarray] = {}
         processor_ended: dict[str, bool] = {}
-        for name in self.definition.order:
-            processor = processors[name]
+        for processor, connections in self._reference_nodes:
+            name = processor.name
             controls_ended = self._resolve_node_controls(
                 processor, processor_audio, processor_ended, frame
             )
             ports = {}
             port_ended = {}
-            for port in audio_effects.processor_ports(processor):
-                source = connections[(name, port)]
+            for port, source in connections.items():
                 if isinstance(source, audio_effects.InputSource):
                     ports[port] = audio[source.input]
                     port_ended[port] = ended[source.input]
@@ -1359,29 +1376,16 @@ class OfflineEffects:
         ended: dict[str, bool],
         frame: int,
     ) -> bool:
-        graph = self.definition.definition
-        followers = {
-            b.name: b.processor
-            for b in graph.bindings
-            if isinstance(b, FollowerBinding)
-        }
-        sources = {s.name: s for s in graph.modulation.sources}
         state = self.processors[processor.name]
         controls_ended = True
-        for parameter in graph.modulation.parameters:
-            if parameter.target.name != processor.name:
-                continue
+        for parameter, routes in self._node_controls.get(processor.name, ()):
             terms = []
-            for route in sorted(
-                graph.modulation.routes, key=lambda r: (r.source, r.name)
-            ):
-                if route.target != parameter.target:
-                    continue
+            for route in routes:
                 route_ended = True
-                if route.source in followers:
-                    origin = followers[route.source]
+                origin = self._followers.get(route.source)
+                if origin is not None:
                     value = float(audio[origin][0])
-                    source = sources[route.source]
+                    source = self._source_domains[route.source]
                     if not source.minimum <= value <= source.maximum:
                         raise ValueError("Follower source value is outside its domain")
                     amount = modulation.map_value(route, value)
@@ -1390,7 +1394,7 @@ class OfflineEffects:
                     amount = self.contributions[route.name]
                 if (delay := state.route_delays.get(route.name)) is not None:
                     amount = _control_delay(amount, delay)
-                    if route.source in followers:
+                    if origin is not None:
                         aligned_end = route_ended and delay.remaining == 0
                         delay.remaining = (
                             max(0, delay.remaining - 1)
@@ -1414,6 +1418,8 @@ class OfflineEffects:
             if not parameter.minimum <= value <= parameter.maximum:
                 raise ValueError("Modulated effect parameter is outside its domain")
             self.modulated[(processor.name, name)] = value
+        if not state.control_delays:
+            return controls_ended
         parameters = [*state.parameters, "bypass"]
         if state.granulator is not None or state.spectral_freeze is not None:
             parameters.append("freeze")
