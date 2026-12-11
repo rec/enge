@@ -605,6 +605,7 @@ class OfflineEffects:
         )
         self.controls: synth.ControlRenderer | None = None
         self.sources: dict[str, int] = {}
+        self.contributions: dict[str, float] = {}
         self.modulated: dict[tuple[str, str], float] = {}
         self.delayed: dict[tuple[str, str], float] = {}
         self.native_runtime: _native.EffectRuntime | None = None
@@ -686,7 +687,9 @@ class OfflineEffects:
                         self._apply(actions[action_index])
                         action_index += 1
                     if self.stopped_at is not None:
-                        continue
+                        for action in actions[action_index:]:
+                            self._apply(action)
+                        break
                     self._modulate(frame)
                     audio, ended = self._process_frame(source_audio, i, frame)
                     if ended:
@@ -1258,6 +1261,9 @@ class OfflineEffects:
             raise ValueError("Unknown effect action")
 
     def _modulate(self, frame: int) -> None:
+        self.modulated.clear()
+        if not self.generator_graph.bindings:
+            return
         assert self.controls is not None
         values = self.controls.values(
             self.generator_graph,
@@ -1266,7 +1272,6 @@ class OfflineEffects:
             1,
         )
         self.contributions = {n[0]: float(v[0]) for n, v in values.items()}
-        self.modulated.clear()
 
     def _value(
         self, processor: audio_effects.Processor, name: str, frame: int

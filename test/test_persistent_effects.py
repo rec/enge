@@ -218,15 +218,24 @@ def test_native_stop_ends_a_frozen_tail_and_keeps_later_blocks_silent(
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
+    split, stop_at = 5003, 7201
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.FreezeAction(tick=9001, ordinal=0, processor="fx", frozen=True),
-        audio_effects.InputEndAction(tick=12003, ordinal=0, input="main"),
-        audio_effects.StopAction(tick=36017, ordinal=0),
+        audio_effects.FreezeAction(tick=2401, ordinal=0, processor="fx", frozen=True),
+        audio_effects.InputEndAction(tick=3603, ordinal=0, input="main"),
+        audio_effects.StopAction(tick=stop_at, ordinal=0),
+        audio_effects.ParameterAction(
+            tick=8401, ordinal=0, processor="fx", parameter="mix", value=0.25
+        ),
     ]
-    expected = effects.OfflineEffects(prepared).advance(inputs, actions, 0, 48000)
-    assert np.max(np.abs(expected[20000:36017])) > 0.01
-    assert not np.any(expected[36017:])
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    reference = effects.OfflineEffects(prepared)
+    expected = reference.advance(inputs, actions, 0, 48000)
+    saved = reference.snapshot()
+    assert saved.frame == 48000
+    assert saved.stopped_at == stop_at
+    assert saved.processors["fx"].parameters["mix"].target == 0.25
+    assert np.max(np.abs(expected[split:stop_at])) > 0.01
+    assert not np.any(expected[stop_at:])
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "frozen-stop.wav", actual, expected)
     check_audio(tmp_path / "frozen-replay.wav", replay, actual)
