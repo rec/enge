@@ -19,16 +19,20 @@ def deesser_graph() -> audio_effects.EffectGraph:
     )
 
 
-def sibilant_audio() -> np.ndarray:
+def sibilant_audio(
+    right_burst: tuple[int, int] = (12003, 18007),
+    left_burst: tuple[int, int] = (24007, 30011),
+    input_end: int = 36003,
+) -> np.ndarray:
     frames = np.arange(48000)
     time = frames / 48000
     left = 0.15 * np.sin(2 * np.pi * 220 * time)
     right = 0.1 * np.sin(2 * np.pi * 330 * time)
     burst = 0.4 * np.sin(2 * np.pi * 6000 * time)
-    right += burst * ((frames >= 12003) & (frames < 18007))
-    left += burst * ((frames >= 24007) & (frames < 30011))
+    right[slice(*right_burst)] += burst[slice(*right_burst)]
+    left[slice(*left_burst)] += burst[slice(*left_burst)]
     source = np.column_stack([left, right])
-    source[36003:] = 0
+    source[input_end:] = 0
     return source
 
 
@@ -76,6 +80,7 @@ def test_deesser_threshold_envelfo_and_warm_bypass_keep_detector_state(
     raw = deesser_graph().model_dump()
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
+    raw["envelfos"]["motion"]["rate"] = "8"
     target = {"name": "ess-compressor", "parameter": "threshold_db"}
     parameter = raw["modulation"]["parameters"][0]
     parameter.update(target=target, unit="db", minimum=-36, maximum=-12, default=-24)
@@ -84,29 +89,36 @@ def test_deesser_threshold_envelfo_and_warm_bypass_keep_detector_state(
     route["points"] = [{"input": -1, "amount": -6}, {"input": 1, "amount": 6}]
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
-    frames = np.arange(48000)
-    source = sibilant_audio()
-    threshold = -24 + 6 * np.where((frames // 12000) % 2 == 0, 1, -1)
-    wet = deesser_audio(source, threshold)
+    bypass_at, resume_at, input_end = 3753, 6757, 9003
+    frames = np.arange(input_end)
+    source = sibilant_audio((3003, 4507), (6007, 7511), input_end)
+    active = source[:input_end]
+    threshold = -24 + 6 * np.where((frames // 3000) % 2 == 0, 1, -1)
+    wet = deesser_audio(active, threshold)
     mix = (
-        1 - np.clip((frames - 15003) / 64, 0, 1) + np.clip((frames - 27007) / 64, 0, 1)
+        1
+        - np.clip((frames - bypass_at) / 64, 0, 1)
+        + np.clip((frames - resume_at) / 64, 0, 1)
     )
-    expected = (1 - mix[:, None]) * source + mix[:, None] * wet
+    expected = np.zeros_like(source)
+    expected[:input_end] = active + mix[:, None] * (wet - active)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.BypassAction(
-            tick=15003, ordinal=0, processor="ess-compressor", bypassed=True
+            tick=bypass_at, ordinal=0, processor="ess-compressor", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=27007, ordinal=0, processor="ess-compressor", bypassed=False
+            tick=resume_at, ordinal=0, processor="ess-compressor", bypassed=False
         ),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     for backend in BACKENDS:
         actual = effects.process_audio(
             prepared, {"main": source}, actions, backend, 997
         )
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=5503
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

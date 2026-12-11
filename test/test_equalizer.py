@@ -61,15 +61,16 @@ def test_shelf_tilt_and_parametric_band_preserve_tuning_and_resume(
     nyquist = 1 - 2 * (frames % 2)
     pivot = np.sin(2 * np.pi * frames / 48)
     source = 0.1 * np.column_stack([1 + nyquist, pivot])
-    source[37001:] = 0
+    split, input_end = 2393, 4801
+    source[input_end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=18011,
+            tick=1801,
             ordinal=i,
             processor="tone",
             parameter=parameter,
             value=value,
-            duration_frames=10000,
+            duration_frames=1000,
         )
         for i, (parameter, value) in enumerate(
             [
@@ -82,41 +83,40 @@ def test_shelf_tilt_and_parametric_band_preserve_tuning_and_resume(
     actions.extend(
         [
             audio_effects.ParameterAction(
-                tick=20001,
+                tick=2001,
                 ordinal=0,
                 processor="tone",
                 parameter="bell-frequency_hz",
                 value="1.5 kHz",
-                duration_frames=2048,
+                duration_frames=205,
             ),
             audio_effects.ParameterAction(
-                tick=25001,
+                tick=2501,
                 ordinal=0,
                 processor="tone",
                 parameter="bell-frequency_hz",
                 value=1000,
-                duration_frames=2048,
+                duration_frames=205,
             ),
-            audio_effects.InputEndAction(tick=37001, ordinal=0, input="main"),
+            audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
         ]
     )
     reference = effects.OfflineEffects(prepared)
     expected = reference.advance({"main": source}, actions, 0, 48000)
     assert reference.drained
-    for window, tilt in [(slice(4800, 9600), 6), (slice(30240, 35040), -6)]:
+    for window, tilt in [(slice(480, 960), 6), (slice(3360, 4320), -6)]:
         bass = np.mean(expected[window, 0]) / 0.1
         treble = np.mean(expected[window, 0] * nyquist[window]) / 0.1
         bell = np.sqrt(2 * np.mean(expected[window, 1] ** 2)) / 0.1
         np.testing.assert_allclose(
             [bass, treble, bell], 10 ** (np.array([-tilt, tilt, 3]) / 20), atol=1e-10
         )
-    assert np.any(expected[37001:37100])
-    assert not np.any(expected[42000:])
+    assert np.any(expected[input_end : input_end + 99])
+    assert not np.any(expected[input_end + 2000 :])
     for origin in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, origin)
         destination = "native" if origin == "numpy" else "numpy"
         resumed = effects.OfflineEffects(prepared, destination)
-        split = 23928
         blocks = [
             renderer.advance(
                 {"main": source[:split]},
@@ -143,7 +143,9 @@ def test_shelf_tilt_and_parametric_band_preserve_tuning_and_resume(
         check_audio(
             tmp_path / f"equalizer-{origin}.wav", np.concatenate(blocks), expected
         )
-    live, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    live, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "equalizer-live.wav", live, expected)
     np.testing.assert_array_equal(live, replay)
