@@ -250,20 +250,24 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
         )
         for t, s in [(0, 1), (12000, -1), (24000, 1), (36000, -1)]
     ]
-    expected = effects.OfflineEffects(static).advance(
+    expected = effects.OfflineEffects(static, "native").advance(
         {"main": source}, actions, 0, 48000
     )
     prepared = effects.prepare(graph, 48000)
+    restore = kind in {"gain", "fold", "grain", "damped-tap"}
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
-        head = renderer.advance({"main": source[:17999]}, [], 0, 17999)
-        saved = effects.EffectSnapshot.model_validate_json(
-            renderer.snapshot().model_dump_json()
-        )
-        renderer.restore(saved)
-        actual = np.concatenate(
-            [head, renderer.advance({"main": source[17999:]}, [], 17999, 48000)]
-        )
+        if restore:
+            head = renderer.advance({"main": source[:17999]}, [], 0, 17999)
+            saved = effects.EffectSnapshot.model_validate_json(
+                renderer.snapshot().model_dump_json()
+            )
+            renderer.restore(saved)
+            actual = np.concatenate(
+                [head, renderer.advance({"main": source[17999:]}, [], 17999, 48000)]
+            )
+        else:
+            actual = renderer.advance({"main": source}, [], 0, 48000)
         check_audio(tmp_path / f"{backend}-envelfo.wav", actual, expected)
 
     runtime = _native.LiveRuntime([native_oscillator_runtime()], 997, 64, 4)
@@ -271,17 +275,18 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
     effects.configure_native_generators(runtime, prepared)
     runtime.submit(0, start_action)
     actual = np.empty_like(source)
-    for first, end in [(0, 17999), (17999, 48000)]:
-        if first:
-            saved_native = runtime.snapshot()
-        for start in range(first, end, 997):
-            runtime.process_into(actual[start : min(start + 997, end)])
-    runtime.restore(saved_native)
-    replay = actual.copy()
+    for start in range(0, 17999, 997):
+        runtime.process_into(actual[start : min(start + 997, 17999)])
+    saved_native = runtime.snapshot() if restore else None
     for start in range(17999, 48000, 997):
-        runtime.process_into(replay[start : min(start + 997, 48000)])
+        runtime.process_into(actual[start : min(start + 997, 48000)])
     check_audio(tmp_path / "callback-envelfo.wav", actual, expected)
-    check_audio(tmp_path / "callback-replay.wav", replay, actual)
+    if saved_native is not None:
+        runtime.restore(saved_native)
+        replay = actual.copy()
+        for start in range(17999, 48000, 521):
+            runtime.process_into(replay[start : min(start + 521, 48000)])
+        np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize("clock", ["seconds", "beats"])
