@@ -19,11 +19,12 @@ def test_enhancer_matches_independent_transfers_and_aligned_dry_mix(
     )
     prepared = effects.prepare(graph, 48000)
     assert prepared.latency_frames == 48
+    input_end, split = 2403, 3803
     time = np.arange(48000) / 48000
     source = np.column_stack(
         [0.4 * np.sin(2 * np.pi * f * time) + 0.1 for f in (997, 7001)]
     )
-    source[12003:] = 0
+    source[input_end:] = 0
     size = 131072
     z = np.exp(-2j * np.pi * np.arange(size // 2 + 1) / size)
     g = np.tan(np.pi * 2000 / 48000)
@@ -42,7 +43,7 @@ def test_enhancer_matches_independent_transfers_and_aligned_dry_mix(
     dry = np.vstack([np.zeros((48, 2)), source[:-48]])
     expected = dry + 0.25 * wet
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=12003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
@@ -50,18 +51,20 @@ def test_enhancer_matches_independent_transfers_and_aligned_dry_mix(
     ]
     for origin, target in pairs:
         first = effects.OfflineEffects(prepared, origin)
-        head = first.advance({"main": source[:23928]}, actions, 0, 23928)
+        head = first.advance({"main": source[:split]}, actions, 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
         )
         second = effects.OfflineEffects(prepared, target)
         second.restore(saved)
-        tail = second.advance({"main": source[23928:]}, [], 23928, 48000)
+        tail = second.advance({"main": source[split:]}, [], split, 48000)
         assert second.drained
         check_audio(
             tmp_path / f"{origin}-{target}.wav", np.vstack([head, tail]), expected
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

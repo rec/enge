@@ -137,22 +137,24 @@ def test_limiter_ceiling_ramp_aligns_with_its_own_and_upstream_audio_latency(
     )
     prepared = effects.prepare(graph, 48000)
     assert prepared.latency_frames == 288
+    ramp_start, input_end = 1200, 3603
     source = np.tile([2.0, 1.0], (48000, 1))
-    source[24003:] = 0
+    source[input_end:] = 0
     frames = np.arange(48000)
-    ceiling = 10 ** ((-1 - 11 * np.clip((frames - 12288) / 1000, 0, 1)) / 20)
+    ramp = np.clip((frames - ramp_start - 288) / 1000, 0, 1)
+    ceiling = 10 ** ((-1 - 11 * ramp) / 20)
     expected = ceiling[:, None] * np.array([1, 0.5])
-    expected[:288] = expected[24291:] = 0
+    expected[:288] = expected[input_end + 288 :] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12000,
+            tick=ramp_start,
             ordinal=0,
             processor="limit",
             parameter="ceiling_db",
             value=-12,
             duration_frames=1000,
         ),
-        audio_effects.InputEndAction(tick=24003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     for backend in BACKENDS:
         actual = effects.process_audio(
@@ -163,7 +165,9 @@ def test_limiter_ceiling_ramp_aligns_with_its_own_and_upstream_audio_latency(
             np.abs(actual) <= ceiling[:, None] * (1 + 8 * np.finfo(float).eps)
         )
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=1903
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

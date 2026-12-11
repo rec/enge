@@ -136,23 +136,25 @@ def test_sidechain_ducks_only_the_wet_send(tmp_path: Path, wet_processor: str) -
         maximum_block_frames=48000,
     )
     prepared = effects.prepare(graph, 48000)
+    key_start, key_end, main_end = 2400, 4800, 6200
     frames = np.arange(48000)
     source = np.column_stack(
         [0.2 * np.sin(2 * np.pi * f * frames / 48000) for f in (220, 333)]
     )
-    source[31000:] = 0
-    key = np.repeat([0.0, 1.0, 0.0, 0.0], 12000)[:, None]
-    source_end = audio_effects.InputEndAction(tick=31000, ordinal=0, input="main")
+    source[main_end:] = 0
+    key = np.zeros((48000, 1))
+    key[key_start:key_end] = 1
+    source_end = audio_effects.InputEndAction(tick=main_end, ordinal=0, input="main")
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=24000, ordinal=0, input="detector"),
+        audio_effects.InputEndAction(tick=key_end, ordinal=0, input="detector"),
         source_end,
     ]
     wet_only = effects.OfflineEffects(effects.prepare(wet, 48000)).advance(
         {"main": source}, [source_end], 0, 48000
     )
-    attack = -10 * (1 - np.exp(-np.arange(1, 12001) / 240))
-    release = attack[-1] * np.exp(-np.arange(1, 24001) / 480)
-    reduction = np.concatenate([np.zeros(12000), attack, release])
+    attack = -10 * (1 - np.exp(-np.arange(1, key_end - key_start + 1) / 240))
+    release = attack[-1] * np.exp(-np.arange(1, 48000 - key_end + 1) / 480)
+    reduction = np.concatenate([np.zeros(key_start), attack, release])
     expected = source + wet_only * 10 ** (reduction[:, None] / 20)
     inputs = {"main": source, "detector": key}
     for backend in ("numpy", "native"):
@@ -160,7 +162,7 @@ def test_sidechain_ducks_only_the_wet_send(tmp_path: Path, wet_processor: str) -
             inputs, actions, 0, 48000
         )
         check_audio(tmp_path / f"wet-send-{backend}.wav", actual, expected)
-    actual, replay, _ = callback_audio(prepared, inputs, actions)
+    actual, replay, _ = callback_audio(prepared, inputs, actions, split=key_end - 72)
     check_audio(tmp_path / "wet-send-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
 

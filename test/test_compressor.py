@@ -1,3 +1,4 @@
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -49,6 +50,8 @@ def compressor_audio(
     inputs: dict[str, np.ndarray],
     actions: list[audio_effects.EffectAction],
     backend: Literal["numpy", "native", "callback"],
+    *,
+    split: int = 23928,
 ) -> tuple[np.ndarray, np.ndarray]:
     runtime = _native.LiveRuntime.empty(48000, 2, 997, 128)
     renderer = effects.OfflineEffects(
@@ -60,8 +63,8 @@ def compressor_audio(
         )
         effects.configure_native_generators(runtime, prepared)
     actual = np.empty((48000, 2))
-    for start in range(0, 48000, 997):
-        end = min(start + 997, 48000)
+    boundaries = (*range(0, split, 997), *range(split, 48000, 997), 48000)
+    for start, end in pairwise(boundaries):
         batch = [a for a in actions if start <= a.tick < end]
         if backend == "callback":
             if batch:
@@ -76,7 +79,7 @@ def compressor_audio(
             actual[start:end] = renderer.advance(
                 {n: a[start:end] for n, a in inputs.items()}, batch, start, end
             )
-        if end == 23928:
+        if end == split:
             saved = runtime.snapshot() if backend == "callback" else renderer.snapshot()
     if backend == "callback":
         runtime.restore(saved)
@@ -85,7 +88,7 @@ def compressor_audio(
             effects.EffectSnapshot.model_validate_json(saved.model_dump_json())
         )
     replay = actual.copy()
-    for start in range(23928, 48000, 997):
+    for start in range(split, 48000, 997):
         end = min(start + 997, 48000)
         batch = [a for a in actions if start <= a.tick < end]
         if backend == "callback":
@@ -165,7 +168,7 @@ def test_compressor_envelfo_threshold_and_automation_follow_same_frame_clock(
         "rise": {
             "kind": "envelope",
             "initial": 0,
-            "segments": [{"duration": "1 s", "to": 1}],
+            "segments": [{"duration": "1/8 s", "to": 1}],
         }
     }
     raw["bindings"] = [{"kind": "envelfo", "name": "rise", "reference": "rise"}]
@@ -194,34 +197,41 @@ def test_compressor_envelfo_threshold_and_automation_follow_same_frame_clock(
     }
     raw["processors"][0]["knee_db"] = 0
     graph = audio_effects.EffectGraph.model_validate(raw)
-    makeup = np.minimum(np.maximum(np.arange(48000) - 12000, 0), 6000) / 6000 * 6
-    bypass = np.ones(48000)
-    bypass[20000:26000] = 1 - np.minimum(np.arange(6000) / 64, 1)
-    bypass[26000:] = np.minimum(np.arange(22000) / 64, 1)
-    wet_gain = 10 ** ((0.75 * (-12 + 12 * np.arange(48000) / 48000) + makeup) / 20)
+    ramp_start, bypass_at, resume_at, stop_at = 1500, 2500, 3250, 6000
+    frames = np.arange(stop_at)
+    makeup = 6 * np.clip((frames - ramp_start) / 750, 0, 1)
+    bypass = (
+        1
+        - np.clip((frames - bypass_at) / 64, 0, 1)
+        + np.clip((frames - resume_at) / 64, 0, 1)
+    )
+    wet_gain = 10 ** ((0.75 * (-12 + 12 * frames / stop_at) + makeup) / 20)
     carrier = np.tile([0.25, -0.5], (48000, 1))
-    expected = carrier * ((1 - bypass) + bypass * wet_gain)[:, None]
+    expected = np.zeros_like(carrier)
+    expected[:stop_at] = carrier[:stop_at] * ((1 - bypass) + bypass * wet_gain)[:, None]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12000,
+            tick=ramp_start,
             ordinal=0,
             processor="duck",
             parameter="makeup_db",
             value=6,
-            duration_frames=6000,
+            duration_frames=750,
         ),
         audio_effects.BypassAction(
-            tick=20000, ordinal=0, processor="duck", bypassed=True
+            tick=bypass_at, ordinal=0, processor="duck", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=26000, ordinal=0, processor="duck", bypassed=False
+            tick=resume_at, ordinal=0, processor="duck", bypassed=False
         ),
+        audio_effects.StopAction(tick=stop_at, ordinal=0),
     ]
     actual, replay = compressor_audio(
         effects.prepare(graph, 48000),
         {"main": carrier, "side": np.ones((48000, 1))},
         actions,
         implementation,
+        split=3061,
     )
     check_audio(tmp_path / "modulation.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)
