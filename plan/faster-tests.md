@@ -1,0 +1,42 @@
+# Make the enge test suite affordable
+
+Aim for **100× less aggregate CPU** for the routine whole-project test run, with **three minutes elapsed or less** on the baseline machine. If measurement confirms 150 CPU minutes today, the CPU target is 90 seconds across all processes. Treat three CPU minutes as an intermediate milestone. Measure both the routine run and the cost of running every retained qualification case. Moving cases out of the default run saves developer time but earns no credit toward speeding up the complete workload.
+
+## What the baseline tells us
+
+The December 11 report, `sticky-range-latch-full.xml`, recorded 4,025 cases and 16m 16s elapsed. Its 124.6 summed testcase minutes include worker contention. They identify where to investigate but cannot establish a CPU speedup.
+
+| Module group | Summed minutes | First investigation |
+| --- | ---: | --- |
+| Yamaha | 68.8 | Scoped controls alone cost 19.9 minutes across 18 cases. Two TX81Z shared-clock cases cost 5.2 minutes. |
+| Effects and processing | 30.9 | Effect/enveLFO integration, waveshaper and persistent effects together cost 15.5 minutes. |
+| Modulation, envelopes and Patch execution | 12.1 | LFO instruments, latch, slew and threshold repeatedly render control trajectories. |
+| Sampler-named modules | 5.5 | Native sample generators lead this group. Audit repeated preparation and reference renders. |
+| Runtime, routing, mixing and I/O | 4.8 | Measure runtime tests, imports and worker startup separately. |
+| General synthesis | 2.5 | Inspect FM and noise after the larger groups. |
+
+Even eliminating every Yamaha test would leave about 56 summed minutes. Re-rank the entire suite after each change.
+
+## Implementation order
+
+1. **Establish CPU baselines.** Record revision, hardware, available cores, Python version, Rust build profile, allocation-audit setting and worker count. Time the existing suite from invocation through worker exit with an OS process-tree timer that includes child user and system CPU. On macOS, validate the totals from `/usr/bin/time -l` against a serial run and a small parallel run before relying on worker accounting. Keep pytest XML for per-case elapsed time. Separate build time, collection, and execution. Compare warm runs with identical settings. Profile one slow scoped-control case and one effect/enveLFO case serially to distinguish synthesis, expected-output construction, state serialization and WAV I/O.
+
+2. **Remove repeated calculations first.** Start in `test/test_yamaha_instrument.py`. The largest test builds expected audio for two voices, renders the restored instrument, and renders it uninterrupted for each of three models × three scopes × two filter positions. Test routing destinations, ramp boundaries and filter order directly where those behaviors are defined. Keep end-to-end WAV cases for each distinct renderer and a case where moving the filter changes the audible result. Compare uninterrupted and restored output using different block partitions. Where several cases genuinely need the same expected signal, compute it once per identical input or reuse the existing pinned reference. Share immutable data only. Construct fresh mutable renderers for each case.
+
+3. **Reduce parameter density deliberately.** Inventory each expensive matrix by the defect each axis can reveal. Keep endpoints, a representative interior value, discontinuities, known failing combinations and interactions that change routing or arithmetic. Cover independent dimensions separately. For example, TX81Z and WT11 share a four-operator core. Exercise the core matrix once and keep WT11-specific pressure and pitch-envelope cases. Retain cheap exhaustive checks for discrete algorithm wiring. Run expensive full-note sweeps explicitly when qualifying renderer changes. Record the command and cases moved, and report their cost separately. Keep every genuine audio regression at 48 kHz and at least one second. Use direct assertions for control, decoding and state-machine rules that require no audio.
+
+4. **Move measured DSP loops into Rust.** Profile again after slimming the tests. Start with the shared TX81Z/WT11 envelope and operator chip-tick loops if they still dominate, then the DX7 frame/operator loop. Reuse existing Rust kernels where available. Pass a block of frames or chip ticks per Python call and preserve integer arithmetic, feedback history and fractional clock remainders across calls. Replace the production hot loop, retaining independent pinned vectors as the oracle. Verify exact integer output and state at onset, release, feedback and a nonaligned snapshot split. Benchmark one voice and overlapping voices through normal offline playback before and after each port.
+
+5. **Apply the same approach to effects and the remaining modules.** In `test_effect_envelfo.py`, compute an independent automation reference once for each distinct input and reuse it across NumPy, native offline and live checks. Exercise same-frame event order, snapshot continuation and callback allocation auditing on representative graphs. Keep effect-specific latency, feedback, tail and oversampling assertions in their own tests. In waveshaper and persistent-effects matrices, retain backend directions that exercise distinct state conversion and remove cases that repeat identical processing. Profile the remaining generators, sampler and runtime before choosing further Rust work. Keep independent reference calculations separate from the implementation under test.
+
+6. **Tune the runner last.** Compare serial execution, a small fixed worker pool and the current automatic worker count. Choose using both CPU and elapsed time. Count collection, duplicated session fixtures, native-extension loading and WAV I/O. Only introduce fixture caching or change worker settings where measured savings exceed the overhead. Account for new Cargo tests in the same CPU budget so shifting assertions to Rust cannot hide their cost.
+
+## Acceptance
+
+For each implementation commit, report before/after CPU and elapsed time for the affected group, the number of cases retained or moved, and which remaining assertion catches each removed case's failure. For the largest reductions, deliberately perturb a routing scope, clock remainder or snapshot field locally and confirm a retained test fails. Preserve independent reference comparisons and the callback heap audit.
+
+At the end, compare three warm runs of the baseline and candidate on the same machine and report medians, build settings, default suite contents and complete qualification cost. Publish the measured speedup and the largest remaining costs. A 100× result requires baseline aggregate CPU divided by candidate aggregate CPU to reach 100 for the stated workload.
+
+## Additional work beyond the prompt
+
+None.
