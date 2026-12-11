@@ -1202,6 +1202,12 @@ class _Cursor:
                 if self.direction == 1
                 else definition.slice.start_frame + 1
             )
+        self.linear_lookahead = (
+            loop is None
+            and definition.terminal_frame is None
+            and self.end_hold_entry is None
+            and definition.repeat_span_frames is None
+        )
 
     def snapshot(self, frame: int) -> SampleState:
         return SampleState(
@@ -1467,9 +1473,15 @@ class _Cursor:
         first = self.read()
         if not fraction:
             return first
+        next_index = self.index + self.direction
+        if (
+            self.linear_lookahead
+            and self.selection.start_frame <= next_index < self.selection.end_frame
+        ):
+            return first + fraction * (self.definition.samples[next_index] - first)
         # Lookahead cannot commit a transition a later release might cancel.
         following = copy(self)
-        following.index += following.direction
+        following.index = next_index
         following.position = 0
         if self.active_terminal_entry is None and self.pending_repeat_span is None:
             following.settle(frame)
