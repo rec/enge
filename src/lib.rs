@@ -21,6 +21,7 @@ mod queue;
 mod runtime;
 mod sampler;
 mod score_library;
+mod yamaha;
 
 use numpy::ndarray::Array2;
 use numpy::{
@@ -240,6 +241,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         performance::prepare_tx81z_algorithm,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(yamaha::render_tx81z_operators, module)?)?;
     module.add_function(wrap_pyfunction!(
         performance::prepare_dx7_operators,
         module

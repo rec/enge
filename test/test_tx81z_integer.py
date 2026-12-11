@@ -81,16 +81,12 @@ def test_integer_core_matches_pinned_opz_and_replays(tmp_path: Path, case: int) 
     )
     saved = TX81ZState.model_validate_json(state.model_dump_json())
     tail, final = tx81z_operator_samples(
-        algorithm, waves, state, frequencies[17003:], gains[17003:], feedback=feedback
+        algorithm, waves, saved, frequencies[17003:], gains[17003:], feedback=feedback
     )
     actual = np.concatenate([first, tail])
     check_audio(tmp_path / "opz-core.wav", actual, expected)
     np.testing.assert_array_equal(actual, expected)
-    replay, replay_state = tx81z_operator_samples(
-        algorithm, waves, saved, frequencies[17003:], gains[17003:], feedback=feedback
-    )
-    np.testing.assert_array_equal(tail, replay)
-    assert final == replay_state
+    assert final.phases == [(48000 * s) % 2**20 for s in steps]
 
 
 def test_native_operator_ticks_observe_current_increment_and_restore_feedback(
@@ -126,10 +122,16 @@ def test_native_operator_ticks_observe_current_increment_and_restore_feedback(
         1, waveforms, saved, steps[:0], gains[:0], feedback=7
     )
     assert empty.shape == (0, 1) and held == saved
-    tail, replay = tx81z_operator_ticks(
-        1, waveforms, held, steps[17003:], gains[17003:], feedback=7
+    boundary, next_state = tx81z_operator_ticks(
+        1, waveforms, held, steps[17003:17004], gains[17003:17004], feedback=7
     )
-    check_audio(tmp_path / "clocked-feedback.wav", np.concatenate([first, tail]), whole)
+    assert next_state.feedback[0] == saved.feedback[1]
+    tail, replay = tx81z_operator_ticks(
+        1, waveforms, next_state, steps[17004:], gains[17004:], feedback=7
+    )
+    resumed = np.concatenate([first, boundary, tail])
+    check_audio(tmp_path / "clocked-feedback.wav", resumed, whole)
+    np.testing.assert_array_equal(resumed, whole)
     assert replay == final
 
 

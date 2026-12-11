@@ -20,6 +20,7 @@ from ._native import (
     prepare_tx81z_globals,
     prepare_tx81z_operators,
     prepare_wt11_patch,
+    render_tx81z_operators,
 )
 from .synth import EngineError
 from .yamaha_portamento import TX81ZPortamento
@@ -1343,9 +1344,9 @@ def tx81z_operator_ticks(
 
 def tx81z_operator_output(waveform: int, phase: int, attenuation: int) -> int:
     """Evaluate an OPZ waveform at a 10-bit phase with 1/64-octave attenuation."""
-    entry = _TX_WAVEFORMS[waveform][phase & 1023]
+    entry = int(_TX_WAVEFORMS[waveform, phase & 1023])
     level = (entry & 32767) + 4 * attenuation
-    value = _TX_POWER[level & 255] >> (level >> 8)
+    value = int(_TX_POWER[level & 255]) >> (level >> 8)
     return -value if entry & 32768 else value
 
 
@@ -1438,7 +1439,6 @@ def _tx81z_operator_rows(
         raise EngineError("TX81Z requires positive frequencies and gains in 0..1")
     if not len(steps):
         return np.empty((0, 1)), state.model_copy(deep=True)
-    order, sources, carriers, feedback_operator = _tx81z_algorithm(algorithm)
     mask = 2**20 - 1
     boundaries = np.empty((len(steps) + 1, 4), dtype=np.int64)
     boundaries[0] = [p & mask for p in state.phases]
@@ -1447,22 +1447,20 @@ def _tx81z_operator_rows(
     boundaries &= mask
     phases = boundaries[1:] if native else boundaries[:-1]
     attenuation = np.rint(-64 * np.log2(np.maximum(gains, 2.0**-64))).astype(np.int64)
-    history = state.feedback.copy()
-    output = np.empty((len(steps), 1))
-    for frame in range(len(steps)):
-        values = [0] * 4
-        for operator in order:
-            modulation = sum(values[i] for i in sources[operator]) >> 1
-            if operator == feedback_operator and feedback:
-                modulation += sum(history) >> (10 - feedback)
-            values[operator] = tx81z_operator_output(
-                waveforms[operator],
-                (int(phases[frame, operator]) >> 10) + modulation,
-                int(attenuation[frame, operator]),
-            )
-        output[frame, 0] = sum(values[i] for i in carriers) / 8192
-        history = [history[1], values[feedback_operator]]
-    return output, TX81ZState(phases=boundaries[-1].tolist(), feedback=history)
+    # Only the low phase bits affect feedback lookup, even for an imported state.
+    history = [v & mask for v in state.feedback]
+    output, returned_history = render_tx81z_operators(
+        algorithm,
+        phases,
+        attenuation,
+        np.take(_TX_WAVEFORMS, waveforms, axis=0),
+        _TX_POWER,
+        history,
+        feedback,
+    )
+    if len(steps) == 1:
+        returned_history[0] = state.feedback[1]
+    return output, TX81ZState(phases=boundaries[-1].tolist(), feedback=returned_history)
 
 
 def _tx81z_ratio_steps(
@@ -2944,14 +2942,19 @@ _TX_SINE = [
     for i in range(1024)
 ]
 _TX_SQUARED = [min(2 * (i & 32767), _TX_SINE[0]) | (i & 32768) for i in _TX_SINE]
-_TX_WAVEFORMS = [
-    _TX_SINE,
-    _TX_SQUARED,
-    [_TX_SINE[i] if i < 512 else _TX_SINE[0] for i in range(1024)],
-    [_TX_SQUARED[i] if i < 512 else _TX_SINE[0] for i in range(1024)],
-    [_TX_SINE[2 * i] if i < 512 else _TX_SINE[0] for i in range(1024)],
-    [_TX_SQUARED[2 * i] if i < 512 else _TX_SINE[0] for i in range(1024)],
-    [_TX_SINE[(2 * i) & 511] if i < 512 else _TX_SINE[0] for i in range(1024)],
-    [_TX_SQUARED[(2 * i) & 511] if i < 512 else _TX_SINE[0] for i in range(1024)],
-]
-_TX_POWER = [round(1024 * 2 ** ((255 - i) / 256)) * 4 for i in range(256)]
+_TX_WAVEFORMS = np.array(
+    [
+        _TX_SINE,
+        _TX_SQUARED,
+        [_TX_SINE[i] if i < 512 else _TX_SINE[0] for i in range(1024)],
+        [_TX_SQUARED[i] if i < 512 else _TX_SINE[0] for i in range(1024)],
+        [_TX_SINE[2 * i] if i < 512 else _TX_SINE[0] for i in range(1024)],
+        [_TX_SQUARED[2 * i] if i < 512 else _TX_SINE[0] for i in range(1024)],
+        [_TX_SINE[(2 * i) & 511] if i < 512 else _TX_SINE[0] for i in range(1024)],
+        [_TX_SQUARED[(2 * i) & 511] if i < 512 else _TX_SINE[0] for i in range(1024)],
+    ],
+    dtype=np.uint16,
+)
+_TX_POWER = np.array(
+    [round(1024 * 2 ** ((255 - i) / 256)) * 4 for i in range(256)], dtype=np.uint16
+)

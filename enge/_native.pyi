@@ -708,6 +708,15 @@ def prepare_tx81z_additional_globals(additional: bytes) -> tuple[int, int, int]:
 def prepare_tx81z_algorithm(
     number: int,
 ) -> tuple[list[int], list[list[int]], list[int], int]: ...
+def render_tx81z_operators(
+    algorithm: int,
+    phases: np.ndarray,
+    attenuation: np.ndarray,
+    waveforms: np.ndarray,
+    power: np.ndarray,
+    history: list[int],
+    feedback: int,
+) -> tuple[np.ndarray, list[int]]: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[
