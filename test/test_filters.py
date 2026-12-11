@@ -17,27 +17,37 @@ def matrix_filter(
     """Independent oracle: explicitly solve the coupled trapezoidal equations."""
     audio = samples.copy()
     for j, definition in enumerate(definitions):
+        cutoff, q = values[:, j].T
+        g = np.tan(np.pi * cutoff / 48000)
+        diagonal = 1 + g / q
+        # Invert [[1 + g/q, g], [-g, 1]] directly. The coefficients are
+        # shared across channels and stages, but each has its own state.
+        determinant = diagonal + g * g
+        coefficients = list(
+            zip(g.tolist(), diagonal.tolist(), determinant.tolist(), strict=True)
+        )
         for _ in range(definition.stages):
-            state = np.zeros((2, audio.shape[1]))
-            for i, (cutoff, q) in enumerate(values[:, j]):
-                g = np.tan(np.pi * cutoff / 48000)
-                rhs = state.copy()
-                rhs[0] += g * audio[i]
-                # Invert [[1 + g/q, g], [-g, 1]] directly. This remains
-                # independent from the engine's state-variable recurrence and
-                # avoids 48,000 tiny general-purpose LAPACK calls per vector.
-                determinant = 1 + g / q + g * g
-                band = (rhs[0] - g * rhs[1]) / determinant
-                low = (g * rhs[0] + (1 + g / q) * rhs[1]) / determinant
-                state = 2 * np.vstack([band, low]) - state
-                if definition.response == "lowpass":
-                    audio[i] = low
-                elif definition.response == "highpass":
-                    audio[i] -= band / q + low
-                elif definition.response == "bandpass":
-                    audio[i] = band / q
-                else:
-                    audio[i] -= band / q
+            band = np.empty_like(audio)
+            low = np.empty_like(audio)
+            for channel in range(audio.shape[1]):
+                band_state = low_state = 0.0
+                signal = audio[:, channel].tolist()
+                for i, (sample, (step, diag, det)) in enumerate(
+                    zip(signal, coefficients, strict=True)
+                ):
+                    rhs = band_state + step * sample
+                    band[i, channel] = band_value = (rhs - step * low_state) / det
+                    low[i, channel] = low_value = (step * rhs + diag * low_state) / det
+                    band_state = 2 * band_value - band_state
+                    low_state = 2 * low_value - low_state
+            if definition.response == "lowpass":
+                audio = low
+            elif definition.response == "highpass":
+                audio -= band / q[:, None] + low
+            elif definition.response == "bandpass":
+                audio = band / q[:, None]
+            else:
+                audio -= band / q[:, None]
     return audio
 
 
