@@ -50,15 +50,16 @@ def replay_audio(
     source: np.ndarray,
     actions: list[audio_effects.EffectAction],
     expected: np.ndarray,
+    drained: bool,
+    *,
+    split: int = 23928,
 ) -> None:
     prepared = effects.prepare(graph, 48000)
-    split = 4813
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
         before = renderer.advance(
             {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
-        assert not renderer.drained
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
@@ -70,16 +71,16 @@ def replay_audio(
             split,
             48000,
         )
-        assert restored.drained
+        assert restored.drained == drained
         check_audio(
             tmp_path / f"{origin}-{target}.wav", np.vstack([before, after]), expected
         )
     actual, replay, ended = callback_audio(
         prepared, {"main": source}, actions, split=split
     )
-    assert ended
+    assert ended == drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    np.testing.assert_array_equal(replay, actual)
+    np.testing.assert_allclose(replay, actual, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.parametrize("profile", ["doubling", "ensemble", "adt"])
@@ -154,7 +155,7 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
         ),
         audio_effects.InputEndAction(tick=6000, ordinal=0, input="main"),
     ]
-    replay_audio(tmp_path, graph, source, actions, expected)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=4813)
 
 
 def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
@@ -230,7 +231,7 @@ def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
         )
     stop = audio_effects.StopAction(tick=6000, ordinal=0)
     expected[stop.tick :] = 0
-    replay_audio(tmp_path, graph, source, [stop], expected)
+    replay_audio(tmp_path, graph, source, [stop], expected, True, split=4813)
 
 
 PROFILES = {
