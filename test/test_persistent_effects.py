@@ -172,8 +172,8 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     raw["envelfos"]["motion"] = {
         "kind": "envelope",
         "initial": 0,
-        "segments": [{"duration": "1/4 s", "to": 1}, {"duration": None}],
-        "release": [{"duration": "1/4 s", "to": 0}],
+        "segments": [{"duration": "1/20 s", "to": 1}, {"duration": None}],
+        "release": [{"duration": "1/20 s", "to": 0}],
     }
     raw["modulation"]["sources"][0]["minimum"] = 0
     raw["modulation"]["routes"][0]["points"] = [
@@ -183,21 +183,24 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
+    input_end = 2403
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=12003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     reference = effects.OfflineEffects(prepared)
     expected = reference.advance(inputs, actions, 0, 48000)
-    assert np.max(np.abs(expected[:12003])) > 0.01
+    assert np.max(np.abs(expected[:input_end])) > 0.01
     assert reference.drained
     native = effects.OfflineEffects(prepared, "native")
     offline = native.advance(inputs, actions, 0, 48000)
     assert native.drained
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    actual, replay, drained = callback_audio(
+        prepared, inputs, actions, split=input_end + 1
+    )
     assert drained
     check_audio(tmp_path / "offline-end.wav", offline, expected)
     check_audio(tmp_path / "callback-end.wav", actual, expected)
-    check_audio(tmp_path / "callback-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_native_stop_ends_a_frozen_tail_and_keeps_later_blocks_silent(
