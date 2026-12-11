@@ -34,7 +34,7 @@ addopts = "-n auto --dist=worksteal"
 
 [tool.uv]
 override-dependencies = [
-    "ufor @ git+ssh://git@github.com/rec/ufor.git@ee24148e0363a023ad5bda5b1d8960522dcce5de",
+    "ufor @ git+ssh://git@github.com/rec/ufor.git@b60b4fc8c191ad8181d1dabc5b85bcb1cb0ca88c",
 ]
 
 [tool.uv.sources]
