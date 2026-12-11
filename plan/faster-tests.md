@@ -173,6 +173,25 @@ The largest groups in this report were effect generator automation
 corresponding `.time` file. Matched historical CPU, repeat measurements on
 an idle host, and full qualification timings remain pending.
 
+## Worker comparison for the latest changed tests
+
+At `03abf46`, all 85 affected cases passed in three runs with the same
+allocation-audited build. The selection covers effect input end, effect
+snapshot conversion, warm bypass, generator automation, latch, threshold,
+and slew.
+
+| Workers | Elapsed | Aggregate CPU |
+| ---: | ---: | ---: |
+| Serial | 21.14 s | 21.00 s |
+| 4 | 9.86 s | 31.51 s |
+| 6 | 6.42 s | 30.27 s |
+
+Serial execution used the least CPU on this selection. Six workers took
+about one third of the elapsed time and used 44% more CPU. The selection
+does not establish the best default worker count for the whole suite.
+Results are in `target/faster-tests-runner-probe-{serial,4w,6w}.xml` with
+matching `.time` files.
+
 ## Additional work beyond the prompt
 
 None.
