@@ -283,6 +283,7 @@ they compare audio.
 | `ca762d4` | 63 | 11.68 s | 11.32 s | Scalar route mapping and validation, native input endings, and effect and Latch snapshots |
 | `828e1ac` | 31 | 7.64 s | 6.61 s | Curved envelope attack and release at fractional boundaries, input endings, and cross-backend snapshot continuation |
 | `5d88d39` | 94 | 15.32 s | 13.24 s | Latch, Slew, Threshold and division, including delivery order, restored state, and voice-slot reuse |
+| `2d63ff1` | 1 | 4.15 s | 2.56 s | Independent highpass and notch transfer functions, passband, drain, and both snapshot directions |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -364,6 +365,17 @@ instrumentation overhead. Evidence is in
 `target/faster-tests-envelope-after.prof`,
 `target/faster-tests-patch-cached.prof`, and the corresponding
 `target/faster-tests-{envelope,patch-cached}-profile.xml` reports.
+
+## Constant-pitch experiment
+
+A prototype evaluated constant tuning once per span and used NumPy
+arrays for exact integer-phase spans. All 149 affected cases passed,
+including square-wave transitions across snapshots. Aggregate CPU stayed
+at 16.34 and 16.33 seconds before and after the change, respectively.
+Elapsed time was 16.66 and 16.87 seconds. The prototype was discarded
+because this selection showed no meaningful saving. Reports are
+`target/faster-tests-constant-phase-{before,after}.xml` with
+corresponding `.time` files.
 
 ## Additional work beyond the prompt
 
