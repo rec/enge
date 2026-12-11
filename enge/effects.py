@@ -618,7 +618,7 @@ class OfflineEffects:
         self._reference_nodes = [
             (processors[n], processor_ports[n]) for n in definition.order
         ]
-        self.waveshaper_coefficients = np.asarray(waveshaper.halfband_coefficients())
+        self.waveshaper_coefficients = waveshaper.halfband_coefficients()
         self.frequency_shifter_coefficients = np.asarray(
             frequency_shifter.coefficients()
         )

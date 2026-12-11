@@ -1,6 +1,7 @@
 """Four-times oversampling with a fixed linear-phase half-band profile."""
 
 from math import cos, pi, sin
+from operator import itemgetter
 from typing import Literal
 
 import numpy as np
@@ -20,20 +21,23 @@ class WaveshaperState(BaseModel):
 
 def initial_state(channels: int) -> WaveshaperState:
     return WaveshaperState(
-        histories=[[[0.0] * channels for _ in range(65)] for _ in range(4)],
+        histories=[
+            [[0.0] * channels for _ in range(HALFBAND_LENGTH)] for _ in range(4)
+        ],
         writes=[0] * 4,
         dry_history=[[0.0] * channels for _ in range(WAVESHAPER_LATENCY_FRAMES)],
     )
 
 
-def halfband_coefficients() -> list[float]:
+def halfband_coefficients() -> np.ndarray:
+    """Prepare coefficients in the same order as the compact ring reads."""
     values = [
-        (0.5 if n == 32 else sin(pi * (n - 32) / 2) / (pi * (n - 32)) if n % 2 else 0.0)
+        (0.5 if n == 32 else sin(pi * (n - 32) / 2) / (pi * (n - 32)))
         * (0.42 - 0.5 * cos(2 * pi * n / 64) + 0.08 * cos(4 * pi * n / 64))
-        for n in range(65)
+        for n in ACTIVE_TAPS
     ]
     total = sum(values)
-    return [v / total for v in values]
+    return np.asarray(values) / total
 
 
 def process(
@@ -46,7 +50,7 @@ def process(
     coefficients: np.ndarray,
     ended: bool,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
-    if not np.all(np.isfinite(source)):
+    if not np.isfinite(source).all():
         raise ValueError("Non-finite waveshaper input")
     dry = np.asarray(state.dry_history[state.dry_write])
     state.dry_history[state.dry_write] = source.tolist()
@@ -71,7 +75,7 @@ def process(
     drained = ended and state.remaining == 0
     state.remaining = max(0, state.remaining - 1) if ended else 96
     wet *= gain
-    if not np.all(np.isfinite(wet)):
+    if not np.isfinite(wet).all():
         raise ValueError("Non-finite waveshaper output")
     return dry, wet, drained
 
@@ -95,13 +99,21 @@ def _filter(
 ) -> np.ndarray:
     history = state.histories[stage]
     write = state.writes[stage]
-    if not np.all(np.isfinite(source)):
+    if not np.isfinite(source).all():
         raise ValueError("Non-finite waveshaper input")
     history[write] = source.tolist()
     # Dot products provide an independent vector realization of the Rust FIR.
-    values = np.asarray(history[write::-1] + history[:write:-1])
+    values = np.asarray(RING_READS[write](history))
     result = coefficients @ values
-    if not np.all(np.isfinite(result)):
+    if not np.isfinite(result).all():
         raise ValueError("Non-finite waveshaper FIR output")
-    state.writes[stage] = (write + 1) % 65
+    state.writes[stage] = (write + 1) % HALFBAND_LENGTH
     return result
+
+
+HALFBAND_LENGTH = 65
+ACTIVE_TAPS = (*range(1, 32, 2), 32, *range(33, HALFBAND_LENGTH, 2))
+RING_READS = tuple(
+    itemgetter(*((w - n) % HALFBAND_LENGTH for n in ACTIVE_TAPS))
+    for w in range(HALFBAND_LENGTH)
+)
