@@ -350,6 +350,10 @@ pub(crate) fn prepare_modulation(
                     match binding.kind() {
                         EventKind::Key => "key".to_owned(),
                         EventKind::Velocity => "velocity".to_owned(),
+                        EventKind::NoteVelocity if sampler_settings => "note_velocity".to_owned(),
+                        EventKind::NoteVelocity => {
+                            return Err(invalid("Note velocity bindings require a sampler"));
+                        }
                     },
                 );
                 prepared.controls.push([

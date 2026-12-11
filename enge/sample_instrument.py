@@ -3030,7 +3030,10 @@ class PersistentSampler(OfflineSampler):
                 if source in self.native_generators:
                     scopes.update(self.native_generators[source].scopes)
                 for index, kind in self.native_controls[source].events.items():
-                    value = action.key if kind == "key" else action.velocity
+                    if kind == "note_velocity":
+                        value = 2.0 if action.key is None else action.velocity
+                    else:
+                        value = action.key if kind == "key" else action.velocity
                     if value is None:
                         raise synth.EngineError(
                             f"{kind.title()} binding requires resolved onset {kind}"
@@ -3275,6 +3278,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
         allow_velocity_bindings=True,
         allow_key_bindings=True,
         allow_stopped_transport=True,
+        allow_note_velocity_bindings=True,
     )
     synth.validate_modulation(
         settings,

@@ -1292,6 +1292,9 @@ class ControlRenderer:
                         raise EngineError("Key binding requires resolved onset key")
                     # Control snapshots store unit-range values; routes use MIDI keys.
                     value = action.key / 127
+                elif binding.kind == "note_velocity" and action.key is None:
+                    # The unit-range snapshot represents route inputs from zero to two.
+                    value = 1.0
                 else:
                     if velocity is None and action.trigger_id is not None:
                         context_id = self.context(
@@ -1303,7 +1306,9 @@ class ControlRenderer:
                         raise EngineError(
                             "Velocity binding requires resolved onset velocity"
                         )
-                    value = velocity
+                    value = (
+                        velocity / 2 if binding.kind == "note_velocity" else velocity
+                    )
                 index = len(self.contexts)
                 self.contexts.append(
                     ControlContext(
@@ -1530,6 +1535,8 @@ class ControlRenderer:
                 value = self.contexts[sources[binding.name]].ramps[0].state.value
                 if binding.kind == "key":
                     value *= 127
+                elif binding.kind == "note_velocity":
+                    value *= 2
                 signals[binding.name] = np.column_stack(
                     (np.full(frames, value), np.ones(frames))
                 )
@@ -3036,6 +3043,7 @@ def validate_generators(
     allow_key_bindings: bool = False,
     *,
     allow_stopped_transport: bool = False,
+    allow_note_velocity_bindings: bool = False,
 ) -> None:
     """Validate the Envelfo clocks supported by the selected renderer."""
     if any(isinstance(g, EnveLFOReference) for g in settings.envelfos.values()):
@@ -3072,6 +3080,7 @@ def validate_generators(
             and (
                 (allow_velocity_bindings and b.kind == "velocity")
                 or (allow_key_bindings and b.kind == "key")
+                or (allow_note_velocity_bindings and b.kind == "note_velocity")
             )
         )
         for b in settings.bindings
