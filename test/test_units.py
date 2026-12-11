@@ -18,9 +18,8 @@ from enge import effects, fm, presets, sample_instrument, synth
 
 
 @pytest.mark.parametrize("engine", ["synth", "fm"])
-@pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
 def test_quantity_authored_instruments_match_canonical_audio(
-    tmp_path: Path, engine: str, backend: Literal["numpy", "native", "persistent"]
+    tmp_path: Path, engine: str
 ) -> None:
     original = test_fm.score() if engine == "fm" else test_synth.score()
     raw = original.model_dump(mode="json")
@@ -62,32 +61,35 @@ def test_quantity_authored_instruments_match_canonical_audio(
     assert actions == expected_actions
     if engine == "fm":
         definition = fm.prepare(authored)
-        renderer = (
-            fm.PersistentFM(definition, voices=1)
-            if backend == "persistent"
-            else fm.OfflineFM(definition, backend)
+        renderers = (
+            fm.OfflineFM(definition),
+            fm.OfflineFM(definition, "native"),
+            fm.PersistentFM(definition, voices=1),
         )
         reference = fm.OfflineFM(fm.prepare(canonical))
     else:
         definition = synth.prepare(authored)
-        renderer = (
-            synth.PersistentSynth(definition, voices=1)
-            if backend == "persistent"
-            else synth.OfflineSynth(definition, backend)
+        renderers = (
+            synth.OfflineSynth(definition),
+            synth.OfflineSynth(definition, "native"),
+            synth.PersistentSynth(definition, voices=1),
         )
         reference = synth.OfflineSynth(synth.prepare(canonical))
     assert definition.sample_rate == 48000
     assert type(definition.sample_rate) is int
-    check_audio(
-        tmp_path / f"units-{engine}-{backend}.wav",
-        renderer.advance(actions, 0, 48000),
-        reference.advance(expected_actions, 0, 48000),
-    )
+    expected = reference.advance(expected_actions, 0, 48000)
+    for backend, renderer in zip(
+        ("numpy", "native", "persistent"), renderers, strict=True
+    ):
+        check_audio(
+            tmp_path / f"units-{engine}-{backend}.wav",
+            renderer.advance(actions, 0, 48000),
+            expected,
+        )
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
 def test_quantity_authored_envelfo_preserves_fractional_event_delivery(
-    tmp_path: Path, backend: Literal["numpy", "native", "persistent"]
+    tmp_path: Path,
 ) -> None:
     canonical = latch_score("lfo", 1, rate_scale=10)
     raw = canonical.model_dump(mode="json")
@@ -114,32 +116,33 @@ def test_quantity_authored_envelfo_preserves_fractional_event_delivery(
         action="stop",
     )
     definition = synth.prepare(authored)
-    renderer = (
-        synth.PersistentSynth(definition, voices=1)
-        if backend == "persistent"
-        else synth.OfflineSynth(definition, backend)
-    )
-    first = renderer.advance(actions, 0, split)
-    snapshot = renderer.snapshot()
-    tail = renderer.advance([], split, active_end)
-    if isinstance(renderer, synth.PersistentSynth):
-        assert isinstance(snapshot, synth.PersistentSynthSnapshot)
-        renderer.restore(snapshot)
-    else:
-        assert isinstance(snapshot, synth.SynthSnapshot)
-        renderer.restore(snapshot)
-    np.testing.assert_array_equal(renderer.advance([], split, active_end), tail)
-    silence = renderer.advance([stop], active_end, 48000)
     reference = synth.OfflineSynth(synth.prepare(canonical))
     expected = reference.advance([*actions, stop], 0, 48000)
     # The marker at 750 queues a capture 300.25 frames later.
     assert expected[1049, 0] == expected[1050, 0]
     assert expected[1051, 0] != expected[1050, 0]
-    check_audio(
-        tmp_path / f"units-envelfo-{backend}.wav",
-        np.vstack((first, tail, silence)),
-        expected,
-    )
+    for backend in ("numpy", "native", "persistent"):
+        renderer = (
+            synth.PersistentSynth(definition, voices=1)
+            if backend == "persistent"
+            else synth.OfflineSynth(definition, backend)
+        )
+        first = renderer.advance(actions, 0, split)
+        snapshot = renderer.snapshot()
+        tail = renderer.advance([], split, active_end)
+        if isinstance(renderer, synth.PersistentSynth):
+            assert isinstance(snapshot, synth.PersistentSynthSnapshot)
+            renderer.restore(snapshot)
+        else:
+            assert isinstance(snapshot, synth.SynthSnapshot)
+            renderer.restore(snapshot)
+        np.testing.assert_array_equal(renderer.advance([], split, active_end), tail)
+        silence = renderer.advance([stop], active_end, 48000)
+        check_audio(
+            tmp_path / f"units-envelfo-{backend}.wav",
+            np.vstack((first, tail, silence)),
+            expected,
+        )
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
@@ -185,9 +188,8 @@ def test_quantity_authored_effects_keep_amplitude_decibels_and_automation(
     check_audio(tmp_path / f"units-effects-{backend}.wav", actual, expected)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "native", "persistent"])
 def test_quantity_authored_sampler_preserves_asset_identity_and_traversal(
-    tmp_path: Path, backend: Literal["numpy", "native", "persistent"]
+    tmp_path: Path,
 ) -> None:
     document, assets = presets.Patch(engine="sample").prepare_score(48000)
     assert isinstance(document, instrument.SampleInstrumentScore)
@@ -218,16 +220,18 @@ def test_quantity_authored_sampler_preserves_asset_identity_and_traversal(
         trace.prepare(authored.body, events, seed=0).actions
     )
     definition = sample_instrument.prepare(authored, assets)
-    renderer = (
-        sample_instrument.PersistentSampler(definition, voices=1)
-        if backend == "persistent"
-        else sample_instrument.OfflineSampler(definition, backend)
-    )
     reference = sample_instrument.OfflineSampler(
         sample_instrument.prepare(canonical, assets)
     )
-    check_audio(
-        tmp_path / f"units-sampler-{backend}.wav",
-        renderer.advance(actions, 0, 48000),
-        reference.advance(actions, 0, 48000),
-    )
+    expected = reference.advance(actions, 0, 48000)
+    for backend in ("numpy", "native", "persistent"):
+        renderer = (
+            sample_instrument.PersistentSampler(definition, voices=1)
+            if backend == "persistent"
+            else sample_instrument.OfflineSampler(definition, backend)
+        )
+        check_audio(
+            tmp_path / f"units-sampler-{backend}.wav",
+            renderer.advance(actions, 0, 48000),
+            expected,
+        )
