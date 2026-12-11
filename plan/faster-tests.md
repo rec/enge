@@ -276,6 +276,18 @@ they compare audio.
 | `6d1720a` | 16 | 10.33 s | 4.00 s | Seconds and stopped beat clocks, sustain and release, and recovery after coefficient errors |
 | `cef28ea` | 10 | 6.27 s | 4.72 s | Multitap ramp and natural tail, capped EQ at stop, and recovery from invalid controls |
 | `9f3b6e2` | 9 | 5.45 s | 2.01 s | Fractional LFO delay and fade, one-frame partitions, and beat envelope release over a stopped clock |
+| `01b4846` | 4 | 2.97 s | 1.75 s | All three envelope playback modes and LFO rate and reset, each across NumPy, native offline, and persistent playback |
+| `d743c31` | 30 | 10.62 s | 7.53 s | Effect input endings, audible tails, ramps in flight, and portable snapshot conversion |
+| `c251ffe` | 232 | 5.01 s | 3.95 s | Exact attenuation and release snapshots on both clock paths for all 116 pinned profiles |
+| `56151fc` | 8 | 8.45 s | 2.77 s | Full tremolo cycles, fractional vibrato reads, tempo-driven gate edges, and backend restore |
+
+The FM change folds eight parametrized cases into four scenarios. Each
+scenario uses one uninterrupted NumPy reference and checks all three
+renderers and their restore paths.
+
+All 116 TX81Z envelope profiles still verify every attenuation and
+compare release continuation after a JSON round trip. The eight original
+profiles also verify the rendered carrier and write 48 kHz WAVs.
 
 Temporary perturbations verified two of the retained Yamaha regressions.
 Routing the instrument-wide control to a single part broke the independent
@@ -314,6 +326,26 @@ elapsed time and identifies expensive cases. Establishing the original
 aggregate CPU baseline still requires timing the original full invocation
 with child-process accounting. The latest measurements ran changed
 cases only.
+
+## Worker comparison across 206 changed groups
+
+At `d743c31`, both settings passed all 1,438 selected cases on the same
+warm allocation-audited build. The selection includes four more test
+groups than the earlier 1,435-case comparison.
+
+| Workers | Elapsed | Aggregate CPU |
+| ---: | ---: | ---: |
+| Three | 73.37 s | 216.59 s |
+| Six | 43.08 s | 243.12 s |
+
+Three workers saved 26.53 CPU seconds (11%) and took 30.29 more seconds
+elapsed. The six-worker result used 25.47 fewer CPU seconds than the
+previous 202-group run, which exercised a slightly different selection.
+Keep the six-worker default from the full-suite comparison. The wider
+three-worker experiment measured changed test groups only, and the
+whole-suite cost at that setting remains unknown. Reports are
+`target/faster-tests-runner-changed-{3w,6w}.xml` with corresponding
+`.time` files.
 
 ## Additional work beyond the prompt
 
