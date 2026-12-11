@@ -12,30 +12,8 @@ from test_synth import check_audio
 from ufor import synth_trace
 from ufor.events import Release
 from ufor.samples import trace
-from ufor.synth import SynthInstrumentScore
 
 from enge import fm, live, noise, sample_instrument, synth
-
-
-@pytest.fixture(scope="module")
-def held_synth_audio() -> np.ndarray:
-    raw = lfo_score("synth").model_dump(mode="json")
-    raw["body"]["voices"][0].update(
-        envelfos={},
-        bindings=[],
-        modulation={},
-        envelope={
-            "segments": [{"duration": 0, "to": 1}],
-            "release": [{"duration": "1/4 s", "to": 0}],
-        },
-    )
-    document = SynthInstrumentScore.model_validate(raw)
-    actions = synth_trace.prepare(
-        document.body, [onset(pitch=440).model_copy(update={"controls": {}})], seed=0
-    ).actions
-    audio = synth.OfflineSynth(synth.prepare(document)).advance(actions, 0, 48000)
-    audio.setflags(write=False)
-    return audio
 
 
 @pytest.mark.parametrize("kind", ["synth", "sampler"])

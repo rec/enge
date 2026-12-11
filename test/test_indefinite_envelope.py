@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_dynamic_synth import onset
-from test_lfo_instrument import lfo_score
+from test_lfo_instrument import lfo_score, one_note_trace
 from test_synth import check_audio
 from ufor import synth_trace
 from ufor.control import TempoMap
@@ -19,15 +19,16 @@ def test_indefinite_envelope_audio_matches_native_across_advances_and_restore(
     tmp_path: Path, staged: bool, clock: str
 ) -> None:
     raw = lfo_score("synth", "voice").model_dump(mode="json")
+    duration = "1/32 s" if clock == "seconds" else "1/8 beat"
     body = {
         "kind": "envelope",
         "polarity": "bipolar",
         "segments": [
-            {"duration": f"1/8 {'s' if clock == 'seconds' else 'beat'}", "to": 1},
+            {"duration": duration, "to": 1},
             {"duration": None},
-            {"duration": f"1/8 {'s' if clock == 'seconds' else 'beat'}", "to": 0},
+            {"duration": duration, "to": 0},
             {"duration": None},
-            {"duration": f"1/8 {'s' if clock == 'seconds' else 'beat'}", "to": 0.5},
+            {"duration": duration, "to": 0.5},
         ],
     }
     raw["body"]["voices"][0]["envelfos"]["envelfo"] = (
@@ -44,48 +45,47 @@ def test_indefinite_envelope_audio_matches_native_across_advances_and_restore(
     tempo = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/4", "beat": "1/2", "bpm": "120", "running": False},
-                {"at_seconds": "1/2", "beat": "1/2", "bpm": "120"},
+                {"at_seconds": "0", "beat": "0", "bpm": "480"},
+                {"at_seconds": "1/16", "beat": "1/2", "bpm": "480", "running": False},
+                {"at_seconds": "1/8", "beat": "1/2", "bpm": "480"},
             ]
         }
     )
-    actions = synth_trace.prepare(
-        document.body,
-        [
-            onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            EnvelfoChange(
-                tick=12000,
-                ordinal=0,
-                name="envelfo",
-                part="main",
-                trigger_id="note",
-                action="advance",
-            ),
-            EnvelfoChange(
-                tick=30000,
-                ordinal=0,
-                name="envelfo",
-                part="main",
-                trigger_id="note",
-                action="advance",
-            ),
-        ],
-        seed=0,
-    ).actions
+    actions = one_note_trace(
+        document,
+        12000,
+        EnvelfoChange(
+            tick=3000,
+            ordinal=0,
+            name="envelfo",
+            part="main",
+            trigger_id="note",
+            action="advance",
+        ),
+        EnvelfoChange(
+            tick=7500,
+            ordinal=0,
+            name="envelfo",
+            part="main",
+            trigger_id="note",
+            action="advance",
+        ),
+    )
     definition = synth.prepare(document)
     expected = synth.OfflineSynth(definition, "numpy", tempo_map=tempo).advance(
         actions, 0, 48000
     )
     renderer = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
-    first = renderer.advance([a for a in actions if a.tick < 16001], 0, 16001)
+    split = 4001
+    tail_actions = [a for a in actions if a.tick >= split]
+    first = renderer.advance([a for a in actions if a.tick < split], 0, split)
     snapshot = renderer.snapshot()
-    last = renderer.advance([a for a in actions if a.tick >= 16001], 16001, 48000)
+    last = renderer.advance(tail_actions, split, 48000)
     actual = np.concatenate((first, last))
     check_audio(tmp_path / f"indefinite-{clock}-{staged}.wav", actual, expected)
     restored = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
     restored.restore(snapshot)
-    replay = restored.advance([a for a in actions if a.tick >= 16001], 16001, 48000)
+    replay = restored.advance(tail_actions, split, 48000)
     np.testing.assert_allclose(replay, last, atol=0)
 
 
