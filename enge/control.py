@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from functools import cached_property
-from math import ceil
+from math import ceil, isfinite
 from typing import Literal
 
 import numpy as np
@@ -154,23 +154,36 @@ def modulation_samples(
     for name, scale in scales.items():
         if scale.shape != (frames,) or not np.all((scale >= -1) & (scale <= 1)):
             raise ValueError(f"Invalid input scale for route {name}")
+    scalar = frames == 1 and defaults is None
+    scalar_signals: dict[str, modulation.SourceValue] = {}
     for name, signal in signals.items():
         if name not in sources:
             raise ValueError(f"Unknown modulation source {name}")
         source = sources[name]
-        if signal.shape != (frames, 2) or not np.all(np.isfinite(signal)):
+        if signal.shape != (frames, 2):
+            raise ValueError(f"Invalid modulation signal {name}")
+        if scalar:
+            value, weight = signal[0]
+            if not (isfinite(value) and isfinite(weight)):
+                raise ValueError(f"Invalid modulation signal {name}")
+            if not source.minimum <= value <= source.maximum:
+                raise ValueError(f"source {name} value is outside its domain")
+            if not 0 <= weight <= 1:
+                raise ValueError(f"Invalid modulation weight {name}")
+            scalar_signals[name] = modulation.SourceValue(
+                value=float(value), weight=float(weight)
+            )
+            continue
+        if not np.all(np.isfinite(signal)):
             raise ValueError(f"Invalid modulation signal {name}")
         if np.any((signal[:, 0] < source.minimum) | (signal[:, 0] > source.maximum)):
             raise ValueError(f"source {name} value is outside its domain")
         if np.any((signal[:, 1] < 0) | (signal[:, 1] > 1)):
             raise ValueError(f"Invalid modulation weight {name}")
-    if frames == 1 and defaults is None:
+    if scalar:
         values = modulation.evaluate(
             definition,
-            {
-                n: modulation.SourceValue(value=float(s[0, 0]), weight=float(s[0, 1]))
-                for n, s in signals.items()
-            },
+            scalar_signals,
             route_scales={n: float(s[0]) for n, s in scales.items()},
         )
         return {

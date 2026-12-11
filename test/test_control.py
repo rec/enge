@@ -196,6 +196,7 @@ def test_modulation_rejects_malformed_and_nonfinite_signals(frames: int) -> None
     for signal in (
         np.ones((frames, 1)),
         np.full((frames, 2), np.nan),
+        np.column_stack((np.full(frames, np.inf), np.ones(frames))),
         np.column_stack((np.zeros(frames), np.full(frames, np.inf))),
     ):
         with pytest.raises(ValueError, match="Invalid modulation signal"):
