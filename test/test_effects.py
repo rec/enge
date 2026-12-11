@@ -118,27 +118,31 @@ def test_modulated_delay_preserves_stereo_phase_and_snapshots(tmp_path: Path) ->
     )
     prepared = effects.prepare(graph, 48000)
     source = np.zeros((48000, 2))
-    source[0] = 1
+    source[[0, 2312]] = 1
+    checkpoint = 2431
     action = audio_effects.ParameterAction(
-        tick=12000,
+        tick=2400,
         ordinal=0,
         processor="movement",
         parameter="depth_seconds",
         value=0.0005,
         duration_frames=64,
     )
+    end = audio_effects.InputEndAction(tick=4003, ordinal=0, input="main")
     whole = effects.OfflineEffects(prepared)
-    expected = whole.advance({"main": source}, [action], 0, 48000)
+    expected = whole.advance({"main": source}, [action, end], 0, 48000)
     split = effects.OfflineEffects(prepared)
-    first = split.advance({"main": source[:24000]}, [action], 0, 24000)
+    first = split.advance({"main": source[:checkpoint]}, [action], 0, checkpoint)
     snapshot = split.snapshot()
-    actual = split.advance({"main": source[24000:]}, [], 24000, 48000)
+    actual = split.advance({"main": source[checkpoint:]}, [end], checkpoint, 48000)
     restored = effects.OfflineEffects(prepared)
     restored.restore(snapshot)
 
     check_audio(tmp_path / "modulated-delay.wav", np.vstack((first, actual)), expected)
     np.testing.assert_allclose(
-        restored.advance({"main": source[24000:]}, [], 24000, 48000), actual, atol=0
+        restored.advance({"main": source[checkpoint:]}, [end], checkpoint, 48000),
+        actual,
+        atol=0,
     )
     assert not np.array_equal(expected[:, 0], expected[:, 1])
 

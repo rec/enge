@@ -164,7 +164,7 @@ def test_quantity_authored_effects_keep_amplitude_decibels_and_automation(
     )
     action = audio_effects.ParameterAction.model_validate(
         {
-            "tick": "24000 frame",
+            "tick": "2400 frame",
             "ordinal": 0,
             "processor": "echo",
             "parameter": "delay_seconds",
@@ -172,16 +172,16 @@ def test_quantity_authored_effects_keep_amplitude_decibels_and_automation(
             "duration_frames": "64 frame",
         }
     )
-    canonical = audio_effects.EffectGraph.model_validate(graph.model_dump(mode="json"))
-    numeric_action = action.model_copy(update={"value": 0.002})
-    source = np.ones((48000, 2))
+    assert action.duration_frames == 64
+    source = np.zeros((48000, 2))
+    source[1000] = [1, 0.25]
+    source[3200] = [0.25, 1]
+    end = audio_effects.InputEndAction(tick=3603, ordinal=0, input="main")
     actual = effects.OfflineEffects(effects.prepare(graph, 48000), backend).advance(
-        {"main": source}, [action], 0, 48000
+        {"main": source}, [action, end], 0, 48000
     )
-    expected = effects.OfflineEffects(effects.prepare(canonical, 48000)).advance(
-        {"main": source}, [numeric_action], 0, 48000
-    )
-    assert actual[1000, 0] == pytest.approx(10 ** (-6 / 20))
+    expected = np.zeros_like(source)
+    expected[[1048, 3296]] = source[[1000, 3200]] * 10 ** (-6 / 20)
     check_audio(tmp_path / f"units-effects-{backend}.wav", actual, expected)
 
 

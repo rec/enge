@@ -210,8 +210,9 @@ def test_tremolo_stop_ends_immediately(tmp_path: Path) -> None:
     source = source_audio(True)
     time = np.arange(48000) / 48000
     expected = source * (0.5 + 0.5 * np.sin(2 * np.pi * (5 * time + 0.25)))[:, None]
-    expected[24007:] = 0
+    stop = 2407
+    expected[stop:] = 0
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.StopAction(tick=24007, ordinal=0)
+        audio_effects.StopAction(tick=stop, ordinal=0)
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=1703)
