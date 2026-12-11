@@ -247,20 +247,29 @@ def test_polyphonic_portamento_uses_current_pitch_and_retains_part_history(
             action="stop",
         )
     )
+    stop = 7000
+    actions.extend(
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=f"voice-{i}",
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i in (0, 1, 3, 4)
+    )
     actions.sort(key=lambda a: (a.tick, a.ordinal))
     renderer = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
     first = renderer.advance([a for a in actions if a.tick < 4005], 0, 4005)
     saved = renderer.snapshot()
     saved_json = saved.model_dump_json()
-    tail = renderer.advance([a for a in actions if a.tick >= 4005], 4005, 48000)
+    later = [a for a in actions if 4005 <= a.tick < stop]
+    tail = renderer.advance(later, 4005, stop)
     assert saved.model_dump_json() == saved_json
     renderer.restore(yamaha_instrument.YamahaSnapshot.model_validate_json(saved_json))
-    replay = renderer.advance([a for a in actions if a.tick >= 4005], 4005, 48000)
-    check_audio(
-        tmp_path / "instrument-glide-replay.wav",
-        np.concatenate([first, tail]),
-        np.concatenate([first, replay]),
-    )
+    replay = renderer.advance(later, 4005, stop)
+    np.testing.assert_array_equal(replay, tail)
+    silence = renderer.advance([a for a in actions if a.tick == stop], stop, 48000)
     pitches = [440 * 2 ** ((k - 69) / 12) for k in sounding]
     second_glide = TX81ZPortamento.start(18, 48000, pitches[0], pitches[1])
     second_glide.ratios(1001)
@@ -270,7 +279,7 @@ def test_polyphonic_portamento_uses_current_pitch_and_retains_part_history(
     starts = [None, pitches[0], third_start, None, third_glide.current_hz]
     expected = np.zeros((48000, 1))
     for i, event in enumerate(events):
-        end = 4004 if i == 2 else 48000
+        end = 4004 if i == 2 else stop
         note = yamaha.TX81ZRenderer(
             tx81z.TX81ZVoice(data=bytes(patch)),
             tx81z.TX81ZAdditional(data=bytes(23)),
@@ -282,7 +291,7 @@ def test_polyphonic_portamento_uses_current_pitch_and_retains_part_history(
         expected[event.tick : end] += note.render(end - event.tick)
     check_audio(
         tmp_path / "instrument-portamento.wav",
-        np.concatenate([first, tail]),
+        np.concatenate([first, replay, silence]),
         expected * np.array([[0.3, 0.15]]),
     )
 
@@ -399,17 +408,29 @@ def test_cc65_switch_respects_part_scope_smoothing_and_pitch_history(
         for e in converter.feed(m, tick=t, ordinal=i)
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
+    stop = 6000
+    retirements = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=f"voice-{i}",
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i in range(5)
+    ]
     renderer = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
     first = renderer.advance([a for a in actions if a.tick < 2200], 0, 2200)
     saved = renderer.snapshot()
-    tail = renderer.advance([a for a in actions if a.tick >= 2200], 2200, 48000)
+    later = [a for a in actions if a.tick >= 2200]
+    tail = renderer.advance(later, 2200, stop)
     renderer.restore(
         yamaha_instrument.YamahaSnapshot.model_validate_json(saved.model_dump_json())
     )
-    replay = renderer.advance([a for a in actions if a.tick >= 2200], 2200, 48000)
-    actual = np.concatenate([first, tail])
-    check_audio(tmp_path / "cc65-replay.wav", actual, np.concatenate([first, replay]))
-    switch = np.ones(48000)
+    replay = renderer.advance(later, 2200, stop)
+    np.testing.assert_array_equal(replay, tail)
+    actual = np.concatenate([first, replay, renderer.advance(retirements, stop, 48000)])
+    switch = np.ones(stop)
     switch[2002:2242] = 1 + (63 / 127 - 1) * np.arange(240) / 240
     switch[2242:3003] = 63 / 127
     switch[3003:3243] = (63 + np.arange(240) / 240) / 127
@@ -427,8 +448,8 @@ def test_cc65_switch_respects_part_scope_smoothing_and_pitch_history(
             start_pitch_hz=start_pitch,
             start_frame=event.tick,
         )
-        expected[event.tick :] += note.render(
-            48000 - event.tick,
+        expected[event.tick : stop] += note.render(
+            stop - event.tick,
             portamento_enabled=switch[event.tick :] if event.part == "main" else None,
         )
     check_audio(
