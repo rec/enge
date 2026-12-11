@@ -22,7 +22,7 @@ from ufor.envelfo import (
     EnvelfoScore,
     ParameterReference,
 )
-from ufor.events import EnvelfoChange, LFOChange, Release
+from ufor.events import EnvelfoChange, LFOChange, PerformanceEvent, Release
 from ufor.library import Entry, Library
 from ufor.samples import instrument, processing, trace
 from ufor.synth import SynthInstrumentScore
@@ -325,6 +325,49 @@ def lfo_score(
     return instrument.SampleInstrumentScore.model_validate(raw)
 
 
+def one_note_trace(
+    document: SynthInstrumentScore, end: int, *events: PerformanceEvent
+) -> list[instrument_trace.TraceAction]:
+    actions = synth_trace.prepare(
+        document.body,
+        [onset(0, pitch=0.1).model_copy(update={"controls": {}}), *events],
+        seed=0,
+    ).actions
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    actions.append(
+        instrument_trace.VoiceRetirement(
+            tick=end,
+            ordinal=0,
+            voice_id=voice.voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+    )
+    return actions
+
+
+def tempo_with_pause_and_seek() -> TempoMap:
+    return TempoMap.model_validate(
+        {
+            "points": [
+                {"at_seconds": "0", "beat": "0", "bpm": "480"},
+                {"at_seconds": "1/16", "beat": "1/2", "bpm": "240"},
+                {"at_seconds": "1/8", "beat": "3/4", "bpm": "240", "running": False},
+                {"at_seconds": "3/16", "beat": "8", "bpm": "480"},
+            ]
+        }
+    )
+
+
+def elapsed_beats_with_pause(frames: int) -> np.ndarray:
+    seconds = np.arange(frames) / 48000
+    return (
+        8 * np.minimum(seconds, 1 / 16)
+        + 4 * np.clip(seconds - 1 / 16, 0, 1 / 16)
+        + 8 * np.maximum(seconds - 3 / 16, 0)
+    )
+
+
 @pytest.mark.parametrize("backend", ["numpy", "native"])
 def test_beat_envelope_follows_tempo_without_following_transport_seek(
     tmp_path: Path, backend: Literal["numpy", "native"]
@@ -455,21 +498,11 @@ def test_beat_stages_follow_tempo_and_stop_across_restore(
         "clock": "beats",
     }
     document = SynthInstrumentScore.model_validate(raw)
-    clock = TempoMap.model_validate(
-        {
-            "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/4", "beat": "1/2", "bpm": "60"},
-                {"at_seconds": "1/2", "beat": "3/4", "bpm": "60", "running": False},
-                {"at_seconds": "3/4", "beat": "8", "bpm": "120"},
-            ]
-        }
-    )
-    actions = synth_trace.prepare(
-        document.body,
-        [onset(0, pitch=0.1).model_copy(update={"controls": {}})],
-        seed=0,
-    ).actions
+    clock = tempo_with_pause_and_seek()
+    active_end, split = 12000, 6000
+    actions = one_note_trace(document, active_end)
+    head = [a for a in actions if a.tick < split]
+    tail = [a for a in actions if a.tick >= split]
     definition = synth.prepare(document)
     with pytest.raises(synth.EngineError, match="requires a host tempo map"):
         synth.OfflineSynth(definition, backend)
@@ -481,32 +514,30 @@ def test_beat_stages_follow_tempo_and_stop_across_restore(
         monkeypatch.setattr(TempoMap, "elapsed_beats", unexpected_python_clock)
         monkeypatch.setattr(TempoMap, "time_for_elapsed_beat", unexpected_python_clock)
     offline = synth.OfflineSynth(definition, backend, tempo_map=clock)
-    first = offline.advance(actions, 0, 24000)
+    first = offline.advance(head, 0, split)
     snapshot = offline.snapshot()
-    second = offline.advance([], 24000, 48000)
+    second = offline.advance(tail, split, 48000)
     replay = synth.OfflineSynth(definition, backend, tempo_map=clock)
     replay.restore(snapshot)
-    np.testing.assert_array_equal(replay.advance([], 24000, 48000), second)
-    seconds = np.arange(48000) / 48000
-    beats = (
-        2 * np.minimum(seconds, 0.25)
-        + np.clip(seconds - 0.25, 0, 0.25)
-        + 2 * np.maximum(seconds - 0.75, 0)
-    )
+    np.testing.assert_array_equal(replay.advance(tail, split, 48000), second)
+    beats = elapsed_beats_with_pause(active_end)
     expected = np.zeros((48000, 2))
-    expected[:, 0] = 0.625 + 0.375 * np.minimum(beats, 1)
+    expected[:active_end, 0] = 0.625 + 0.375 * np.minimum(beats, 1)
     actual = np.vstack((first, second))
     check_audio(tmp_path / f"beat-stages-{backend}.wav", actual, expected)
-    persistent = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
-    before = persistent.advance(actions, 0, 24000)
-    saved = persistent.snapshot()
-    after = persistent.advance([], 24000, 48000)
-    resumed = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
-    resumed.restore(saved)
-    np.testing.assert_array_equal(resumed.advance([], 24000, 48000), after)
-    check_audio(
-        tmp_path / "beat-stages-persistent.wav", np.vstack((before, after)), expected
-    )
+    if backend == "native":
+        persistent = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
+        before = persistent.advance(head, 0, split)
+        saved = persistent.snapshot()
+        after = persistent.advance(tail, split, 48000)
+        resumed = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
+        resumed.restore(saved)
+        np.testing.assert_array_equal(resumed.advance(tail, split, 48000), after)
+        check_audio(
+            tmp_path / "beat-stages-persistent.wav",
+            np.vstack((before, after)),
+            expected,
+        )
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])
@@ -598,6 +629,8 @@ def test_patch_named_outputs_match_separate_envelfos(
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
+    voice["envelope"]["release"][0]["duration"] = "1/16 s"
+    split, release_frame = 6000, 9000
     stages = {
         "kind": "stages",
         "initial_stage": "attack",
@@ -606,19 +639,19 @@ def test_patch_named_outputs_match_separate_envelfos(
                 "name": "attack",
                 "envelfo": {
                     "kind": "envelope",
-                    "segments": [{"duration": "1/4 s", "to": 1}],
+                    "segments": [{"duration": "1/16 s", "to": 1}],
                 },
             },
             {
                 "name": "sustain",
-                "envelfo": {"kind": "lfo", "rate": "2", "center": 0.8, "depth": 0.2},
+                "envelfo": {"kind": "lfo", "rate": "8", "center": 0.8, "depth": 0.2},
             },
             {
                 "name": "release",
                 "envelfo": {
                     "kind": "envelope",
                     "initial": "current",
-                    "segments": [{"duration": "1/4 s", "to": 0}],
+                    "segments": [{"duration": "1/16 s", "to": 0}],
                 },
             },
         ],
@@ -635,8 +668,8 @@ def test_patch_named_outputs_match_separate_envelfos(
             },
         ],
     }
-    vibrato = {"kind": "lfo", "rate": "5"}
-    envelope = {"kind": "envelope", "segments": [{"duration": "1 s", "to": 1}]}
+    vibrato = {"kind": "lfo", "rate": "20"}
+    envelope = {"kind": "envelope", "segments": [{"duration": "1/4 s", "to": 1}]}
     child = {"stages": stages, "lfo": vibrato, "envelope": envelope}[shared_body]
     voice["envelfos"] = {"amp": child | {}}
     if not shared_child:
@@ -718,14 +751,11 @@ def test_patch_named_outputs_match_separate_envelfos(
         ],
     }
     separate = SynthInstrumentScore.model_validate(raw)
-    actions = synth_trace.prepare(
-        separate.body,
-        [
-            onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
-        ],
-        seed=0,
-    ).actions
+    events = [
+        onset(0, pitch=0.1).model_copy(update={"controls": {}}),
+        Release(tick=release_frame, ordinal=0, part="main", trigger_id="note"),
+    ]
+    actions = synth_trace.prepare(separate.body, events, seed=0).actions
     expected = synth.OfflineSynth(synth.prepare(separate), backend).advance(
         actions, 0, 48000
     )
@@ -742,41 +772,39 @@ def test_patch_named_outputs_match_separate_envelfos(
     voice["bindings"][1].update(reference="gesture", output="pitch")
     patch = SynthInstrumentScore.model_validate(raw)
     prepared = synth.prepare(patch)
-    patch_actions = synth_trace.prepare(
-        patch.body,
-        [
-            onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
-        ],
-        seed=0,
-    ).actions
+    patch_actions = synth_trace.prepare(patch.body, events, seed=0).actions
     renderer = synth.OfflineSynth(prepared, backend)
-    first_actions = [a for a in patch_actions if a.tick < 24000]
-    second_actions = [a for a in patch_actions if a.tick >= 24000]
-    first = renderer.advance(first_actions, 0, 24000)
+    first_actions = [a for a in patch_actions if a.tick < split]
+    second_actions = [a for a in patch_actions if a.tick >= split]
+    first = renderer.advance(first_actions, 0, split)
     snapshot = renderer.snapshot()
     if shared_child and shared_body == "lfo":
         assert len(snapshot.lfos) == 1
     else:
         assert len(snapshot.envelopes) == 1
-    second = renderer.advance(second_actions, 24000, 48000)
+    second = renderer.advance(second_actions, split, 48000)
     restored = synth.OfflineSynth(prepared, backend)
     restored.restore(snapshot)
     np.testing.assert_array_equal(
-        restored.advance(second_actions, 24000, 48000), second
+        restored.advance(second_actions, split, 48000), second
     )
     actual = np.vstack((first, second))
     check_audio(tmp_path / f"patch-{backend}.wav", actual, expected)
-    live = synth.PersistentSynth(prepared, voices=2)
-    first = live.advance(first_actions, 0, 24000)
-    snapshot = live.snapshot()
-    second = live.advance(second_actions, 24000, 48000)
-    replay = synth.PersistentSynth(prepared, voices=2)
-    replay.restore(snapshot)
-    np.testing.assert_array_equal(replay.advance(second_actions, 24000, 48000), second)
-    check_audio(tmp_path / "patch-persistent.wav", np.vstack((first, second)), expected)
+    if backend == "numpy":
+        live = synth.PersistentSynth(prepared, voices=2)
+        first = live.advance(first_actions, 0, split)
+        snapshot = live.snapshot()
+        second = live.advance(second_actions, split, 48000)
+        replay = synth.PersistentSynth(prepared, voices=2)
+        replay.restore(snapshot)
+        np.testing.assert_array_equal(
+            replay.advance(second_actions, split, 48000), second
+        )
+        check_audio(
+            tmp_path / "patch-persistent.wav", np.vstack((first, second)), expected
+        )
     command = instrument_trace.EnvelfoObservation(
-        tick=12000,
+        tick=3000,
         ordinal=0,
         name="gesture",
         part="main",
@@ -1739,38 +1767,24 @@ def test_beat_lfo_tracks_host_tempo_in_both_offline_backends(
         "clock": "beats",
     }
     document = SynthInstrumentScore.model_validate(raw)
-    clock = TempoMap.model_validate(
-        {
-            "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/4", "beat": "1/2", "bpm": "60"},
-                {"at_seconds": "1/2", "beat": "3/4", "bpm": "60", "running": False},
-                {"at_seconds": "3/4", "beat": "8", "bpm": "120"},
-            ]
-        }
+    clock = tempo_with_pause_and_seek()
+    active_end = 12000
+    actions = one_note_trace(document, active_end)
+    definition = synth.prepare(document)
+    actual = synth.OfflineSynth(definition, backend, tempo_map=clock).advance(
+        actions, 0, 48000
     )
-    actions = synth_trace.prepare(
-        document.body,
-        [onset(0, pitch=0.1).model_copy(update={"controls": {}})],
-        seed=0,
-    ).actions
-    actual = synth.OfflineSynth(
-        synth.prepare(document), backend, tempo_map=clock
-    ).advance(actions, 0, 48000)
-    seconds = np.arange(48000) / 48000
-    beats = (
-        2 * np.minimum(seconds, 0.25)
-        + np.clip(seconds - 0.25, 0, 0.25)
-        + 2 * np.maximum(seconds - 0.75, 0)
-    )
+    beats = elapsed_beats_with_pause(active_end)
     expected = np.zeros((48000, 2), dtype=np.float64)
     weight = np.clip((beats - 0.25) / 0.25, 0, 1)
-    expected[:, 0] = 1 + weight * (0.625 + 0.375 * np.sin(2 * np.pi * beats) - 1)
+    expected[:active_end, 0] = 1 + weight * (
+        0.625 + 0.375 * np.sin(2 * np.pi * beats) - 1
+    )
     check_audio(tmp_path / f"beat-lfo-{backend}.wav", actual, expected)
     if backend == "numpy":
-        native = synth.PersistentSynth(
-            synth.prepare(document), voices=2, tempo_map=clock
-        ).advance(actions, 0, 48000)
+        native = synth.PersistentSynth(definition, voices=2, tempo_map=clock).advance(
+            actions, 0, 48000
+        )
         check_audio(tmp_path / "beat-lfo-persistent.wav", native, expected)
 
 
@@ -1833,20 +1847,21 @@ def test_beat_lfo_pause_preserves_musical_phase(
     clock = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/2", "beat": "1", "bpm": "60"},
+                {"at_seconds": "0", "beat": "0", "bpm": "480"},
+                {"at_seconds": "1/8", "beat": "1", "bpm": "240"},
             ]
         }
     )
+    pause_at, resume_at, active_end = 3000, 6000, 12000
     changes = (
         [
-            LFOChange(tick=12000, ordinal=0, name="envelfo", action="pause"),
-            LFOChange(tick=24000, ordinal=0, name="envelfo", action="resume"),
+            LFOChange(tick=pause_at, ordinal=0, name="envelfo", action="pause"),
+            LFOChange(tick=resume_at, ordinal=0, name="envelfo", action="resume"),
         ]
         if scope == "instrument"
         else [
             EnvelfoChange(
-                tick=12000,
+                tick=pause_at,
                 ordinal=0,
                 name="envelfo",
                 part="main",
@@ -1854,7 +1869,7 @@ def test_beat_lfo_pause_preserves_musical_phase(
                 action="pause",
             ),
             EnvelfoChange(
-                tick=24000,
+                tick=resume_at,
                 ordinal=0,
                 name="envelfo",
                 part="main",
@@ -1863,29 +1878,28 @@ def test_beat_lfo_pause_preserves_musical_phase(
             ),
         ]
     )
-    actions = synth_trace.prepare(
-        document.body,
-        [onset(0, pitch=0.1).model_copy(update={"controls": {}}), *changes],
-        seed=0,
-    ).actions
-    actual = synth.OfflineSynth(
-        synth.prepare(document), backend, tempo_map=clock
-    ).advance(actions, 0, 48000)
-    seconds = np.arange(48000) / 48000
-    beats = 2 * np.minimum(seconds, 0.25) + np.maximum(seconds - 0.5, 0)
+    actions = one_note_trace(document, active_end, *changes)
+    definition = synth.prepare(document)
+    actual = synth.OfflineSynth(definition, backend, tempo_map=clock).advance(
+        actions, 0, 48000
+    )
+    frames = np.arange(active_end)
+    beats = (
+        8 * np.minimum(frames, pause_at) + 4 * np.maximum(frames - resume_at, 0)
+    ) / 48000
     expected = np.zeros((48000, 2), dtype=np.float64)
-    expected[:, 0] = 0.625 + 0.375 * np.sin(2 * np.pi * beats)
+    expected[:active_end, 0] = 0.625 + 0.375 * np.sin(2 * np.pi * beats)
     check_audio(tmp_path / f"beat-lfo-pause-{backend}-{scope}.wav", actual, expected)
     if backend == "numpy":
-        definition = synth.prepare(document)
         native = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
-        first = native.advance([a for a in actions if a.tick < 24000], 0, 24000)
+        tail = [a for a in actions if a.tick >= resume_at]
+        first = native.advance([a for a in actions if a.tick < resume_at], 0, resume_at)
         saved = native.snapshot()
-        second = native.advance([a for a in actions if a.tick >= 24000], 24000, 48000)
+        second = native.advance(tail, resume_at, 48000)
         replay = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
         replay.restore(saved)
         np.testing.assert_array_equal(
-            replay.advance([a for a in actions if a.tick >= 24000], 24000, 48000),
+            replay.advance(tail, resume_at, 48000),
             second,
         )
         check_audio(
@@ -2506,7 +2520,7 @@ def test_mixed_staged_cycle_and_looping_envelope_keep_scalar_boundary_semantics(
             "wave": {
                 "kind": "stages",
                 "initial_stage": "wave",
-                "stages": [{"name": "wave", "envelfo": {"kind": "lfo", "rate": "2"}}],
+                "stages": [{"name": "wave", "envelfo": {"kind": "lfo", "rate": "8"}}],
             },
             "ramp": {
                 "kind": "stages",
@@ -2517,7 +2531,7 @@ def test_mixed_staged_cycle_and_looping_envelope_keep_scalar_boundary_semantics(
                         "envelfo": {
                             "kind": "envelope",
                             "playback": "loop",
-                            "segments": [{"duration": "1/4 s", "to": 1}],
+                            "segments": [{"duration": "1/16 s", "to": 1}],
                         },
                     }
                 ],
@@ -2528,15 +2542,15 @@ def test_mixed_staged_cycle_and_looping_envelope_keep_scalar_boundary_semantics(
         "outputs": {"value": "level"},
     }
     document = SynthInstrumentScore.model_validate(raw)
-    actions = synth_trace.prepare(
-        document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
-    ).actions
+    active_end = 12000
+    actions = one_note_trace(document, active_end)
     actual = synth.OfflineSynth(synth.prepare(document), backend).advance(
         actions, 0, 48000
     )
-    frames = np.arange(48000)
-    level = 0.5 + 0.25 * (np.sin(2 * np.pi * frames / 24000) + (frames % 12000) / 12000)
-    expected = np.column_stack((0.625 + 0.375 * level, np.zeros(48000)))
+    frames = np.arange(active_end)
+    level = 0.5 + 0.25 * (np.sin(2 * np.pi * frames / 6000) + (frames % 3000) / 3000)
+    expected = np.zeros_like(actual)
+    expected[:active_end, 0] = 0.625 + 0.375 * level
     check_audio(tmp_path / f"mixed-stage-loop-{backend}.wav", actual, expected)
 
 
