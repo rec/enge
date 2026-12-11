@@ -37,8 +37,9 @@ def test_looper_preserves_recorded_period_and_cross_backend_state(
     source = np.column_stack(
         [0.2 * np.sin(2 * np.pi * f * frame / 48000) for f in (220, 330)]
     )
-    record_at, play_at, stop_at = 101, 1151, 32000
-    source[24000:] = 0
+    record_at, play_at, stop_at = 101, 1151, 5801
+    bypass_at, resume_at, input_end = 2400, 2861, 4500
+    source[input_end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.LooperAction(
             tick=record_at, ordinal=0, processor="loop", command="record"
@@ -47,12 +48,12 @@ def test_looper_preserves_recorded_period_and_cross_backend_state(
             tick=play_at, ordinal=0, processor="loop", command="play"
         ),
         audio_effects.BypassAction(
-            tick=14000, ordinal=0, processor="loop", bypassed=True
+            tick=bypass_at, ordinal=0, processor="loop", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=16651, ordinal=0, processor="loop", bypassed=False
+            tick=resume_at, ordinal=0, processor="loop", bypassed=False
         ),
-        audio_effects.InputEndAction(tick=24000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
         audio_effects.LooperAction(
             tick=stop_at, ordinal=0, processor="loop", command="stop"
         ),
@@ -67,9 +68,10 @@ def test_looper_preserves_recorded_period_and_cross_backend_state(
     dry = np.zeros_like(source)
     dry[latency:] = source[: 48000 - latency]
     fade = audio_effects.BYPASS_FADE_FRAMES
-    bypass = np.clip((frame - 14000 - latency) / fade, 0, 1)
-    bypass -= np.clip((frame - 16651 - latency) / fade, 0, 1)
+    bypass = np.clip((frame - bypass_at - latency) / fade, 0, 1)
+    bypass -= np.clip((frame - resume_at - latency) / fade, 0, 1)
     expected += bypass[:, None] * (dry - expected)
+    bypass_split, tail_split = bypass_at + latency + 13, input_end + 117
     for first_backend in ("numpy", "native"):
         alternate = "native" if first_backend == "numpy" else "numpy"
         renderer = effects.OfflineEffects(prepared, first_backend)
@@ -77,9 +79,9 @@ def test_looper_preserves_recorded_period_and_cross_backend_state(
         for start, end, destination in (
             (0, 120, alternate),
             (120, 801, first_backend),
-            (801, 14013 + latency, alternate),
-            (14013 + latency, 24117, first_backend),
-            (24117, 48000, first_backend),
+            (801, bypass_split, alternate),
+            (bypass_split, tail_split, first_backend),
+            (tail_split, 48000, first_backend),
         ):
             blocks.append(
                 renderer.advance(
@@ -98,7 +100,9 @@ def test_looper_preserves_recorded_period_and_cross_backend_state(
         check_audio(
             tmp_path / f"loop-{first_backend}.wav", np.concatenate(blocks), expected
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=input_end - 72
+    )
     assert drained
     check_audio(tmp_path / "loop-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)

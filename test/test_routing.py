@@ -333,34 +333,37 @@ def test_channel_count_change_preserves_upstream_latency_and_snapshots(
         matrix_graph([audio_effects.Waveshaper(name="latency", mix=0), matrix]), 48000
     )
     assert prepared.latency_frames == 48
+    split, input_end = 4781, 4800
     source = np.column_stack(
         [0.3 * np.sin(np.arange(48000) * v / 48000) for v in (631, 997)]
     )
-    source[32000:] = 0
+    source[input_end:] = 0
     delayed = np.zeros_like(source)
     delayed[48:] = source[:-48]
     expected = np.column_stack([delayed, np.mean(delayed, axis=1)])
-    actions = [audio_effects.InputEndAction(tick=32000, ordinal=0, input="main")]
+    actions = [audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")]
     for origin, target in (
         ("numpy", "native"),
         ("native", "numpy"),
         ("native", "native"),
     ):
         renderer = effects.OfflineEffects(prepared, origin)
-        first = renderer.advance({"main": source[:23928]}, [], 0, 23928)
+        first = renderer.advance({"main": source[:split]}, [], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
-        last = restored.advance({"main": source[23928:]}, actions, 23928, 48000)
+        last = restored.advance({"main": source[split:]}, actions, split, 48000)
         assert restored.drained
         check_audio(
             tmp_path / f"latency-{origin}-{target}.wav",
             np.vstack([first, last]),
             expected,
         )
-    callback, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    callback, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "latency-callback.wav", callback, expected)
     check_audio(tmp_path / "latency-replay.wav", replay, callback)
