@@ -323,7 +323,7 @@ def test_follower_and_generator_contributions_align_with_delayed_audio(
     connection["source"] = {"kind": "processor", "processor": "shape"}
     raw["connections"].append({"processor": "shape", "port": "input", "source": source})
     raw["processors"][1].update(attack_seconds=0, release_seconds=0)
-    raw["envelfos"] = {"motion": {"kind": "lfo", "shape": "square", "rate": 2}}
+    raw["envelfos"] = {"motion": {"kind": "lfo", "shape": "square", "rate": 20}}
     raw["bindings"].append({"kind": "envelfo", "name": "motion", "reference": "motion"})
     raw["modulation"]["sources"].append(
         {"name": "motion", "scope": "voice", "minimum": -1, "maximum": 1}
@@ -358,23 +358,30 @@ def test_follower_and_generator_contributions_align_with_delayed_audio(
         "level": ["level"],
         "shape": ["left", "right"],
     }
-    assert prepared.latency_frames == 48
+    latency = prepared.latency_frames
+    assert latency == 48
+    # Snapshot after the square wave flips and before the delayed output uses it.
+    split, active_end = 1237, 4800
     frames = np.arange(48000)
     source = np.repeat(
         (0.1 * np.sin(2 * np.pi * 440 * frames / 48000))[:, None], 2, axis=1
     )
-    peak = 0.4 + 0.2 * np.sin(2 * np.pi * 7 * frames / 48000)
+    peak = 0.4 + 0.2 * np.sin(2 * np.pi * 70 * frames / 48000)
     detector = np.column_stack([peak / 2, -peak])
-    db = (-60 + 60 * peak + np.where(frames % 24000 < 12000, 3, -3)) * (
-        0.5 + 0.5 * peak
-    )
+    db = (-60 + 60 * peak + np.where(frames % 2400 < 1200, 3, -3)) * (0.5 + 0.5 * peak)
     expected = np.zeros_like(source)
-    expected[48:] = source[:-48] * (10 ** (db[:-48] / 20))[:, None]
+    dry_end = active_end - latency
+    expected[latency:active_end] = (
+        source[:dry_end] * (10 ** (db[:dry_end] / 20))[:, None]
+    )
     inputs = {"main": source, "detector": detector}
+    stop: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=active_end, ordinal=0)
+    ]
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
         before = renderer.advance(
-            {n: a[:23928] for n, a in inputs.items()}, [], 0, 23928
+            {n: a[:split] for n, a in inputs.items()}, [], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -389,16 +396,17 @@ def test_follower_and_generator_contributions_align_with_delayed_audio(
                 restored.restore(broken)
             assert restored.snapshot() == before_rejection
         after = restored.advance(
-            {n: a[23928:] for n, a in inputs.items()}, [], 23928, 48000
+            {n: a[split:] for n, a in inputs.items()}, stop, split, 48000
         )
         check_audio(
             tmp_path / f"aligned-{origin}-{target}.wav",
             np.vstack([before, after]),
             expected,
         )
-    actual, replay, _ = callback_audio(prepared, inputs, [])
+    actual, replay, drained = callback_audio(prepared, inputs, stop, split=split)
+    assert drained
     check_audio(tmp_path / "aligned-callback.wav", actual, expected)
-    check_audio(tmp_path / "aligned-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_follower_domain_failure_zeros_callback_and_restores(tmp_path: Path) -> None:
