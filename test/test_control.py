@@ -347,25 +347,33 @@ def test_engine_control_intervals_survive_events_partitions_and_restore(
     from test_lfo_instrument import lfo_score, lfo_settings
     from ufor import synth_trace
     from ufor.events import Release, Trigger
+    from ufor.instrument_trace import RetirementCause, VoiceRetirement, VoiceStart
     from ufor.samples import instrument, trace
     from ufor.synth import SynthInstrumentScore
 
     from enge import fm, noise, sample_instrument, synth
 
     if kind in ("synth", "sampler"):
-        document = lfo_score(kind)
+        raw = lfo_score(kind).model_dump(mode="json")
     else:
-        raw = (test_fm.score() if kind == "fm" else test_noise.score()).model_dump()
-        settings = lfo_settings().model_dump()
+        raw = (test_fm.score() if kind == "fm" else test_noise.score()).model_dump(
+            mode="json"
+        )
+        settings = lfo_settings().model_dump(mode="json")
         raw["body"]["voices"][0].update(
             {n: settings[n] for n in ("envelfos", "modulation", "bindings")}
         )
-        document = SynthInstrumentScore.model_validate(raw)
+    voice = raw["body"]["slots" if kind == "sampler" else "voices"][0]
+    voice["envelfos"]["envelfo"].update(rate="40", delay="1/80", fade_in="1/80")
+    score_type = (
+        instrument.SampleInstrumentScore if kind == "sampler" else SynthInstrumentScore
+    )
+    document = score_type.model_validate(raw)
     events = [
         Trigger(
             tick=37, ordinal=0, part="main", trigger_id="note", key=60, pitch_hz=220
         ),
-        Release(tick=35003, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=6003, ordinal=0, part="main", trigger_id="note"),
     ]
     if isinstance(document, instrument.SampleInstrumentScore):
         prepared = sample_instrument.prepare(document, {"asset": np.ones((96000, 2))})
@@ -391,18 +399,32 @@ def test_engine_control_intervals_survive_events_partitions_and_restore(
     for invalid in (0, -1, True, 1.5):
         with pytest.raises(synth.EngineError, match="positive integer"):
             type(engine)(prepared, backend, control_interval=invalid)
-    expected = engine.advance(actions, 0, 48000)
+    stop_at = 11003
+    voice_start = next(a for a in actions if isinstance(a, VoiceStart))
+    stop = VoiceRetirement(
+        tick=stop_at,
+        ordinal=0,
+        voice_id=voice_start.voice_id,
+        action="stop",
+        cause=RetirementCause.transport_stop,
+    )
+    expected = np.empty((48000, 2))
+    expected[:stop_at] = engine.advance(actions, 0, stop_at)
+    active_checkpoint = engine.snapshot()
+    expected[stop_at:] = engine.advance([stop], stop_at, 48000)
     final = engine.snapshot()
     engine.restore(saved)
     actual = np.empty_like(expected)
-    for start in range(0, 48000, 997):
-        end = min(start + 997, 48000)
+    for start in range(0, stop_at, 997):
+        end = min(start + 997, stop_at)
         actual[start:end] = engine.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
         snapshot = type(saved).model_validate_json(engine.snapshot().model_dump_json())
         engine = type(engine)(prepared, backend, control_interval=64)
         engine.restore(snapshot)
+    assert engine.snapshot() == active_checkpoint
+    actual[stop_at:] = engine.advance([stop], stop_at, 48000)
     check_audio(tmp_path / "instrument-control-interval.wav", actual, expected)
     assert engine.snapshot() == final
 

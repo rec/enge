@@ -300,9 +300,14 @@ def test_native_resonant_snapshot_preserves_fixed_tuning_identity(
         runtime.restore(wrong.snapshot())
     source = np.zeros((48000, 2))
     source[0] = [0.2, -0.1]
+    actions = [audio_effects.InputEndAction(tick=1, ordinal=0, input="main")]
+    runtime.submit_effects(effects.native_live_actions(prepared, actions, 0, 48000))
     actual = np.empty_like(source)
     runtime.process_into(actual, [source])
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    assert runtime.effects_drained
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     check_audio(tmp_path / "preserved-tuning.wav", actual, expected)
 
 
@@ -336,6 +341,10 @@ def test_nonfinite_resonant_state_silences_the_block_and_recovers(
     check_audio(tmp_path / "overflow.wav", actual, np.zeros_like(actual))
     runtime.restore(saved)
     source = np.full_like(actual, 0.01)
+    stop = [audio_effects.StopAction(tick=4993, ordinal=0)]
+    runtime.submit_effects(effects.native_live_actions(prepared, stop, 0, 48000))
     runtime.process_into(actual, [source])
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, stop, 0, 48000
+    )
     check_audio(tmp_path / "recovered-overflow.wav", actual, expected)
