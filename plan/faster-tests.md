@@ -54,6 +54,29 @@ used 8.92 CPU seconds and 9.07 seconds elapsed before selection. The routine
 part used 2.31 CPU seconds and 2.36 seconds elapsed. The additional qualification
 part used 7.63 CPU seconds and 7.71 seconds elapsed when invoked separately.
 
+## Changed-test rerun at `6f20a0b`
+
+Reused the same 40 test groups as the earlier combined run on bolt.local
+(Darwin arm64). The warm, non-editable build used Python 3.13.12 and callback
+allocation auditing. All cases passed in all three runs.
+
+| Selection | Workers | Cases | Elapsed | Aggregate CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Routine | 2 | 848 | 59.10 s | 115.03 s |
+| Routine | 6 | 848 | 22.77 s | 123.89 s |
+| Routine and qualification | 2 | 1,010 | 59.96 s | 117.55 s |
+
+The 1,010-case run included the extra 162 pinned TX81Z note cases with
+`-m ''`. On the same selection and worker count, aggregate CPU fell by 14%
+from the earlier 136.88 seconds and elapsed time fell from 69.57 seconds.
+For the routine selection, six workers saved 36.33 seconds elapsed and used
+8.86 more CPU seconds than two. The whole-suite speedup and runner choice
+remain pending.
+
+The local reports are `target/faster-tests-combined-current.xml`,
+`target/faster-tests-combined-six-workers.xml`, and
+`target/faster-tests-combined-retained.xml`, with corresponding `.time` files.
+
 ## Additional work beyond the prompt
 
 None.
