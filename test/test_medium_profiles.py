@@ -13,7 +13,9 @@ from ufor.samples.processing import (
     EqualizerResponse,
     FilterResponse,
     ResonantFilter,
+    biquad_coefficients,
 )
+from waveshaper_oracle import waveshaper_audio
 
 from enge import effects
 
@@ -26,18 +28,12 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
     tmp_path: Path, profile: Literal["telephone", "radio"], low: int, high: int
 ) -> None:
     rate = 48000
+    band = [
+        ResonantFilter(name="low", response=FilterResponse.highpass, cutoff_hz=low),
+        ResonantFilter(name="high", response=FilterResponse.lowpass, cutoff_hz=high),
+    ]
     processors: list[audio_effects.Processor] = [
-        audio_effects.Filter(
-            name="band",
-            filters=[
-                ResonantFilter(
-                    name="low", response=FilterResponse.highpass, cutoff_hz=low
-                ),
-                ResonantFilter(
-                    name="high", response=FilterResponse.lowpass, cutoff_hz=high
-                ),
-            ],
-        )
+        audio_effects.Filter(name="band", filters=band)
     ]
     if profile == "radio":
         processors.append(audio_effects.Waveshaper(name="drive", drive=2, curve="soft"))
@@ -60,9 +56,17 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
     ]
     prepared = effects.prepare(graph, rate)
     assert prepared.latency_frames == (48 if profile == "radio" else 0)
-    expected = effects.OfflineEffects(prepared).advance(
-        {"main": source}, actions, 0, rate
-    )
+    # Evaluate the causal linear response with zero padding for the IIR tails.
+    fft_size = 65536
+    z = np.exp(-2j * np.pi * np.arange(fft_size // 2 + 1) / fft_size)
+    spectrum = np.fft.rfft(source, n=fft_size, axis=0)
+    for definition in band:
+        c = biquad_coefficients(definition, rate)
+        transfer = (c.b0 + c.b1 * z + c.b2 * z**2) / (1 + c.a1 * z + c.a2 * z**2)
+        spectrum *= transfer[:, None]
+    expected = np.fft.irfft(spectrum, n=fft_size, axis=0)[:rate]
+    if profile == "radio":
+        expected = waveshaper_audio(expected, 2)
     # This window contains an integer number of periods of all three tones.
     window = slice(1200, 3600)
     energy = np.abs(expected[window, 0] @ np.exp(-1j * phases[window]))
