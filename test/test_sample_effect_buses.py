@@ -150,8 +150,12 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         events.append(Release(tick=68, ordinal=0, part="main", trigger_id="second"))
     trace = sample_instrument.prepare_trace(score.body, events, 0)
 
-    whole = sample_instrument.OfflineSampler(prepared, backend).advance(
-        trace.actions, 0, rate
+    # Keep a full-length run for each backend. The remaining cases need only
+    # the first 64 repeats of the same feedback delay.
+    render_end = rate if processor_kind == "gain" and gain_db == 0 else 64 * 48
+    whole = np.zeros((rate, len(prepared.channels)))
+    whole[:render_end] = sample_instrument.OfflineSampler(prepared, backend).advance(
+        trace.actions, 0, render_end
     )
     expected = np.zeros_like(whole)
     file_frames = 45 if generated else 8
@@ -182,6 +186,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         expected[frame : frame + file_frames, 0] += 0.25 * decay * 0.75
         length = min(len(second), rate - frame - 4)
         expected[frame + 4 : frame + 4 + length, 0] += second[:length] * decay * 0.5
+    np.testing.assert_allclose(expected[render_end:], 0, rtol=0, atol=2e-12)
     check_audio(tmp_path / "shared-sampler-bus.wav", whole, expected)
 
     sampler = sample_instrument.OfflineSampler(prepared, backend)
@@ -198,16 +203,18 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     restored.restore(snapshot)
     later = [
         restored.advance([t for t in trace.actions if a <= t.tick < b], a, b)
-        for a, b in [(32, 57), (57, 269), (269, rate)]
+        for a, b in [(32, 57), (57, 269), (269, render_end)]
     ]
     np.testing.assert_allclose(
-        np.concatenate([first, *later]), whole, rtol=0, atol=2e-12
+        np.concatenate([first, *later]), whole[:render_end], rtol=0, atol=2e-12
     )
 
     if backend == "native":
         dry = np.zeros_like(expected)
         dry[:file_frames, 2] = 0.125
-        check_native_bus_returns(prepared, trace.actions, expected, dry, tmp_path)
+        check_native_bus_returns(
+            prepared, trace.actions, expected, dry, tmp_path, render_end
+        )
 
 
 def check_native_bus_returns(
@@ -216,6 +223,7 @@ def check_native_bus_returns(
     expected: np.ndarray,
     dry: np.ndarray,
     tmp_path: Path,
+    render_end: int,
 ) -> None:
     def owner(
         master: effects.PreparedEffects | None = None, block: int = 127
@@ -305,7 +313,7 @@ def check_native_bus_returns(
     np.testing.assert_array_equal(tapped, dry[:127])
 
     engine = owner(master)
-    output = np.empty_like(expected)
+    output = np.zeros_like(expected)
     engine.advance_into(
         {"sample": [a for a in actions if a.tick < 32]}, [], 0, 32, output[:32]
     )
@@ -329,8 +337,8 @@ def check_native_bus_returns(
     assert other.frame == 0
     engine = owner(master)
     engine.restore(snapshot)
-    for start in range(32, len(output), 127):
-        end = min(start + 127, len(output))
+    for start in range(32, render_end, 127):
+        end = min(start + 127, render_end)
         engine.advance_into(
             {"sample": [a for a in actions if start <= a.tick < end]},
             [],
