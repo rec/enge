@@ -17,12 +17,14 @@ from ufor.synth import SynthInstrumentScore
 from enge import fm, noise, synth
 
 
-def sample_hold_score(source_kind: str, probability: float) -> SynthInstrumentScore:
+def sample_hold_score(
+    source_kind: str, probability: float, *, rate_scale: int = 1
+) -> SynthInstrumentScore:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
     clock = {
         "kind": "lfo",
-        "rate": "8",
+        "rate": str(8 * rate_scale),
         "markers": [{"name": "pulse", "position": "1/4"}],
     }
     if source_kind == "stages":
@@ -55,14 +57,14 @@ def sample_hold_score(source_kind: str, probability: float) -> SynthInstrumentSc
                     "every": 2,
                     "offset": 1,
                     "probability": probability,
-                    "delay": "1/16",
+                    "delay": f"1/{16 * rate_scale}",
                 },
                 {
                     "source": "clock.pulse",
                     "target": "right",
                     "action": "sample",
                     "every": 3,
-                    "delay": "1/32",
+                    "delay": f"1/{32 * rate_scale}",
                 },
             ],
         }
@@ -84,10 +86,11 @@ def test_sample_hold_events_are_seeded_independent_delayed_and_snapshot_safe(
     probability: float,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
-    document = sample_hold_score(source_kind, probability)
+    document = sample_hold_score(source_kind, probability, rate_scale=10)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=81).actions
     start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    active_end = 4800
     values: list[np.ndarray] = []
     for order, child in enumerate(("left", "right")):
         name = f"patch-gesture-{child}"
@@ -95,13 +98,13 @@ def test_sample_hold_events_are_seeded_independent_delayed_and_snapshot_safe(
             0, name + ":sample-hold"
         )
         random_state, word = random_word(random_state)
-        held = np.full(48000, (word >> 11) / 2**53)
+        held = np.full(active_end, (word >> 11) / 2**53)
         gate_state = start.envelfo_key ^ envelfo_random.stream_key(
             0, name + f":start-{order}"
         )
-        every, offset, delay = (2, 1, 3000) if order == 0 else (3, 0, 1500)
+        every, offset, delay = (2, 1, 300) if order == 0 else (3, 0, 150)
         cutoff = int((probability if order == 0 else 1) * 2**53)
-        for i, at in enumerate(range(1500, 48000, 6000)):
+        for i, at in enumerate(range(150, active_end, 600)):
             if i < offset or (i - offset) % every:
                 continue
             if cutoff == 0:
@@ -115,10 +118,19 @@ def test_sample_hold_events_are_seeded_independent_delayed_and_snapshot_safe(
         values.append(held)
     assert values[0][0] != values[1][0]
     signal = 0.5 + 0.5 * values[0] * values[1]
-    expected = envelfo_baseline(0) * signal[:, None]
+    baseline = envelfo_baseline(0)
+    expected = np.zeros_like(baseline)
+    expected[:active_end] = baseline[:active_end] * signal[:, None]
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=start.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = synth.prepare(document)
     # Stop after emission but before delivery of a queued update.
-    split = 9000
+    split = 900
     for backend in ("numpy", "native", "persistent"):
         renderer = (
             synth.PersistentSynth(definition, voices=2)
@@ -127,12 +139,19 @@ def test_sample_hold_events_are_seeded_independent_delayed_and_snapshot_safe(
         )
         first = renderer.advance(actions, 0, split)
         snapshot = renderer.snapshot()
-        second = renderer.advance([], split, 48000)
+        second = renderer.advance([], split, active_end)
         renderer.restore(snapshot)
-        np.testing.assert_array_equal(renderer.advance([], split, 48000), second)
+        replay = np.vstack(
+            [
+                renderer.advance([], split, 1303),
+                renderer.advance([], 1303, active_end),
+            ]
+        )
+        np.testing.assert_array_equal(replay, second)
+        silence = renderer.advance([stop], active_end, 48000)
         check_audio(
             tmp_path / f"sample-hold-{source_kind}-{probability}-{backend}.wav",
-            np.vstack((first, second)),
+            np.vstack((first, replay, silence)),
             expected,
         )
 

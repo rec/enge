@@ -18,12 +18,11 @@ def latch_score(
     source_kind: str, probability: float, rate_scale: int = 1
 ) -> SynthInstrumentScore:
     raw = sample_hold_score(
-        "stages" if source_kind == "stages" else "lfo", probability
+        "stages" if source_kind == "stages" else "lfo",
+        probability,
+        rate_scale=rate_scale,
     ).model_dump(mode="json")
     patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
-    clock = patch["envelfos"]["clock"]
-    clock_lfo = clock["stages"][0]["envelfo"] if source_kind == "stages" else clock
-    clock_lfo["rate"] = str(8 * rate_scale)
     patch["envelfos"].update(
         {
             "wave": {"kind": "lfo", "shape": "triangle", "rate": str(2 * rate_scale)},
@@ -42,7 +41,6 @@ def latch_score(
     patch["envelfos"]["level"].update(input="sum", scale=0.25)
     # A fractional-frame delay distinguishes emission, delivery, and observation.
     patch["events"][0]["delay"] = f"{12000 // rate_scale + 1}/192000"
-    patch["events"][1]["delay"] = f"1/{32 * rate_scale}"
     for connection in patch["events"]:
         connection["action"] = "capture"
     if source_kind == "threshold":
@@ -146,7 +144,7 @@ def test_latch_activation_and_same_frame_captures(
     mode: str,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
-    raw = latch_score("lfo", 1).model_dump(mode="json")
+    raw = latch_score("lfo", 1, rate_scale=10).model_dump(mode="json")
     patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
     if mode != "unconnected":
         for connection in patch["events"]:
@@ -159,31 +157,42 @@ def test_latch_activation_and_same_frame_captures(
         patch["envelfos"]["smooth"] = {
             "kind": "slew",
             "input": "wave",
-            "rise": 2,
-            "fall": 4,
+            "rise": 20,
+            "fall": 40,
         }
         patch["envelfos"]["pressure"]["input"] = "smooth"
     document = SynthInstrumentScore.model_validate(raw)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
-    phase = (np.arange(48000) % 24000) / 24000
+    active_end = 4800
+    phase = (np.arange(active_end) % 2400) / 2400
     inputs = np.where(phase < 0.5, 2 * phase, 2 - 2 * phase)
     if mode == "slew":
         wave = 2 * inputs - 1
-        smooth = np.empty(48000)
+        smooth = np.empty(active_end)
         smooth[0] = wave[0]
-        for i in range(1, 48000):
+        for i in range(1, active_end):
             smooth[i] = (
-                min(wave[i], smooth[i - 1] + 2 / 48000)
+                min(wave[i], smooth[i - 1] + 20 / 48000)
                 if wave[i] >= smooth[i - 1]
-                else max(wave[i], smooth[i - 1] - 4 / 48000)
+                else max(wave[i], smooth[i - 1] - 40 / 48000)
             )
         inputs = 0.5 + 0.5 * smooth
-    held = np.full(48000, inputs[0])
+    held = np.full(active_end, inputs[0])
     if mode != "unconnected":
-        for frame in range(1500, 48000, 6000):
+        for frame in range(150, active_end, 600):
             held[frame:] = inputs[frame]
-    expected = envelfo_baseline(0) * (0.5 + 0.5 * held)[:, None]
+    baseline = envelfo_baseline(0)
+    expected = np.zeros_like(baseline)
+    expected[:active_end] = baseline[:active_end] * (0.5 + 0.5 * held)[:, None]
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = synth.prepare(document)
     renderer = (
         synth.PersistentSynth(definition, voices=1)
@@ -192,7 +201,7 @@ def test_latch_activation_and_same_frame_captures(
     )
     check_audio(
         tmp_path / f"latch-activation-{mode}-{backend}.wav",
-        renderer.advance(actions, 0, 48000),
+        renderer.advance([*actions, stop], 0, 48000),
         expected,
     )
 

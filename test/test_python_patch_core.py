@@ -6,7 +6,7 @@ from test_dynamic_synth import onset
 from test_envelfo_latch import latch_score
 from test_lfo_instrument import lfo_score
 from test_synth import check_audio
-from ufor import synth_trace
+from ufor import instrument_trace, synth_trace
 from ufor.control import TempoMap
 from ufor.synth import SynthInstrumentScore
 
@@ -47,7 +47,7 @@ def test_binding_names_do_not_alias_generator_names(tmp_path: Path) -> None:
 def test_shared_patch_state_restores_pending_captures_from_json(
     tmp_path: Path, clock: str
 ) -> None:
-    raw = latch_score("threshold", 1).model_dump(mode="json")
+    raw = latch_score("threshold", 1, rate_scale=10).model_dump(mode="json")
     raw["body"]["voices"][0]["envelfos"]["gesture"]["clock"] = clock
     document = SynthInstrumentScore.model_validate(raw)
     tempo = TempoMap.model_validate(
@@ -58,22 +58,40 @@ def test_shared_patch_state_restores_pending_captures_from_json(
         [onset(pitch=0.1).model_copy(update={"controls": {}})],
         seed=81,
     ).actions
+    active_end = 4800
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = synth.prepare(document)
     expected = synth.PersistentSynth(definition, voices=1, tempo_map=tempo).advance(
-        actions, 0, 48000
+        [*actions, stop], 0, 48000
     )
     renderer = synth.OfflineSynth(definition, tempo_map=tempo)
-    boundary = 6000 if clock == "beats" else 10000
+    boundary = 600 if clock == "beats" else 1000
     first = renderer.advance(actions, 0, boundary)
     snapshot = renderer.snapshot()
     assert len(snapshot.graphs) == 1
     assert next(iter(snapshot.graphs.values())).pending
     serialized = snapshot.model_dump_json()
-    tail = renderer.advance([], boundary, 48000)
+    tail = renderer.advance([], boundary, active_end)
     restored = synth.OfflineSynth(definition, tempo_map=tempo)
     restored.restore(synth.SynthSnapshot.model_validate_json(serialized))
-    np.testing.assert_array_equal(restored.advance([], boundary, 48000), tail)
+    replay = np.vstack(
+        [
+            restored.advance([], boundary, 1703),
+            restored.advance([], 1703, active_end),
+        ]
+    )
+    np.testing.assert_array_equal(replay, tail)
+    silence = restored.advance([stop], active_end, 48000)
     assert snapshot.model_dump_json() == serialized
     check_audio(
-        tmp_path / f"python-patch-{clock}.wav", np.vstack((first, tail)), expected
+        tmp_path / f"python-patch-{clock}.wav",
+        np.vstack((first, replay, silence)),
+        expected,
     )

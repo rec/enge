@@ -57,17 +57,10 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
         )
     elif profile.startswith("patch_"):
         settings = (
-            sample_hold_score(profile.removeprefix("patch_"), 0.5)
+            sample_hold_score(profile.removeprefix("patch_"), 0.5, rate_scale=5)
             .body.voices[0]
             .model_dump(mode="json")
         )
-        patch = settings["envelfos"]["gesture"]
-        clock = patch["envelfos"]["clock"]
-        if profile == "patch_stages":
-            clock = clock["stages"][0]["envelfo"]
-        clock["rate"] = "40"
-        patch["events"][0]["delay"] = "1/80"
-        patch["events"][1]["delay"] = "1/160"
     else:
         settings = lfo_settings(
             profile if profile in ("voice", "part", "instrument") else "voice"
