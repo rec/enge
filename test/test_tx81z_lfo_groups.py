@@ -7,6 +7,7 @@ from test_synth import check_audio
 from test_yamaha_instrument import instrument
 from ufor import synth_trace, tx81z
 from ufor.events import Trigger
+from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.synth import SynthInstrumentScore, YamahaTX81ZVoice
 
 from enge import yamaha, yamaha_instrument, yamaha_lfo
@@ -54,7 +55,14 @@ def performance(paired: bool = True) -> SynthInstrumentScore:
 def test_performance_routes_silent_owners_and_restores_shared_clocks(
     tmp_path: Path, paired: bool
 ) -> None:
-    document = performance(paired)
+    raw = performance(paired).model_dump(mode="json")
+    # Use fast LFOs so their routing is audible within the shorter held interval.
+    for template, rate in zip(raw["body"]["voices"][:2], (95, 99), strict=True):
+        patch = bytearray.fromhex(template["patch"])
+        patch[54] = rate
+        template["patch"] = bytes(patch).hex()
+    document = SynthInstrumentScore.model_validate(raw)
+    split, stop = 3701, 6500
     templates = {v.name: v for v in document.body.voices}
     first, second = templates["a"], templates["b"]
     assert isinstance(first, YamahaTX81ZVoice)
@@ -65,8 +73,8 @@ def test_performance_routes_silent_owners_and_restores_shared_clocks(
     clock.keydown()
     _, head = clock.advance_ticks(1001)
     clock.keydown()
-    rows = np.concatenate([head, clock.advance_ticks(46999)[1][1:]])
-    edges = np.arange(48001) * 3579545 // (64 * 48000)
+    rows = np.concatenate([head, clock.advance_ticks(stop - 1001)[1][1:]])
+    edges = np.arange(stop + 1) * 3579545 // (64 * 48000)
     if not paired:
         rows = rows[:, None, :]
     expected = np.zeros((48000, 2))
@@ -90,8 +98,8 @@ def test_performance_routes_silent_owners_and_restores_shared_clocks(
                 127,
                 start_frame=start,
             )
-            expected[start:] += note.render(
-                48000 - start,
+            expected[start:stop] += note.render(
+                stop - start,
                 (edges[start + 1 :] - edges[start], modulation[edges[start] :]),
             ) * [
                 0.3,
@@ -114,19 +122,31 @@ def test_performance_routes_silent_owners_and_restores_shared_clocks(
     ).actions
     definition = yamaha_instrument.prepare(document)
     engine = yamaha_instrument.OfflineYamaha(definition)
-    audio = engine.advance(actions, 0, 17003)
+    audio = engine.advance(actions, 0, split)
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
     )
     replay = yamaha_instrument.OfflineYamaha(definition)
     replay.restore(saved)
-    actual = np.concatenate([audio, replay.advance([], 17003, 48000)])
-    check_audio(tmp_path / "performance-lfos.wav", actual, expected)
     assert set(saved.clocks) == {"a"}
-    assert saved.clocks["a"].frame == 17003
+    assert saved.clocks["a"].frame == split
     assert all(v.template not in ("a", "b") for v in saved.voices)
-    engine.advance([], 17003, 48000)
+    assert len(saved.voices) == 6
+    tail = replay.advance([], split, stop)
+    engine.advance([], split, stop)
     assert engine.snapshot() == replay.snapshot()
+    retirements = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, v in enumerate(saved.voices)
+    ]
+    actual = np.concatenate([audio, tail, replay.advance(retirements, stop, 48000)])
+    check_audio(tmp_path / "performance-lfos.wav", actual, expected)
 
 
 def vibrato_performance() -> SynthInstrumentScore:

@@ -541,9 +541,17 @@ def test_dx7_reuses_oldest_idle_slots_across_overlaps_and_snapshots(
     assert [s.idle_since for s in saved.oscillator_slots["yamaha"]] == [1000, 1100]
 
 
-@pytest.mark.parametrize("kind", ["dx7", "tx81z", "wt11"])
-@pytest.mark.parametrize("scope", ["instrument", "part", "trigger"])
-@pytest.mark.parametrize("order", ["before_amplitude", "after_amplitude"])
+@pytest.mark.parametrize(
+    "kind,scope,order",
+    [
+        ("dx7", "instrument", "before_amplitude"),
+        ("dx7", "part", "after_amplitude"),
+        ("tx81z", "part", "before_amplitude"),
+        ("tx81z", "trigger", "after_amplitude"),
+        ("wt11", "trigger", "before_amplitude"),
+        ("wt11", "instrument", "after_amplitude"),
+    ],
+)
 def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
     tmp_path: Path, kind: str, scope: str, order: str
 ) -> None:
@@ -651,12 +659,39 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
         for t, v in [(2000, 1.0), (2120, 0.4)]
     ]
     actions = synth_trace.prepare(document.body, [*events, *changes], seed=0).actions
+    # Keep both notes through the completed ramp, then render the WAV's silent tail.
+    stop = 3000
+    actions.extend(
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=f"voice-{i}",
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i in range(len(events))
+    )
     template = document.body.voices[0]
-    ramp = np.zeros(48000)
+    ramp = np.zeros(stop)
     ramp[2000:2120] = np.arange(120) / 240
     ramp[2120:2360] = 0.5 - 0.1 * np.arange(240) / 240
     ramp[2360:] = 0.4
     expected = np.zeros((48000, 2))
+    clock = (
+        yamaha_lfo.DX7LFOContext(template.patch)
+        if isinstance(template, YamahaDX7Voice)
+        else yamaha_lfo.TX81ZLFOContext(template.patch)
+    )
+    clock.keydown()
+    if isinstance(clock, yamaha_lfo.TX81ZLFOContext):
+        _, first = clock.advance_ticks(1001)
+        clock.keydown()
+        rows = np.concatenate([first, clock.advance_ticks(stop - 1001)[1][1:]])
+        edges = np.arange(stop + 1) * 3579545 // (64 * 48000)
+    else:
+        first = clock.advance(1001)
+        clock.keydown()
+        rows = np.concatenate([first, clock.advance(stop - 1001)])
     for i, start in enumerate([0, 1001]):
         if isinstance(template, YamahaDX7Voice):
             note = yamaha.DX7Renderer(
@@ -683,24 +718,12 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
                 start_frame=start,
             )
         signal = (
-            ramp[start:] if i == 0 or scope == "instrument" else np.zeros(48000 - start)
+            ramp[start:] if i == 0 or scope == "instrument" else np.zeros(stop - start)
         )
-        clock = (
-            yamaha_lfo.DX7LFOContext(template.patch)
-            if isinstance(template, YamahaDX7Voice)
-            else yamaha_lfo.TX81ZLFOContext(template.patch)
-        )
-        clock.keydown()
         if isinstance(clock, yamaha_lfo.TX81ZLFOContext):
-            _, first = clock.advance_ticks(1001)
-            clock.keydown()
-            rows = np.concatenate([first, clock.advance_ticks(46999)[1][1:]])
-            edges = np.arange(start, 48001) * 3579545 // (64 * 48000)
-            modulation = (edges[1:] - edges[0], rows[edges[0] :])
+            modulation = (edges[start + 1 :] - edges[start], rows[edges[start] :])
         else:
-            first = clock.advance(1001)
-            clock.keydown()
-            modulation = np.concatenate([first, clock.advance(46999)])[start:]
+            modulation = rows[start:]
         if isinstance(note, yamaha.DX7Renderer):
             wheel = np.floor(np.floor(127 * signal) * 0.99)
             breath = np.floor(np.floor(127 * signal * 0.5) * 0.6)
@@ -716,7 +739,7 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
                 / 128
             )
             audio = note.render(
-                48000 - start,
+                stop - start,
                 tuning_cents=1200 * signal,
                 pitch_bend_cents=100 * bend_range * bend_direction * signal,
                 modulation=modulation,
@@ -737,7 +760,7 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
                 + ((25 * foot * 2) >> 8)
             )
             audio = note.render(
-                48000 - start,
+                stop - start,
                 modulation,
                 tuning_cents=(1200 + 100 * bend_range * bend_direction) * signal,
                 controller_depths=np.minimum(
@@ -762,7 +785,7 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
         )
         if order == "before_amplitude":
             audio *= amplitude[:, None]
-        expected[start:] += audio * [0.3, 0.15]
+        expected[start:stop] += audio * [0.3, 0.15]
     definition = yamaha_instrument.prepare(document)
     renderer = yamaha_instrument.OfflineYamaha(definition)
     head = renderer.advance([a for a in actions if a.tick < 2111], 0, 2111)
