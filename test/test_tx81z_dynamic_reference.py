@@ -100,24 +100,20 @@ def test_note_envelope_and_integer_core_match_pinned_opz(
     first = note.render(17003, clock.advance_ticks(17003) if clock else None)
     saved_clock = clock.snapshot() if clock else None
     saved = TX81ZSnapshot.model_validate_json(note.snapshot().model_dump_json())
+    note = TX81ZRenderer(note.voice, note.additional, 69, 127)
+    note.restore(saved)
+    if saved_clock is not None:
+        clock = TX81ZLFOContext(note.voice)
+        clock.restore(saved_clock)
+
     middle = note.render(6997, clock.advance_ticks(6997) if clock else None)
     note.release()
-    tail = note.render(24000, clock.advance_ticks(24000) if clock else None)
-    actual = tx81z_dac(np.concatenate([first, middle, tail]))
+    tail = [
+        note.render(n, clock.advance_ticks(n) if clock else None) for n in (137, 23863)
+    ]
+    actual = tx81z_dac(np.concatenate([first, middle, *tail]))
     check_audio(tmp_path / "dynamic-opz.wav", actual, expected)
     np.testing.assert_array_equal(actual, expected)
-    note.restore(saved)
-    if clock and saved_clock:
-        clock.restore(saved_clock)
-    replay = [first, note.render(6997, clock.advance_ticks(6997) if clock else None)]
-    note.release()
-    replay.extend(
-        [
-            note.render(n, clock.advance_ticks(n) if clock else None)
-            for n in (137, 23863)
-        ]
-    )
-    np.testing.assert_array_equal(tx81z_dac(np.concatenate(replay)), expected)
 
 
 def test_note_holds_output_and_restores_between_chip_ticks(tmp_path: Path) -> None:
