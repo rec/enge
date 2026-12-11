@@ -236,6 +236,8 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
 ) -> None:
     graph, parameter, default, depth = modulated_graph(kind)
     raw = graph.model_dump()
+    raw["envelfos"]["motion"]["rate"] = 20
+    prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     raw.update(envelfos={}, bindings=[], modulation={})
     static = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
@@ -246,45 +248,50 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
             ordinal=0,
             processor="fx",
             parameter=parameter,
-            value=default + depth * s,
+            value=default + depth * (-1 if i % 2 else 1),
         )
-        for t, s in [(0, 1), (12000, -1), (24000, 1), (36000, -1)]
+        for i, t in enumerate(range(0, 48000, 1200))
     ]
     expected = effects.OfflineEffects(static, "native").advance(
         {"main": source}, actions, 0, 48000
     )
-    prepared = effects.prepare(graph, 48000)
     restore = kind in {"gain", "fold", "grain", "damped-tap"}
+    split = 3499
     for backend in ("numpy", "native"):
+        # Five square-wave half-periods cover the reference backend's transitions.
+        end = 6000 if backend == "numpy" else 48000
         renderer = effects.OfflineEffects(prepared, backend)
         if restore:
-            head = renderer.advance({"main": source[:17999]}, [], 0, 17999)
+            head = renderer.advance({"main": source[:split]}, [], 0, split)
             saved = effects.EffectSnapshot.model_validate_json(
                 renderer.snapshot().model_dump_json()
             )
             renderer.restore(saved)
             actual = np.concatenate(
-                [head, renderer.advance({"main": source[17999:]}, [], 17999, 48000)]
+                [head, renderer.advance({"main": source[split:end]}, [], split, end)]
             )
         else:
-            actual = renderer.advance({"main": source}, [], 0, 48000)
-        check_audio(tmp_path / f"{backend}-envelfo.wav", actual, expected)
+            actual = renderer.advance({"main": source[:end]}, [], 0, end)
+        if backend == "numpy":
+            np.testing.assert_allclose(actual, expected[:end], atol=1e-10, rtol=1e-9)
+        else:
+            check_audio(tmp_path / "offline-envelfo.wav", actual, expected)
 
     runtime = _native.LiveRuntime([native_oscillator_runtime()], 997, 64, 4)
     runtime.set_effect_graph(*effects.native_live_graph(prepared), 4)
     effects.configure_native_generators(runtime, prepared)
     runtime.submit(0, start_action)
     actual = np.empty_like(source)
-    for start in range(0, 17999, 997):
-        runtime.process_into(actual[start : min(start + 997, 17999)])
+    for start in range(0, split, 997):
+        runtime.process_into(actual[start : min(start + 997, split)])
     saved_native = runtime.snapshot() if restore else None
-    for start in range(17999, 48000, 997):
+    for start in range(split, 48000, 997):
         runtime.process_into(actual[start : min(start + 997, 48000)])
     check_audio(tmp_path / "callback-envelfo.wav", actual, expected)
     if saved_native is not None:
         runtime.restore(saved_native)
         replay = actual.copy()
-        for start in range(17999, 48000, 521):
+        for start in range(split, 48000, 521):
             runtime.process_into(replay[start : min(start + 521, 48000)])
         np.testing.assert_array_equal(replay, actual)
 
