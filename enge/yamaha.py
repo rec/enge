@@ -1164,10 +1164,15 @@ class DX7Renderer:
             pitch_ratio *= 2 ** (
                 pitch_depth * self.pitch_modulation_sensitivity * (value - 0.5)
             )
-        attenuation = np.empty((frames, 6), dtype=np.int64)
+        attenuation_frames = frames
+        if amplitude_reduction is None and all(
+            e.stage >= 3 and (e.held or e.stage >= 4) for e in self.envelopes
+        ):
+            attenuation_frames = 1
+        attenuation = np.empty((attenuation_frames, 6), dtype=np.int64)
         for i, envelope in enumerate(self.envelopes):
             position = 0
-            while position < frames and (
+            while position < attenuation_frames and (
                 envelope.stage < 3 or (envelope.stage == 3 and not envelope.held)
             ):
                 envelope.sample()
@@ -1197,7 +1202,7 @@ class DX7Renderer:
         output, phases, history = render_dx7_operators(
             self._algorithm,
             np.broadcast_to(phase_steps, (frames, 6)),
-            attenuation,
+            np.broadcast_to(attenuation, (frames, 6)),
             _DX7_LOG_SINE,
             _DX7_EXP,
             [p % 2**24 for p in self.phases.tolist()],
