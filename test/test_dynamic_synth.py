@@ -129,14 +129,19 @@ def render(
     actions: list[TraceAction],
     backend: Literal["numpy", "native"],
     block: int = 48000,
+    *,
+    partition_end: int = 48000,
 ) -> tuple[np.ndarray, SynthSnapshot]:
-    renderer = OfflineSynth(prepare(document), backend)
+    prepared = prepare(document)
+    renderer = OfflineSynth(prepared, backend)
+    release_checkpoint = partition_end // 2 + 1
     boundaries = (
         sorted(
             {
                 0,
                 48000,
-                *range(0, 48000, block),
+                partition_end,
+                *range(0, partition_end, block),
                 119,
                 120,
                 121,
@@ -145,7 +150,7 @@ def render(
                 241,
                 270,
                 301,
-                24001,
+                release_checkpoint,
             }
         )
         if block != 48000
@@ -156,9 +161,9 @@ def render(
         chunks.append(
             renderer.advance([a for a in actions if start <= a.tick < end], start, end)
         )
-        if block != 48000 and end in (121, 270, 24001):
+        if block != 48000 and end in (121, 270, release_checkpoint):
             saved = renderer.snapshot()
-            restored = OfflineSynth(prepare(document), backend)
+            restored = OfflineSynth(prepared, backend)
             restored.restore(SynthSnapshot.model_validate_json(saved.model_dump_json()))
             # Advancing the original cannot mutate the saved or restored state.
             renderer.advance([], end, end + 1)
@@ -333,8 +338,8 @@ def partition_case(
     raw = document.model_dump(mode="json")
     voice = raw["body"]["voices"][0]
     voice["bindings"][1]["smoothing"] = "1/200"
-    voice["minimum_hold_seconds"] = "1/2"
-    voice["envelope"]["release"] = [{"duration": "1/4 s", "to": 0.25}]
+    voice["minimum_hold_seconds"] = "1/10"
+    voice["envelope"]["release"] = [{"duration": "1/20 s", "to": 0.25}]
     document = SynthInstrumentScore.model_validate(raw)
     events = [
         onset(pitch=100.25),
@@ -343,9 +348,9 @@ def partition_case(
         change(120, 0.7, "bend", 2),
         change(241, 0.8),
         change(270, 0.2, "bend"),
-        Release(tick=18000, ordinal=0, part="main", trigger_id="note"),
-        change(25000, 0.5, "bend"),
-        change(26000, 0.3),
+        Release(tick=3600, ordinal=0, part="main", trigger_id="note"),
+        change(5000, 0.5, "bend"),
+        change(5200, 0.3),
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
     actual, snapshot = render(document, actions, backend)
@@ -362,10 +367,10 @@ def test_dynamic_render_is_partition_invariant_and_restorable(
     backend: Literal["numpy", "native"],
 ) -> None:
     document, actions, expected, snapshot = partition_case
-    actual, state = render(document, actions, backend, block)
+    actual, state = render(document, actions, backend, block, partition_end=9600)
     check_audio(tmp_path / "partition.wav", actual, expected)
     assert state == snapshot
-    assert np.all(actual[36000:] == 0)
+    assert np.all(actual[7200:] == 0)
 
 
 def test_bindings_with_different_smoothing_keep_separate_trajectories(

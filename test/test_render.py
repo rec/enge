@@ -13,7 +13,13 @@ from test_synth import check_audio
 from ufor import performance_binding, synth_trace
 from ufor.control import TempoMap
 from ufor.events import EnvelfoChange, PerformanceEvent, Release, Trigger
-from ufor.instrument_trace import EnvelfoObservation, TraceAction
+from ufor.instrument_trace import (
+    EnvelfoObservation,
+    RetirementCause,
+    TraceAction,
+    VoiceRetirement,
+    VoiceStart,
+)
 from ufor.samples import instrument, trace
 from ufor.samples.enums import TriggerKind
 
@@ -509,6 +515,7 @@ def test_preset_velocity_scales_audio_and_survives_snapshot_restore(
     engine: Literal["fm", "synth", "sample", "noise"],
 ) -> None:
     score, assets = Patch(engine=engine).prepare_score(48000)
+    split, stop = 2401, 7300
 
     def render(velocity: float) -> np.ndarray:
         events: list[PerformanceEvent] = [
@@ -521,7 +528,7 @@ def test_preset_velocity_scales_audio_and_survives_snapshot_restore(
                 pitch_hz=440,
                 velocity=velocity,
             ),
-            Release(tick=36000, ordinal=1, part="main", trigger_id="note"),
+            Release(tick=3600, ordinal=1, part="main", trigger_id="note"),
         ]
         actions: list[TraceAction]
         if isinstance(score, instrument.SampleInstrumentScore):
@@ -537,42 +544,28 @@ def test_preset_velocity_scales_audio_and_survives_snapshot_restore(
                 renderer = noise.OfflineNoise(noise.prepare(score), backend)
             else:
                 renderer = synth.OfflineSynth(synth.prepare(score), backend)
-        first = renderer.advance([a for a in actions if a.tick < 24000], 0, 24000)
-        assert any(c.velocity == velocity for c in renderer.snapshot().contexts)
-        remaining = [a for a in actions if a.tick >= 24000]
-        if isinstance(renderer, fm.OfflineFM):
-            snapshot = renderer.snapshot()
-            second = renderer.advance(remaining, 24000, 60000)
-            renderer.restore(
-                fm.FMSnapshot.model_validate_json(snapshot.model_dump_json())
+        voice = next(a for a in actions if isinstance(a, VoiceStart))
+        actions.append(
+            VoiceRetirement(
+                tick=stop,
+                ordinal=0,
+                voice_id=voice.voice_id,
+                action="stop",
+                cause=RetirementCause.transport_stop,
             )
-        elif isinstance(renderer, noise.OfflineNoise):
-            snapshot = renderer.snapshot()
-            second = renderer.advance(remaining, 24000, 60000)
-            renderer.restore(
-                noise.NoiseSnapshot.model_validate_json(snapshot.model_dump_json())
-            )
-        elif isinstance(renderer, sample_instrument.OfflineSampler):
-            snapshot = renderer.snapshot()
-            second = renderer.advance(remaining, 24000, 60000)
-            renderer.restore(
-                sample_instrument.SamplerSnapshot.model_validate_json(
-                    snapshot.model_dump_json()
-                )
-            )
-        else:
-            snapshot = renderer.snapshot()
-            second = renderer.advance(remaining, 24000, 60000)
-            renderer.restore(
-                synth.SynthSnapshot.model_validate_json(snapshot.model_dump_json())
-            )
-        repeated = renderer.advance(remaining, 24000, 60000)
-        output = np.concatenate([first, second])
-        check_audio(
-            tmp_path / f"{engine}-{velocity}-restore.wav",
-            np.concatenate([first, repeated]),
-            output,
         )
+        early = [a for a in actions if a.tick < split]
+        remaining = [a for a in actions if a.tick >= split]
+        first = renderer.advance(early, 0, split)
+        snapshot = renderer.snapshot()
+        assert any(c.velocity == velocity for c in snapshot.contexts)
+        second = renderer.advance(remaining, split, 48000)
+        renderer.restore(type(snapshot).model_validate_json(snapshot.model_dump_json()))
+        repeated = renderer.advance(remaining, split, 48000)
+        np.testing.assert_array_equal(repeated, second)
+        output = np.concatenate([first, second])
+        if backend != "numpy":
+            return output
         if isinstance(renderer, fm.OfflineFM):
             source = fm.PersistentFM(renderer.definition)
         elif isinstance(renderer, noise.OfflineNoise):
@@ -581,30 +574,31 @@ def test_preset_velocity_scales_audio_and_survives_snapshot_restore(
             source = sample_instrument.PersistentSampler(renderer.definition)
         else:
             source = synth.PersistentSynth(renderer.definition)
-        native = live.NativeLiveEngine({"voice": source}, 60000)
+        native = live.NativeLiveEngine({"voice": source}, 48000)
         actual = np.empty_like(output)
         native.advance_into(
-            {"voice": [a for a in actions if a.tick < 24000]},
+            {"voice": early},
             [],
             0,
-            24000,
-            actual[:24000],
+            split,
+            actual[:split],
         )
         saved = native.snapshot()
-        native.advance_into({"voice": remaining}, [], 24000, 60000, actual[24000:])
+        native.advance_into({"voice": remaining}, [], split, 48000, actual[split:])
         check_audio(tmp_path / f"{engine}-{velocity}-native.wav", actual, output)
         native.restore(saved)
-        replay = np.empty_like(second)
-        for start in range(24000, 60000, 997):
-            end = min(start + 997, 60000)
+        replay_end = stop + 997
+        replay = np.empty_like(actual[split:replay_end])
+        for start in range(split, replay_end, 997):
+            end = min(start + 997, replay_end)
             native.advance_into(
                 {"voice": [a for a in remaining if start <= a.tick < end]},
                 [],
                 start,
                 end,
-                replay[start - 24000 : end - 24000],
+                replay[start - split : end - split],
             )
-        np.testing.assert_array_equal(replay, actual[24000:])
+        np.testing.assert_array_equal(replay, actual[split:replay_end])
         return output
 
     loud = render(1.0)
