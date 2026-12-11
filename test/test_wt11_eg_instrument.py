@@ -6,6 +6,7 @@ from test_synth import check_audio
 from test_yamaha_instrument import instrument
 from ufor import synth_trace, wt11
 from ufor.events import ControlChange, Trigger
+from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.synth import SynthInstrumentScore, YamahaWT11Voice
 
 from enge import yamaha, yamaha_instrument
@@ -74,27 +75,36 @@ def test_wt11_eg_only_assignment_activates_scoped_pressure_and_restores(
             part=None if scope == "instrument" else "main",
             trigger_id="first" if scope == "trigger" else None,
         )
-        for t, v in [(12000, 1), (12120, 0.4)]
+        for t, v in [(2000, 1), (2120, 0.4)]
     )
     actions = synth_trace.prepare(document.body, events, seed=0).actions
     definition = yamaha_instrument.prepare(document)
     engine = yamaha_instrument.OfflineYamaha(definition)
-    head = engine.advance([a for a in actions if a.tick < 12111], 0, 12111)
+    split, stop = 2111, 3000
+    head = engine.advance([a for a in actions if a.tick < split], 0, split)
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
     )
     replay = yamaha_instrument.OfflineYamaha(definition)
     replay.restore(saved)
-    tail_actions = [a for a in actions if a.tick >= 12111]
-    actual = np.concatenate([head, replay.advance(tail_actions, 12111, 48000)])
-    whole = engine.advance(tail_actions, 12111, 48000)
-    check_audio(
-        tmp_path / "eg-instrument-replay.wav", actual, np.concatenate([head, whole])
-    )
-    pressure = np.zeros(48000)
-    pressure[12000:12120] = np.arange(120) / 240
-    pressure[12120:12360] = 0.5 - 0.1 * np.arange(240) / 240
-    pressure[12360:] = 0.4
+    tail_actions = [a for a in actions if a.tick >= split]
+    tail = replay.advance(tail_actions, split, stop)
+    np.testing.assert_array_equal(tail, engine.advance(tail_actions, split, stop))
+    retirements = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, v in enumerate(saved.voices)
+    ]
+    actual = np.concatenate([head, tail, replay.advance(retirements, stop, 48000)])
+    pressure = np.zeros(stop)
+    pressure[2000:2120] = np.arange(120) / 240
+    pressure[2120:2360] = 0.5 - 0.1 * np.arange(240) / 240
+    pressure[2360:] = 0.4
     expected = np.zeros((48000, 2))
     voice = document.body.voices[0]
     assert isinstance(voice, YamahaWT11Voice)
@@ -111,9 +121,9 @@ def test_wt11_eg_only_assignment_activates_scoped_pressure_and_restores(
         positions = (
             pressure[start:]
             if index == 0 or scope == "instrument"
-            else np.zeros(48000 - start)
+            else np.zeros(stop - start)
         )
-        expected[start:] += reference.render(48000 - start, breath=positions) * [
+        expected[start:stop] += reference.render(stop - start, breath=positions) * [
             0.3,
             0.15,
         ]
