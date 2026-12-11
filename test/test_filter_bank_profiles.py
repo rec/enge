@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_resonant_delay import replay_resonance
+from test_modulated_multitap import replay_audio
 from ufor import audio_effects
 from ufor.samples.processing import FilterResponse, ResonantFilter
 
@@ -52,7 +52,7 @@ def test_comb_has_one_delayed_copy_and_drains_across_the_checkpoint(
 ) -> None:
     rate = 48000
     delay = 113
-    pulse = 23901
+    pulse = 901
     graph = effects.serial_graph(
         audio_effects.AttachmentScope.master,
         audio_effects.GraphInput(
@@ -72,13 +72,14 @@ def test_comb_has_one_delayed_copy_and_drains_across_the_checkpoint(
     source[pulse] = [0.2, -0.3]
     expected = source / 2
     expected[pulse + delay] = source[pulse] / 2
-    replay_resonance(
+    replay_audio(
         tmp_path,
         graph,
         source,
         [audio_effects.InputEndAction(tick=pulse + 1, ordinal=0, input="main")],
         expected,
         True,
+        split=pulse + 27,
     )
 
 
@@ -109,7 +110,7 @@ def test_notch_bank_rejects_both_tuned_frequencies(tmp_path: Path) -> None:
     source = 0.1 * np.column_stack(
         [np.sin(1200 * phase) + np.sin(3000 * phase), np.sin(800 * phase)]
     )
-    end = 30001
+    end = 6001
     source[end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
@@ -118,11 +119,11 @@ def test_notch_bank_rejects_both_tuned_frequencies(tmp_path: Path) -> None:
     expected = effects.OfflineEffects(prepared).advance(
         {"main": source}, actions, 0, rate
     )
-    assert np.max(np.abs(expected[8000:16000, 0])) < 1e-10
-    assert np.max(np.abs(expected[8000:16000, 1])) > 0.09
+    assert np.max(np.abs(expected[4000:5500, 0])) < 1e-10
+    assert np.max(np.abs(expected[4000:5500, 1])) > 0.09
     assert np.any(expected[end : end + 150])
-    assert not np.any(expected[40000:])
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    assert not np.any(expected[18000:])
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=5303)
 
 
 def test_tuned_bank_keeps_each_resonators_damping_decay_and_gain(
@@ -138,10 +139,11 @@ def test_tuned_bank_keeps_each_resonators_damping_decay_and_gain(
         ),
     ]
     gains = [-3.0, -7.0]
+    second_pulse = 1901
     source = np.zeros((rate, 2))
-    source[[0, 23901]] = [0.2, -0.1]
+    source[[0, second_pulse]] = [0.2, -0.1]
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=23902, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=second_pulse + 1, ordinal=0, input="main")
     ]
     expected = np.zeros_like(source)
     graph = bank_graph(processors, gains)
@@ -153,9 +155,11 @@ def test_tuned_bank_keeps_each_resonators_damping_decay_and_gain(
             {"main": source}, actions, 0, rate
         )
         expected += 10 ** (gain / 20) * stem
-    assert np.any(expected[24000:24500])
-    assert not np.any(expected[43000:])
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    assert np.any(expected[second_pulse + 99 : second_pulse + 599])
+    assert not np.any(expected[16000:])
+    replay_audio(
+        tmp_path, graph, source, actions, expected, True, split=second_pulse + 27
+    )
 
 
 @pytest.mark.parametrize("centers", [[700, 1220, 2600], [300, 2200, 3000]])
@@ -176,8 +180,9 @@ def test_vowel_bank_matches_the_parallel_bandpass_response(
         )
         for i, (f, q) in enumerate(zip(centers, resonances, strict=True))
     ]
+    second_pulse = 1901
     source = np.zeros((rate, 2))
-    source[[0, 23901]] = [0.2, -0.1]
+    source[[0, second_pulse]] = [0.2, -0.1]
     z = np.exp(-2j * np.pi * np.arange(rate // 2 + 1) / rate)
     transfer = np.zeros_like(z)
     for frequency, q, gain in zip(centers, resonances, gains, strict=True):
@@ -187,11 +192,12 @@ def test_vowel_bank_matches_the_parallel_bandpass_response(
             10 ** (gain / 20) * damping / ((1 - z) ** 2 + damping + g**2 * (1 + z) ** 2)
         )
     expected = np.fft.irfft(np.fft.rfft(source, axis=0) * transfer[:, None], axis=0)
-    replay_resonance(
+    replay_audio(
         tmp_path,
         bank_graph(processors, gains),
         source,
-        [audio_effects.InputEndAction(tick=23902, ordinal=0, input="main")],
+        [audio_effects.InputEndAction(tick=second_pulse + 1, ordinal=0, input="main")],
         expected,
         True,
+        split=second_pulse + 27,
     )

@@ -239,8 +239,9 @@ def test_captured_envelope_modulates_transients_across_backends_and_callback_rep
     raw["modulation"]["sources"][0]["minimum"] = 0
     raw["modulation"]["routes"][0]["points"][0]["input"] = 0
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = stepped_audio()
-    source[36003:] = 0
+    input_end = 6003
+    source = stepped_audio(step_down=2003, step_up=4007)
+    source[input_end:] = 0
     time = np.arange(48000) / 48000
     duration = round(-0.02 * np.log(0.2) * 1e9) / 1e9
     control = np.where(
@@ -250,7 +251,7 @@ def test_captured_envelope_modulates_transients_across_backends_and_callback_rep
     )
     expected = transient_audio(source, 3 + 6 * control, -3)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
@@ -268,7 +269,9 @@ def test_captured_envelope_modulates_transients_across_backends_and_callback_rep
         check_audio(
             tmp_path / f"{origin}-{target}.wav", np.vstack([head, tail]), expected
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=997
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

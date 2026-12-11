@@ -229,8 +229,10 @@ def test_phaser_callback_rejects_invalid_coefficients_and_recovers(
     source = np.column_stack(
         [0.2 * np.cos(np.arange(48000) * f / 48000) for f in (631, 997)]
     )
+    input_end = 3601
+    source[input_end:] = 0
     action = audio_effects.ParameterAction(
-        tick=12003,
+        tick=1203,
         ordinal=0,
         processor="phase",
         parameter=parameter,
@@ -246,8 +248,12 @@ def test_phaser_callback_rejects_invalid_coefficients_and_recovers(
     check_audio(tmp_path / "invalid-callback.wav", actual, np.zeros_like(actual))
     runtime.restore(saved)
     assert not runtime.failed()
+    actions = [audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")]
+    runtime.submit_effects(effects.native_live_actions(prepared, actions, 0, 48000))
     runtime.process_into(actual, [source])
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     check_audio(tmp_path / "recovered-callback.wav", actual, expected)
 
 
