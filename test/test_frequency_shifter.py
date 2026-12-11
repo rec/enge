@@ -96,7 +96,7 @@ def test_frequency_translation_matches_fir_and_continuous_phase_across_replay(
         [audio_effects.InputEndAction(tick=INPUT_END, ordinal=0, input="main")],
         expected,
         True,
-        split=3001,
+        split=3 * 1025,  # Restore exactly as the Hilbert history wraps.
     )
 
 

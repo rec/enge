@@ -38,16 +38,19 @@ def process(
     taps: np.ndarray,
     ended: bool,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
-    if not -2000 <= shift_hz <= 2000 or not np.all(np.isfinite(source)):
+    if not -2000 <= shift_hz <= 2000 or not np.isfinite(source).all():
         raise ValueError("Invalid frequency shifter input or shift")
-    state.history[state.write] = source.tolist()
+    ring = state.history
     write = state.write
-    history = np.asarray(state.history[write::-1] + state.history[:write:-1])
-    dry = history[512].copy()
-    quadrature = taps @ history
+    ring[write] = source.tolist()
+    dry = np.asarray(ring[(write - 512) % 1025])
+    # Odd taps switch physical parity when they wrap around the odd-length ring.
+    recent = ring[write - 1 :: -2] if write else []
+    wrapped = ring[1024 - write % 2 : write + 1 : -2]
+    quadrature = taps[1::2] @ np.asarray(recent + wrapped)
     angle = 2 * pi * state.phase
     wet = dry * cos(angle) - quadrature * sin(angle)
-    if not np.all(np.isfinite(wet)):
+    if not np.isfinite(wet).all():
         raise ValueError("Non-finite frequency shifter output")
     state.write = (state.write + 1) % 1025
     state.phase = (state.phase + shift_hz / sample_rate) % 1
