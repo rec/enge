@@ -394,8 +394,9 @@ All 48,000 four-operator rows in each case match exactly: 22,272,000 attenuation
 values, maximum absolute error zero. The
 [compressed reference](../../test/data/tx81z-envelope.npz) stores 116 signed
 16-bit arrays, `case0` through `case115`, and their eight-column `parameters`
-table. Regressions also check partitioned JSON continuation after release and
-write paired one-second 48 kHz WAVs using these attenuations on a 440 Hz carrier.
+table. Every case checks partitioned JSON continuation after release.
+The eight original profiles also write paired one-second 48 kHz WAVs using
+the attenuations on a 440 Hz carrier.
 No production renderer changes were needed for these profiles.
 
 Compile as C++17 with `-O2`, the pinned upstream include directory and

@@ -17,7 +17,7 @@ def test_tx81z_envelope_matches_pinned_ymfm_through_release(
         attack, decay, sustain, release, level, scaling, key, reverb = map(
             int, reference["parameters"][case]
         )
-        expected = reference[f"case{case}"].copy()
+        expected = reference[f"case{case}"]
     raw = bytearray(93)
     extra = bytearray(23)
     for i in range(4):
@@ -33,11 +33,13 @@ def test_tx81z_envelope_matches_pinned_ymfm_through_release(
             for i in range(1, 5)
         ]
     )
-    indices = np.arange(48001) * 3579545 // (64 * 48000)
-    release_at = int(indices[24000]) if native_ticks else 24000
-    total = int(indices[-1]) if native_ticks else 48000
-    observe = bank.attenuation_ticks if native_ticks else bank.attenuation_samples
-    initial = [e.attenuation for e in bank.envelopes]
+    release_at, total = 24000, 48000
+    observe = bank.attenuation_samples
+    if native_ticks:
+        indices = np.arange(48001) * 3579545 // (64 * 48000)
+        release_at, total = int(indices[release_at]), int(indices[total])
+        observe = bank.attenuation_ticks
+        initial = [e.attenuation for e in bank.envelopes]
     first = observe(release_at)
     bank.release()
     saved = TX81ZEnvelopeBank.model_validate_json(bank.model_dump_json())
@@ -54,12 +56,15 @@ def test_tx81z_envelope_matches_pinned_ymfm_through_release(
     assert saved.model_dump() == before_zero_frames
     np.testing.assert_array_equal(restored(length), tail)
     assert saved == bank
-    carrier = np.sin(2 * np.pi * np.arange(48000) * 440 / 48000)[:, None]
-    check_audio(
-        tmp_path / "tx81z-reference-envelope.wav",
-        carrier * 2 ** (-actual / 64),
-        carrier * 2 ** (-expected / 64),
-    )
+    # The original profiles cover the distinct envelope shapes. The rate sweeps
+    # already compare every attenuation before it is applied to a carrier.
+    if case < 8:
+        carrier = np.sin(2 * np.pi * np.arange(48000) * 440 / 48000)[:, None]
+        check_audio(
+            tmp_path / "tx81z-reference-envelope.wav",
+            carrier * 2 ** (-actual / 64),
+            carrier * 2 ** (-expected / 64),
+        )
 
 
 def test_tx81z_envelope_preserves_large_counter_and_multiple_ticks_per_frame() -> None:
