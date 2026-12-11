@@ -3,7 +3,6 @@ from pathlib import Path
 import numpy as np
 from test_effects import graph_input
 from test_modulated_multitap import replay_audio
-from test_resonant_delay import replay_resonance
 from ufor import audio_effects
 from ufor.samples.processing import FilterResponse, ResonantFilter
 
@@ -56,19 +55,19 @@ def test_click_reducer_repairs_an_isolated_spike_across_a_checkpoint(
     tmp_path: Path,
 ) -> None:
     rate = 48000
-    end = 42001
+    split, end = 2393, 4201
     source = np.full((rate, 2), 0.1)
-    source[15003:, 0] = 0.55
+    source[1503:, 0] = 0.55
     source[0] = [0.8, -0.8]
-    source[12211, 0] = 0.9
-    source[23927, 0] = -0.5
-    source[26001, 1] = 0.9
-    source[35001:35003, 1] = 0.9
+    source[1281, 0] = 0.9
+    source[split - 1, 0] = -0.5
+    source[2601, 1] = 0.9
+    source[3501:3503, 1] = 0.9
     source[end - 1, 0] = -0.5
     source[end:] = 0
     repaired = source.copy()
-    repaired[23927, 0] = 0.55
-    repaired[26001, 1] = 0.1
+    repaired[split - 1, 0] = 0.55
+    repaired[2601, 1] = 0.1
     expected = np.vstack([np.zeros((1, 2)), repaired[:-1]])
     graph = effects.serial_graph(
         audio_effects.AttachmentScope.master,
@@ -79,14 +78,14 @@ def test_click_reducer_repairs_an_isolated_spike_across_a_checkpoint(
     assert effects.prepare(graph, rate).latency_frames == 1
     actions: list[audio_effects.EffectAction] = [
         audio_effects.BypassAction(
-            tick=12001, ordinal=0, processor="repair", bypassed=True
+            tick=1201, ordinal=0, processor="repair", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=12801, ordinal=0, processor="repair", bypassed=False
+            tick=1341, ordinal=0, processor="repair", bypassed=False
         ),
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main"),
     ]
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=split)
 
 
 def test_spectral_denoiser_reduces_quiet_bins_and_preserves_a_loud_tone(
@@ -94,7 +93,7 @@ def test_spectral_denoiser_reduces_quiet_bins_and_preserves_a_loud_tone(
 ) -> None:
     rate = 48000
     size = 1024
-    end = 38001
+    end = 7201
     phase = 2 * np.pi * np.arange(rate) / size
     source = np.column_stack([0.015 * np.sin(33 * phase), 0.8 * np.cos(42 * phase)])
     source[end:] = 0
@@ -118,10 +117,10 @@ def test_spectral_denoiser_reduces_quiet_bins_and_preserves_a_loud_tone(
     assert reference.drained
     left = np.pad(source[:-size, 0], (size, 0)) * 0.125
     np.testing.assert_allclose(expected[:, 0], left, atol=1e-12)
-    window = slice(4096, 32768)
+    window = slice(4096, 7168)
     direct = source[window.start - size : window.stop - size, 1]
     right = expected[window, 1]
     gain = np.dot(right, direct) / np.dot(direct, direct)
     assert 0.79 < gain < 0.94
     assert np.max(np.abs(expected[end + 2 * size :])) == 0
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=3581)

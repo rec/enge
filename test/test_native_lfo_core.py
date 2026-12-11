@@ -5,7 +5,7 @@ import pytest
 from test_dynamic_synth import onset
 from test_lfo_instrument import lfo_score
 from test_synth import check_audio
-from ufor import synth_trace
+from ufor import instrument_trace, synth_trace
 from ufor.control import TempoMap
 from ufor.events import EnvelfoChange, LFOChange
 from ufor.synth import SynthInstrumentScore
@@ -22,24 +22,24 @@ def test_decimal_commands_and_paused_reset_preserve_core_continuation(
     raw["body"]["voices"][0]["envelfos"]["envelfo"].update(
         clock=clock,
         shape=shape,
-        rate="7/3",
+        rate="28/3" if clock == "seconds" else "7/3",
         phase="1/7",
         duty_cycle="1/3",
-        delay="1/11",
-        fade_in="1/7",
+        delay="1/44" if clock == "seconds" else "1/11",
+        fade_in="1/28" if clock == "seconds" else "1/7",
     )
     document = SynthInstrumentScore.model_validate(raw)
     tempo = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "137"},
+                {"at_seconds": "0", "beat": "0", "bpm": "548"},
                 {
-                    "at_seconds": "1/4",
+                    "at_seconds": "1/16",
                     "beat": "137/240",
-                    "bpm": "137",
+                    "bpm": "548",
                     "running": False,
                 },
-                {"at_seconds": "1/2", "beat": "-2", "bpm": "91"},
+                {"at_seconds": "1/8", "beat": "-2", "bpm": "364"},
             ]
         }
     )
@@ -47,39 +47,68 @@ def test_decimal_commands_and_paused_reset_preserve_core_continuation(
         document.body,
         [
             onset(pitch=0.1).model_copy(update={"controls": {}}),
+            LFOChange(tick=250, ordinal=0, name="envelfo", action="seek", position=0.1),
             LFOChange(
-                tick=1000, ordinal=0, name="envelfo", action="seek", position=0.1
+                tick=1250,
+                ordinal=0,
+                name="envelfo",
+                action="rate",
+                rate=0.4 if clock == "seconds" else 0.1,
             ),
-            LFOChange(tick=5000, ordinal=0, name="envelfo", action="rate", rate=0.1),
-            LFOChange(tick=9000, ordinal=0, name="envelfo", action="pause"),
-            LFOChange(tick=11000, ordinal=0, name="envelfo", action="reset"),
-            LFOChange(tick=16000, ordinal=0, name="envelfo", action="resume"),
-            LFOChange(tick=20000, ordinal=1, name="envelfo", action="reverse"),
+            LFOChange(tick=2250, ordinal=0, name="envelfo", action="pause"),
+            LFOChange(tick=2750, ordinal=0, name="envelfo", action="reset"),
+            LFOChange(tick=4000, ordinal=0, name="envelfo", action="resume"),
+            LFOChange(tick=5000, ordinal=1, name="envelfo", action="reverse"),
             LFOChange(
-                tick=24000, ordinal=2, name="envelfo", action="shift", offset=-0.2
+                tick=6000, ordinal=2, name="envelfo", action="shift", offset=-0.2
             ),
-            LFOChange(tick=27000, ordinal=0, name="envelfo", action="rate", rate=0),
-            LFOChange(tick=30000, ordinal=0, name="envelfo", action="rate", rate=7.3),
+            LFOChange(tick=6750, ordinal=0, name="envelfo", action="rate", rate=0),
             LFOChange(
-                tick=30000, ordinal=1, name="envelfo", action="seek", position=0.3
+                tick=7500,
+                ordinal=0,
+                name="envelfo",
+                action="rate",
+                rate=29.2 if clock == "seconds" else 7.3,
+            ),
+            LFOChange(
+                tick=7500, ordinal=1, name="envelfo", action="seek", position=0.3
             ),
         ],
         seed=0,
     ).actions
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    actions.append(
+        instrument_trace.VoiceRetirement(
+            tick=12000,
+            ordinal=0,
+            voice_id=voice.voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+    )
     definition = synth.prepare(document)
     expected = synth.OfflineSynth(definition, tempo_map=tempo).advance(
         actions, 0, 48000
     )
     renderer = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
-    prefix = renderer.advance([a for a in actions if a.tick < 13000], 0, 13000)
+    split, same_frame_commands = 3250, 7500
+    prefix = renderer.advance([a for a in actions if a.tick < split], 0, split)
     restored = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
     restored.restore(renderer.snapshot())
-    remaining = [a for a in actions if a.tick >= 13000]
-    tail = renderer.advance(remaining, 13000, 48000)
+    remaining = [a for a in actions if a.tick >= split]
+    tail = renderer.advance(remaining, split, 48000)
     replay = np.concatenate(
         [
-            restored.advance([a for a in remaining if a.tick < 30000], 13000, 30000),
-            restored.advance([a for a in remaining if a.tick >= 30000], 30000, 48000),
+            restored.advance(
+                [a for a in remaining if a.tick < same_frame_commands],
+                split,
+                same_frame_commands,
+            ),
+            restored.advance(
+                [a for a in remaining if a.tick >= same_frame_commands],
+                same_frame_commands,
+                48000,
+            ),
         ]
     )
     check_audio(
