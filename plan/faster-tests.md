@@ -291,6 +291,8 @@ they compare audio.
 | `16239ba` | 12 | 5.62 s | 2.79 s | Exact sampler output and final cursor state after pitch changes and JSON restore, including full-length mirror playback |
 | `8790d14` | 39 | 5.57 s | 5.30 s | Integral and fractional releases, repeat and loop traversal, and end-fade state across pitch changes and restore |
 | `f76e298` | 39 | 5.30 s | 5.24 s | The same release, traversal, and restore cases after direct interior lookahead |
+| `56bec2c` | 198 | 5.59 s | 3.42 s | All 176 pinned DX7 cases, dynamic DX7 envelopes, and WT11 pitch transitions and final envelope state |
+| `5c6a3db` | 198 | 3.42 s | 3.32 s | The same pinned and dynamic cases after reusing held DX7 operator attenuation |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -402,6 +404,19 @@ The NumPy cursor still uses its existing lookahead for samples at loop
 and end boundaries. Reports are `target/faster-tests-sampler-lookahead.prof`
 and `target/faster-tests-sampler-lookahead-direct.prof`, with corresponding
 XML reports.
+
+## Held Yamaha envelope spans
+
+DX7 and WT11 fill blocks from a single pitch-envelope value once the
+envelope reaches sustain or completes release. Active stages still use
+the same scalar arithmetic, including fractional tick carry. DX7 also
+reuses the phase-step row when it is constant and the attenuation row
+when all operators are held or complete without amplitude reduction.
+The numerical comparison retains every frame of the pinned DX7 corpus.
+The warm matched run is recorded in
+`target/faster-tests-yamaha-pitch-{before,after}.xml` and
+`target/faster-tests-yamaha-attenuation-after.xml`, with corresponding
+`.time` files.
 
 ## Prototype timings
 
