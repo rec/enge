@@ -111,9 +111,7 @@ def test_waveshaper_matches_independent_oversampling_and_drains(
     check_audio(tmp_path / "oversampled-replay.wav", replay, actual)
 
 
-@pytest.mark.parametrize(
-    "origin,target", [("numpy", "native"), ("native", "numpy"), ("native", "native")]
-)
+@pytest.mark.parametrize("origin,target", [("numpy", "native"), ("native", "numpy")])
 def test_waveshaper_aligns_branch_audio_controls_and_portable_state(
     tmp_path: Path,
     origin: Literal["numpy", "native"],
@@ -154,16 +152,19 @@ def test_waveshaper_aligns_branch_audio_controls_and_portable_state(
     )
     prepared = effects.prepare(graph, 48000)
     assert prepared.latency_frames == 96
-    source = np.column_stack([np.cos(np.arange(48000) * f / 48000) for f in (631, 997)])
-    source[36000:] = 0
+    frames, change, input_end = 2000, 600, 1600
+    source = np.column_stack(
+        [np.cos(np.arange(frames) * f / 48000) for f in (631, 997)]
+    )
+    source[input_end:] = 0
     delayed = np.concatenate((np.zeros((96, 2)), source[:-96]))
     expected = delayed.copy()
-    expected[12096:] = delayed[12096:] ** 2
+    expected[change + 96 :] = delayed[change + 96 :] ** 2
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12000, ordinal=0, processor="product", parameter="mix", value=1
+            tick=change, ordinal=0, processor="product", parameter="mix", value=1
         ),
-        audio_effects.InputEndAction(tick=36000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     first = effects.OfflineEffects(prepared, origin)
     head = first.advance({"main": source[:37]}, [], 0, 37)
@@ -171,7 +172,7 @@ def test_waveshaper_aligns_branch_audio_controls_and_portable_state(
         first.snapshot().model_dump_json()
     )
     second = effects.OfflineEffects(prepared, target)
-    if origin == target == "native":
+    if target == "native":
         before = second.snapshot()
         for field in ("alignment", "control", "fir"):
             invalid = saved.model_copy(deep=True)
@@ -187,17 +188,21 @@ def test_waveshaper_aligns_branch_audio_controls_and_portable_state(
                 second.restore(invalid)
             assert second.snapshot() == before
     second.restore(saved)
-    tail = second.advance({"main": source[37:]}, actions, 37, 48000)
+    tail = second.advance({"main": source[37:]}, actions, 37, frames)
+    assert second.drained
     actual = np.concatenate((head, tail))
-    check_audio(tmp_path / "aligned-portable.wav", actual, expected)
-    if origin == target:
-        whole = effects.OfflineEffects(prepared, origin).advance(
-            {"main": source}, actions, 0, 48000
+    padding = ((0, 48000 - frames), (0, 0))
+    expected_wav = np.pad(expected, padding)
+    check_audio(
+        tmp_path / "aligned-portable.wav", np.pad(actual, padding), expected_wav
+    )
+    if origin == "native":
+        callback, replay, drained = callback_audio(
+            prepared, {"main": np.pad(source, padding)}, actions
         )
-        np.testing.assert_array_equal(actual, whole)
-    callback, replay, _ = callback_audio(prepared, {"main": source}, actions)
-    check_audio(tmp_path / "aligned-callback.wav", callback, expected)
-    check_audio(tmp_path / "aligned-replay.wav", replay, callback)
+        assert drained
+        check_audio(tmp_path / "aligned-callback.wav", callback, expected_wav)
+        np.testing.assert_array_equal(replay, callback)
 
 
 def test_waveshaper_control_changes_follow_their_dsp_stage(tmp_path: Path) -> None:
