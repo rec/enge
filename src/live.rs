@@ -31,7 +31,7 @@ use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
 use ufor::samples::source::{
-    BandLimitedWaveform, GeneratedSource, NoiseDistribution, UnisonWaveform,
+    BandLimitedWaveform, GeneratedSource, NoiseDistribution, OscillatorPairMode, UnisonWaveform,
 };
 use ufor::samples::window::SourceWindow;
 
@@ -80,6 +80,28 @@ struct UnisonComponent {
     gains: [f64; 2],
 }
 
+#[derive(Clone, PartialEq)]
+enum OscillatorLayout {
+    Single,
+    Unison(Vec<UnisonComponent>),
+    Pair {
+        mode: OscillatorPairMode,
+        frequency_ratio: f64,
+        depth: f64,
+        stereo: bool,
+    },
+}
+
+impl OscillatorLayout {
+    fn count(&self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Unison(components) => components.len(),
+            Self::Pair { .. } => 2,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum SampleSignal {
     File(FileSignal),
@@ -88,7 +110,7 @@ enum SampleSignal {
         initial_phase: f64,
         bank: Option<&'static band_limited::Bank>,
         phases: Vec<(f64, f64)>,
-        unison: Vec<UnisonComponent>,
+        layout: OscillatorLayout,
     },
     Silence,
     Noise {
@@ -114,21 +136,21 @@ impl SampleSignal {
                     reference_hz: a_hz,
                     initial_phase: a_phase,
                     bank: a_bank,
-                    unison: a_unison,
+                    layout: a_layout,
                     ..
                 },
                 Self::Oscillator {
                     reference_hz: b_hz,
                     initial_phase: b_phase,
                     bank: b_bank,
-                    unison: b_unison,
+                    layout: b_layout,
                     ..
                 },
             ) => {
                 a_hz == b_hz
                     && a_phase == b_phase
                     && a_bank.map(|bank| bank.waveform) == b_bank.map(|bank| bank.waveform)
-                    && a_unison == b_unison
+                    && a_layout == b_layout
             }
             (Self::Silence, Self::Silence) => true,
             (
@@ -155,9 +177,12 @@ fn periodic_sample(
     state: &mut (f64, f64),
     frequency: f64,
     rate: f64,
+    signed: bool,
 ) -> NativeResult<f64> {
-    if !frequency.is_finite() || frequency <= 0.0 {
-        return Err(NativeError::Message(if bank.is_some() {
+    if !frequency.is_finite() || (!signed && frequency <= 0.0) {
+        return Err(NativeError::Message(if signed {
+            "Generated FM carrier frequencies must be finite"
+        } else if bank.is_some() {
             "Generated band-limited frequencies must be positive and finite"
         } else {
             "Generated sine frequencies must be positive and finite"
@@ -170,6 +195,15 @@ fn periodic_sample(
         *state = advance_phase(phase, error, frequency, rate);
         sample_at_angle(Waveform::Sine, TAU * (phase / rate), 0.5)
     })
+}
+
+fn multi_oscillator_waveform(waveform: UnisonWaveform) -> Option<BandLimitedWaveform> {
+    match waveform {
+        UnisonWaveform::Sine => None,
+        UnisonWaveform::Triangle => Some(BandLimitedWaveform::Triangle),
+        UnisonWaveform::Square => Some(BandLimitedWaveform::Square),
+        UnisonWaveform::Saw => Some(BandLimitedWaveform::Saw),
+    }
 }
 
 #[derive(Clone)]
@@ -566,55 +600,67 @@ impl LiveRuntime {
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let oscillator = |phase_cycles: f64,
-                          waveform: Option<BandLimitedWaveform>,
-                          unison: Vec<UnisonComponent>| {
-            let reference_hz = reference_hz
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| {
-                    PyValueError::new_err(if waveform.is_some() {
-                        "Invalid live band-limited reference pitch"
-                    } else {
-                        "Invalid live sine reference pitch"
-                    })
-                })?;
-            Ok::<_, PyErr>(SampleSignal::Oscillator {
-                reference_hz,
-                initial_phase: (phase_cycles * self.rate).rem_euclid(self.rate),
-                bank: waveform.map(band_limited::Bank::prepare),
-                phases: Vec::new(),
-                unison,
-            })
-        };
+        let oscillator =
+            |phase_cycles: f64, waveform: Option<BandLimitedWaveform>, layout: OscillatorLayout| {
+                let reference_hz = reference_hz
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(if waveform.is_some() {
+                            "Invalid live band-limited reference pitch"
+                        } else {
+                            "Invalid live sine reference pitch"
+                        })
+                    })?;
+                Ok::<_, PyErr>(SampleSignal::Oscillator {
+                    reference_hz,
+                    initial_phase: (phase_cycles * self.rate).rem_euclid(self.rate),
+                    bank: waveform.map(band_limited::Bank::prepare),
+                    phases: Vec::new(),
+                    layout,
+                })
+            };
         let signal = match source {
-            GeneratedSource::Sine { phase_cycles } => oscillator(phase_cycles, None, Vec::new())?,
+            GeneratedSource::Sine { phase_cycles } => {
+                oscillator(phase_cycles, None, OscillatorLayout::Single)?
+            }
             GeneratedSource::BandLimited {
                 waveform,
                 phase_cycles,
-            } => oscillator(phase_cycles, Some(waveform), Vec::new())?,
+            } => oscillator(phase_cycles, Some(waveform), OscillatorLayout::Single)?,
             GeneratedSource::Silence {} => SampleSignal::Silence,
-            GeneratedSource::OscillatorPair { .. } => {
-                return Err(PyValueError::new_err("Unsupported live oscillator pair"));
-            }
+            GeneratedSource::OscillatorPair {
+                phase_cycles,
+                waveform,
+                mode,
+                modulator_detune_cents,
+                depth,
+                stereo,
+            } => oscillator(
+                phase_cycles,
+                multi_oscillator_waveform(waveform),
+                OscillatorLayout::Pair {
+                    mode,
+                    frequency_ratio: (modulator_detune_cents / 1200.0).exp2(),
+                    depth,
+                    stereo,
+                },
+            )?,
             GeneratedSource::Unison {
                 phase_cycles,
                 waveform,
                 voices,
             } => oscillator(
                 phase_cycles,
-                match waveform {
-                    UnisonWaveform::Sine => None,
-                    UnisonWaveform::Triangle => Some(BandLimitedWaveform::Triangle),
-                    UnisonWaveform::Square => Some(BandLimitedWaveform::Square),
-                    UnisonWaveform::Saw => Some(BandLimitedWaveform::Saw),
-                },
-                voices
-                    .into_iter()
-                    .map(|voice| UnisonComponent {
-                        frequency_ratio: (voice.detune_cents / 1200.0).exp2(),
-                        gains: [voice.left_gain, voice.right_gain],
-                    })
-                    .collect(),
+                multi_oscillator_waveform(waveform),
+                OscillatorLayout::Unison(
+                    voices
+                        .into_iter()
+                        .map(|voice| UnisonComponent {
+                            frequency_ratio: (voice.detune_cents / 1200.0).exp2(),
+                            gains: [voice.left_gain, voice.right_gain],
+                        })
+                        .collect(),
+                ),
             )?,
             GeneratedSource::Noise {
                 distribution,
@@ -1160,7 +1206,10 @@ impl LiveRuntime {
         let source_channels = match &signal {
             SampleSignal::File(file) => file.buffer.audio.ncols(),
             SampleSignal::Noise { stereo, .. } => 1 + usize::from(*stereo),
-            SampleSignal::Oscillator { unison, .. } if !unison.is_empty() => 2,
+            SampleSignal::Oscillator {
+                layout: OscillatorLayout::Unison(_) | OscillatorLayout::Pair { stereo: true, .. },
+                ..
+            } => 2,
             _ => 1,
         };
         if self.frame != 0
@@ -1219,11 +1268,11 @@ impl LiveRuntime {
             SampleSignal::Oscillator {
                 initial_phase,
                 phases,
-                unison,
+                layout,
                 ..
             } => {
                 let count = voices
-                    .checked_mul(unison.len().max(1))
+                    .checked_mul(layout.count())
                     .ok_or_else(|| PyValueError::new_err("Live oscillator count overflow"))?;
                 phases.resize(count, (*initial_phase, 0.0));
             }
@@ -1798,30 +1847,73 @@ impl SampleRuntime {
                         reference_hz,
                         bank,
                         phases,
-                        unison,
+                        layout,
                         ..
                     } => {
                         let frequency = step * *reference_hz;
-                        if unison.is_empty() {
-                            self.source_values[0] =
-                                periodic_sample(*bank, &mut phases[voice], frequency, self.rate)?;
-                        } else {
-                            let start = voice * unison.len();
-                            self.source_values.fill(0.0);
-                            for (component, state) in
-                                unison.iter().zip(&mut phases[start..start + unison.len()])
-                            {
+                        match layout {
+                            OscillatorLayout::Single => {
+                                self.source_values[0] = periodic_sample(
+                                    *bank,
+                                    &mut phases[voice],
+                                    frequency,
+                                    self.rate,
+                                    false,
+                                )?;
+                            }
+                            OscillatorLayout::Unison(components) => {
+                                let start = voice * components.len();
+                                self.source_values.fill(0.0);
+                                for (component, state) in components
+                                    .iter()
+                                    .zip(&mut phases[start..start + components.len()])
+                                {
+                                    let sample = periodic_sample(
+                                        *bank,
+                                        state,
+                                        frequency * component.frequency_ratio,
+                                        self.rate,
+                                        false,
+                                    )?;
+                                    for (output, gain) in
+                                        self.source_values.iter_mut().zip(component.gains)
+                                    {
+                                        *output += sample * gain;
+                                    }
+                                }
+                            }
+                            OscillatorLayout::Pair {
+                                mode,
+                                frequency_ratio,
+                                depth,
+                                ..
+                            } => {
+                                let carrier = voice * 2;
+                                let modulator = periodic_sample(
+                                    *bank,
+                                    &mut phases[carrier + 1],
+                                    frequency * *frequency_ratio,
+                                    self.rate,
+                                    false,
+                                )? * *depth;
+                                let fm = *mode == OscillatorPairMode::Frequency;
+                                let carrier_frequency = if fm {
+                                    frequency * (1.0 + modulator)
+                                } else {
+                                    frequency
+                                };
                                 let sample = periodic_sample(
                                     *bank,
-                                    state,
-                                    frequency * component.frequency_ratio,
+                                    &mut phases[carrier],
+                                    carrier_frequency,
                                     self.rate,
+                                    fm,
                                 )?;
-                                for (output, gain) in
-                                    self.source_values.iter_mut().zip(component.gains)
-                                {
-                                    *output += sample * gain;
-                                }
+                                self.source_values.fill(if fm {
+                                    sample
+                                } else {
+                                    sample * modulator
+                                });
                             }
                         }
                         1.0
@@ -2063,10 +2155,10 @@ impl SampleRuntime {
                     SampleSignal::Oscillator {
                         initial_phase,
                         phases,
-                        unison,
+                        layout,
                         ..
                     } => {
-                        let count = unison.len().max(1);
+                        let count = layout.count();
                         phases[voice * count..(voice + 1) * count].fill((
                             (*initial_phase + offset * self.rate).rem_euclid(self.rate),
                             0.0,

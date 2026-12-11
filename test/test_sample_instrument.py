@@ -1170,6 +1170,125 @@ def test_stereo_unison_matches_independent_oscillators_through_restore(
     check_audio(tmp_path / f"unison-{waveform}-live.wav", output, expected)
 
 
+@pytest.mark.parametrize(
+    ("waveform", "mode", "stereo"),
+    [
+        ("sine", "ring", False),
+        ("sine", "frequency", True),
+        ("triangle", "frequency", False),
+    ],
+)
+def test_oscillator_pair_preserves_phases_through_restore(
+    waveform: str, mode: str, stereo: bool, tmp_path: Path
+) -> None:
+    rate = 48000
+    phase = 0.1875
+    base = 440 if waveform == "sine" else 20
+    first, last = 64, 8000
+    raw = sample_score().model_dump(mode="json")
+    raw["assets"] = []
+    raw["body"]["slices"] = []
+    raw["body"]["slots"] = [
+        {
+            "name": "pair",
+            "source": {
+                "kind": "oscillator_pair",
+                "waveform": waveform,
+                "phase_cycles": phase,
+                "mode": mode,
+                "modulator_detune_cents": 1200,
+                "depth": 1.25,
+                "stereo": stereo,
+            },
+            "mapping": {
+                "lowest_key": 69,
+                "highest_key": 69,
+                "reference_pitch_hz": base,
+                "pitch_tracking": False,
+            },
+            "channels": [
+                {"input": "left" if stereo else "mono", "output": "left", "gain": 1},
+                {
+                    "input": "right" if stereo else "mono",
+                    "output": "right",
+                    "gain": 0.5,
+                },
+            ],
+            "envelope": {
+                "initial": 1,
+                "segments": [{"duration": 0, "to": 1}],
+                "release": [{"duration": 0, "to": 0}],
+            },
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {}
+    )
+    events: list[PerformanceEvent] = [
+        Trigger(tick=first, ordinal=0, part="main", trigger_id="note", key=69),
+        Release(tick=last, ordinal=0, part="main", trigger_id="note"),
+    ]
+    actions = sample_instrument.prepare_trace(prepared, events, seed=527).actions
+    bounds = (0, 127, 2700, 8197, rate)
+    engine = live.NativeLiveEngine(
+        {"pair": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
+    )
+    output = np.empty((rate, 2))
+    for start, end in pairwise(bounds):
+        batch = [a for a in actions if start <= a.tick < end]
+        snapshot = engine.snapshot()
+        engine.advance_into({"pair": batch}, [], start, end, output[start:end])
+        engine.restore(snapshot)
+        replay = np.empty_like(output[start:end])
+        engine.advance_into({"pair": batch}, [], start, end, replay)
+        np.testing.assert_array_equal(replay, output[start:end])
+
+    frames = np.arange(last - first)
+    if waveform == "sine":
+        modulator = 1.25 * np.sin(2 * pi * (phase + frames * (2 * base / rate)))
+        if mode == "ring":
+            samples = modulator * np.sin(2 * pi * (phase + frames * (base / rate)))
+        else:
+            increment = base / rate * (1 + modulator[:-1])
+            assert np.min(increment) < 0
+            samples = np.sin(2 * pi * (phase + np.r_[0, np.cumsum(increment)]))
+        expected = np.zeros_like(output)
+        expected[first:last] = samples[:, None] * [1, 0.5]
+    else:
+        # All instantaneous frequencies are low enough for the full table.
+        # Reconstruct the triangle at the interpolation knots from its Fourier series.
+        knots = np.arange(2048) / 2048
+        harmonics = np.arange(1, 256, 2)
+        coefficients = (-1.0) ** (harmonics // 2) * 8 / (pi * harmonics) ** 2
+        table = np.sin(2 * pi * knots[:, None] * harmonics) @ coefficients
+        modulator = 1.25 * np.interp(
+            phase + frames * (2 * base / rate), knots, table, period=1
+        )
+        increment = base / rate * (1 + modulator[:-1])
+        assert np.min(increment) < 0
+        samples = np.interp(
+            phase + np.r_[0, np.cumsum(increment)], knots, table, period=1
+        )
+        np.testing.assert_allclose(output[first:last, 0], samples, atol=0.002, rtol=0)
+        np.testing.assert_array_equal(output[:first], 0)
+        np.testing.assert_array_equal(output[last:], 0)
+        expected = output
+    check_audio(tmp_path / "pair-live.wav", output, expected)
+
+    for backend in ("numpy", "native"):
+        renderer = sample_instrument.OfflineSampler(prepared, backend)
+        rendered = np.empty_like(output)
+        for start, end in pairwise(bounds):
+            batch = [a for a in actions if start <= a.tick < end]
+            rendered[start:end] = renderer.advance(batch, start, end)
+            state = renderer.snapshot().model_dump_json()
+            renderer = sample_instrument.OfflineSampler(prepared, backend)
+            renderer.restore(
+                sample_instrument.SamplerSnapshot.model_validate_json(state)
+            )
+        check_audio(tmp_path / f"pair-{backend}.wav", rendered, expected)
+
+
 def test_static_sample_eq_follows_filter_and_amplitude_and_survives_restore(
     tmp_path: Path,
 ) -> None:

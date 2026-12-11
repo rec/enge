@@ -64,7 +64,7 @@ impl Bank {
     pub(crate) fn sample(&self, phase: &mut (f64, f64), frequency: f64, rate: f64) -> f64 {
         let position = (phase.0 / rate) * TABLE_POINTS as f64;
         *phase = advance_phase(phase.0, phase.1, frequency, rate);
-        let allowance = (0.5 * rate) / frequency;
+        let allowance = (0.5 * rate) / frequency.abs();
         if allowance <= 1.0 {
             return 0.0;
         }
@@ -98,12 +98,14 @@ fn interpolate(table: &[f64], position: f64) -> f64 {
 }
 
 #[pyfunction]
+#[pyo3(signature = (waveform, phase, frequencies, sample_rate, *, signed=false))]
 pub(crate) fn band_limited_samples<'py>(
     py: Python<'py>,
     waveform: &str,
     mut phase: (f64, f64),
     frequencies: PyReadonlyArray1<'_, f64>,
     sample_rate: i64,
+    signed: bool,
 ) -> PyResult<RenderedBlock<'py>> {
     let waveform = match waveform {
         "triangle" => BandLimitedWaveform::Triangle,
@@ -124,10 +126,12 @@ pub(crate) fn band_limited_samples<'py>(
         .as_array()
         .iter()
         .map(|&frequency| {
-            if !frequency.is_finite() || frequency <= 0.0 {
-                return Err(PyValueError::new_err(
-                    "Generated band-limited frequencies must be positive and finite",
-                ));
+            if !frequency.is_finite() || (!signed && frequency <= 0.0) {
+                return Err(PyValueError::new_err(if signed {
+                    "Generated FM carrier frequencies must be finite"
+                } else {
+                    "Generated band-limited frequencies must be positive and finite"
+                }));
             }
             Ok(bank.sample(&mut phase, frequency, rate))
         })

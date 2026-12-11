@@ -744,6 +744,8 @@ def band_limited_samples(
     phase: tuple[float, float],
     frequencies: np.ndarray,
     sample_rate: int,
+    *,
+    signed: bool = False,
 ) -> tuple[np.ndarray, tuple[float, float]]: ...
 def sampler_noise_samples(
     distribution: str, peak: float, key: int, start: int, count: int, stereo: bool
