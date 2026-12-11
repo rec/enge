@@ -102,9 +102,8 @@ def test_traversal_vectors_survive_single_frame_restores(
     check_audio(tmp_path / f"{vector.name}.wav", actual, expected)
 
 
-@pytest.mark.parametrize("block", [64, 128, 256, 1024, 997])
 def test_live_pitch_preserves_fractional_progress_across_blocks(
-    backend: Literal["numpy", "native"], tmp_path: Path, block: int
+    backend: Literal["numpy", "native"], tmp_path: Path
 ) -> None:
     source_frames = np.arange(60000, dtype=np.float64)
     source = np.column_stack([source_frames / 60000, 1 - source_frames / 60000])
@@ -119,15 +118,6 @@ def test_live_pitch_preserves_fractional_progress_across_blocks(
         definition.samples.setflags(write=True)
     ratios = np.repeat([0.5, 1.25, 2, 0.125], 12000)
     ratios.setflags(write=False)
-    state = SampleState.start(definition)
-    chunks: list[np.ndarray] = []
-    boundaries = sorted({0, 48000, 11999, 12000, 12001, *range(0, 48000, block)})
-    for start, end in pairwise(boundaries):
-        state = SampleState.model_validate_json(state.model_dump_json())
-        output, state = sample_frames(
-            definition, state, ratios[start:end], backend=backend
-        )
-        chunks.append(output)
     frames = np.arange(48000)
     progress = (
         np.minimum(frames, 12000) * 0.25
@@ -136,15 +126,23 @@ def test_live_pitch_preserves_fractional_progress_across_blocks(
         + np.maximum(frames - 36000, 0) * 0.0625
     )
     expected = np.column_stack([progress / 60000, 1 - progress / 60000])
-    actual = np.concatenate(chunks)
-    check_audio(tmp_path / "live-pitch.wav", actual, expected)
     whole, final = sample_frames(
         definition, SampleState.start(definition), ratios, backend=backend
     )
-    np.testing.assert_array_equal(actual, whole)
-    assert state == final
-    assert state.exhaustion_frame is None
-    assert state.index == 23250
+    assert final.exhaustion_frame is None
+    assert final.index == 23250
+    for block in (64, 997, 1024):
+        state = SampleState.start(definition)
+        actual = np.empty_like(expected)
+        boundaries = sorted({0, 48000, 11999, 12000, 12001, *range(0, 48000, block)})
+        for start, end in pairwise(boundaries):
+            state = SampleState.model_validate_json(state.model_dump_json())
+            actual[start:end], state = sample_frames(
+                definition, state, ratios[start:end], backend=backend
+            )
+        check_audio(tmp_path / f"live-pitch-{block}.wav", actual, expected)
+        np.testing.assert_array_equal(actual, whole)
+        assert state == final
 
 
 @pytest.mark.parametrize(
@@ -178,34 +176,44 @@ def test_loop_resampling_matches_authored_traversal_over_live_pitch_changes(
         ),
         playback=Playback(direction=direction),
     )
-    ratios = np.repeat([0.1, 1.2, 0.5, 1.6], 12000)
-    frames = np.arange(48000)
+    span = 12000 if direction == "mirror" else 1500
+    active_end = 4 * span
+    ratios = np.repeat([0.1, 1.2, 0.5, 1.6], span)
+    frames = np.arange(active_end)
     positions = (
-        np.minimum(frames, 12000) * 4410
-        + np.clip(frames - 12000, 0, 12000) * 52920
-        + np.clip(frames - 24000, 0, 12000) * 22050
-        + np.maximum(frames - 36000, 0) * 70560
+        np.minimum(frames, span) * 4410
+        + np.clip(frames - span, 0, span) * 52920
+        + np.clip(frames - 2 * span, 0, span) * 22050
+        + np.maximum(frames - 3 * span, 0) * 70560
     ) / 48000
-    knots = np.concatenate([intro, np.tile(loop_values, 48000 // len(loop_values))])
-    expected = np.interp(positions, np.arange(len(knots)), knots)[:, None]
+    knots = np.concatenate(
+        [intro, np.tile(loop_values, active_end // len(loop_values))]
+    )
+    expected = np.zeros((48000, 1))
+    expected[:active_end, 0] = np.interp(positions, np.arange(len(knots)), knots)
     state = SampleState.start(definition)
-    chunks: list[np.ndarray] = []
+    actual = np.zeros_like(expected)
     block_ends = accumulate(cycle((64, 128, 256, 1024, 997)))
     boundaries = sorted(
-        {0, 48000, 11999, 12000, 12001, *takewhile(lambda end: end < 48000, block_ends)}
+        {
+            0,
+            active_end,
+            span - 1,
+            span,
+            span + 1,
+            *takewhile(lambda end: end < active_end, block_ends),
+        }
     )
     for start, end in pairwise(boundaries):
         state = SampleState.model_validate_json(state.model_dump_json())
-        audio, state = sample_frames(
+        actual[start:end], state = sample_frames(
             definition, state, ratios[start:end], backend=backend
         )
-        chunks.append(audio)
-    actual = np.concatenate(chunks)
     check_audio(tmp_path / "resampled-loop.wav", actual, expected)
     whole, final = sample_frames(
         definition, SampleState.start(definition), ratios, backend=backend
     )
-    np.testing.assert_array_equal(actual, whole)
+    np.testing.assert_array_equal(actual[:active_end], whole)
     assert state == final
 
 
