@@ -10,7 +10,7 @@ from test_synth import check_audio
 from test_synth_demo import publish_flac
 from ufor import synth_trace
 from ufor.events import ControlChange, LFOChange, Release, Trigger
-from ufor.instrument_trace import VoiceRetirement
+from ufor.instrument_trace import TraceAction, VoiceRetirement
 from ufor.synth import SynthInstrumentScore
 
 from enge import _native, fm, synth
@@ -223,7 +223,7 @@ def test_four_operator_fan_in_partitions_and_restore(
 
 @pytest.mark.parametrize("playback", ["once", "loop", "ping_pong"])
 def test_envelope_playback_modulates_fm_and_survives_restore(
-    tmp_path: Path, backend: Literal["numpy", "native"], playback: str
+    tmp_path: Path, playback: str
 ) -> None:
     raw = score().model_dump()
     voice = raw["body"]["voices"][0]
@@ -272,61 +272,24 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
         ],
         seed=0,
     ).actions
-    definition = fm.prepare(document)
-    whole = fm.OfflineFM(definition, backend)
-    expected = whole.advance(actions, 0, 48000)
-    partitioned = fm.OfflineFM(definition, backend)
-    actual = np.empty_like(expected)
     held_split, release_split = 2425, 3673
     boundaries = (0, 997, 1994, held_split, 2991, release_split, 3988, 5000, 48000)
-    for start, end in pairwise(boundaries):
-        actual[start:end] = partitioned.advance(
-            [a for a in actions if start <= a.tick < end], start, end
-        )
-        if end in (held_split, release_split):
-            snapshot = fm.FMSnapshot.model_validate_json(
-                partitioned.snapshot().model_dump_json()
-            )
-            partitioned = fm.OfflineFM(definition, backend)
-            partitioned.restore(snapshot)
-
-    check_audio(tmp_path / f"fm-envelope-{playback}-{backend}.wav", actual, expected)
-    if backend == "native":
-        reference = fm.OfflineFM(definition).advance(actions, 0, 48000)
-        np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=1e-9)
-        persistent = fm.PersistentFM(definition, voices=4)
-        persistent_actual = np.empty_like(actual)
-        for start, end in pairwise(boundaries):
-            persistent_actual[start:end] = persistent.advance(
-                [action for action in actions if start <= action.tick < end],
-                start,
-                end,
-            )
-            if end == held_split:
-                snapshot = persistent.snapshot()
-        restored = fm.PersistentFM(definition, voices=4)
-        restored.restore(snapshot)
-        replay = restored.advance(
-            [action for action in actions if held_split <= action.tick < 48000],
-            held_split,
-            48000,
-        )
-        check_audio(
-            tmp_path / f"persistent-fm-envelope-{playback}.wav",
-            persistent_actual,
-            actual,
-        )
-        np.testing.assert_allclose(replay, persistent_actual[held_split:], atol=0)
+    check_fm_generator_replay(
+        tmp_path, fm.prepare(document), actions, boundaries, (held_split, release_split)
+    )
 
 
 def test_instrument_lfo_rate_and_reset_modulate_fm_across_restore(
-    tmp_path: Path, backend: Literal["numpy", "native"]
+    tmp_path: Path,
 ) -> None:
     raw = score().model_dump()
     voice = raw["body"]["voices"][0]
     target = {"name": "edge-modulator-carrier", "parameter": "index"}
+    operators = voice["fm"]["operators"]
+    operators[0]["envelope"]["release"][0]["duration"] = "1/200 s"
+    operators[1]["envelope"]["release"][0]["duration"] = "1/100 s"
     voice["envelfos"] = {
-        "envelfo": {"kind": "lfo", "shape": "sine", "rate": 2, "scope": "instrument"}
+        "envelfo": {"kind": "lfo", "shape": "sine", "rate": 32, "scope": "instrument"}
     }
     voice["bindings"] = [{"name": "envelfo", "kind": "envelfo", "reference": "envelfo"}]
     voice["modulation"] = {
@@ -359,54 +322,57 @@ def test_instrument_lfo_rate_and_reset_modulate_fm_across_restore(
         document.body,
         [
             trigger(),
-            LFOChange(tick=12000, ordinal=0, name="envelfo", action="rate", rate=5),
-            LFOChange(tick=24000, ordinal=0, name="envelfo", action="reset"),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+            LFOChange(tick=1001, ordinal=0, name="envelfo", action="rate", rate=80),
+            LFOChange(tick=2401, ordinal=0, name="envelfo", action="reset"),
+            Release(tick=3603, ordinal=0, part="main", trigger_id="note"),
         ],
         seed=0,
     ).actions
-    definition = fm.prepare(document)
-    whole = fm.OfflineFM(definition, backend)
-    expected = whole.advance(actions, 0, 48000)
-    partitioned = fm.OfflineFM(definition, backend)
-    actual = np.empty_like(expected)
-    for start in range(0, 48000, 997):
-        end = min(48000, start + 997)
-        actual[start:end] = partitioned.advance(
-            [a for a in actions if start <= a.tick < end], start, end
-        )
-        snapshot = fm.FMSnapshot.model_validate_json(
-            partitioned.snapshot().model_dump_json()
-        )
-        partitioned = fm.OfflineFM(definition, backend)
-        partitioned.restore(snapshot)
+    boundaries = (0, 997, 1994, 2991, 3988, 5000, 48000)
+    check_fm_generator_replay(
+        tmp_path, fm.prepare(document), actions, boundaries, (2991, 997, 1994, 3988)
+    )
 
-    check_audio(tmp_path / f"fm-lfo-events-{backend}.wav", actual, expected)
-    if backend == "native":
-        reference = fm.OfflineFM(definition).advance(actions, 0, 48000)
-        np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=1e-9)
-        persistent = fm.PersistentFM(definition, voices=4)
-        persistent_actual = np.empty_like(actual)
-        for start in range(0, 48000, 997):
-            end = min(48000, start + 997)
-            persistent_actual[start:end] = persistent.advance(
-                [action for action in actions if start <= action.tick < end],
-                start,
-                end,
-            )
-            if end == 24925:
-                snapshot = persistent.snapshot()
-        restored = fm.PersistentFM(definition, voices=4)
-        restored.restore(snapshot)
-        replay = restored.advance(
-            [action for action in actions if 24925 <= action.tick < 48000],
-            24925,
-            48000,
-        )
-        check_audio(
-            tmp_path / "persistent-fm-lfo-events.wav", persistent_actual, actual
-        )
-        np.testing.assert_allclose(replay, persistent_actual[24925:], atol=0)
+
+def check_fm_generator_replay(
+    tmp_path: Path,
+    definition: fm.PreparedFM,
+    actions: list[TraceAction],
+    boundaries: tuple[int, ...],
+    checkpoints: tuple[int, ...],
+) -> None:
+    start, stop = boundaries[0], boundaries[-1]
+    blocks = [
+        (a, b, [e for e in actions if a <= e.tick < b]) for a, b in pairwise(boundaries)
+    ]
+    expected = fm.OfflineFM(definition).advance(actions, start, stop)
+    for backend in ("numpy", "native"):
+        partitioned = fm.OfflineFM(definition, backend)
+        actual = np.empty_like(expected)
+        for a, b, events in blocks:
+            actual[a:b] = partitioned.advance(events, a, b)
+            if b in checkpoints:
+                saved = fm.FMSnapshot.model_validate_json(
+                    partitioned.snapshot().model_dump_json()
+                )
+                partitioned = fm.OfflineFM(definition, backend)
+                partitioned.restore(saved)
+        check_audio(tmp_path / f"{backend}.wav", actual, expected)
+
+    split = checkpoints[0]
+    persistent = fm.PersistentFM(definition, voices=4)
+    actual = np.empty_like(expected)
+    for a, b, events in blocks:
+        actual[a:b] = persistent.advance(events, a, b)
+        if b == split:
+            snapshot = persistent.snapshot()
+    restored = fm.PersistentFM(definition, voices=4)
+    restored.restore(snapshot)
+    replay = restored.advance(
+        [e for e in actions if split <= e.tick < stop], split, stop
+    )
+    check_audio(tmp_path / "persistent.wav", actual, expected)
+    np.testing.assert_allclose(replay, actual[split:], atol=0)
 
 
 @pytest.mark.parametrize("waveform", ["triangle", "parabolic"])
