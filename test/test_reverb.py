@@ -1,6 +1,5 @@
 from math import sqrt
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import pytest
@@ -136,7 +135,7 @@ def test_sidechain_ducks_only_the_wet_send(tmp_path: Path, wet_processor: str) -
         maximum_block_frames=48000,
     )
     prepared = effects.prepare(graph, 48000)
-    key_start, key_end, main_end = 2400, 4800, 6200
+    key_start, key_end, main_end, stop_at = 2400, 4800, 6200, 10003
     frames = np.arange(48000)
     source = np.column_stack(
         [0.2 * np.sin(2 * np.pi * f * frames / 48000) for f in (220, 333)]
@@ -145,24 +144,32 @@ def test_sidechain_ducks_only_the_wet_send(tmp_path: Path, wet_processor: str) -
     key = np.zeros((48000, 1))
     key[key_start:key_end] = 1
     source_end = audio_effects.InputEndAction(tick=main_end, ordinal=0, input="main")
+    stop = audio_effects.StopAction(tick=stop_at, ordinal=0)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=key_end, ordinal=0, input="detector"),
         source_end,
+        stop,
     ]
     wet_only = effects.OfflineEffects(effects.prepare(wet, 48000)).advance(
-        {"main": source}, [source_end], 0, 48000
+        {"main": source}, [source_end, stop], 0, 48000
     )
+    assert np.any(wet_only[key_start:key_end])
+    assert np.any(wet_only[main_end:stop_at])
     attack = -10 * (1 - np.exp(-np.arange(1, key_end - key_start + 1) / 240))
-    release = attack[-1] * np.exp(-np.arange(1, 48000 - key_end + 1) / 480)
+    release = attack[-1] * np.exp(-np.arange(1, stop_at - key_end + 1) / 480)
     reduction = np.concatenate([np.zeros(key_start), attack, release])
-    expected = source + wet_only * 10 ** (reduction[:, None] / 20)
+    expected = source.copy()
+    expected[:stop_at] += wet_only[:stop_at] * 10 ** (reduction[:, None] / 20)
     inputs = {"main": source, "detector": key}
     for backend in ("numpy", "native"):
         actual = effects.OfflineEffects(prepared, backend).advance(
             inputs, actions, 0, 48000
         )
         check_audio(tmp_path / f"wet-send-{backend}.wav", actual, expected)
-    actual, replay, _ = callback_audio(prepared, inputs, actions, split=key_end - 72)
+    actual, replay, drained = callback_audio(
+        prepared, inputs, actions, split=key_end - 72
+    )
+    assert drained
     check_audio(tmp_path / "wet-send-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
 
@@ -192,14 +199,7 @@ def test_reverb_zero_mix_preserves_the_declared_dry_mapping(
     np.testing.assert_array_equal(replay, callback)
 
 
-@pytest.mark.parametrize(
-    "origin,target", [("numpy", "native"), ("native", "numpy"), ("native", "native")]
-)
-def test_reverb_retimes_and_replays_portable_state(
-    tmp_path: Path,
-    origin: Literal["numpy", "native"],
-    target: Literal["numpy", "native"],
-) -> None:
+def test_reverb_retimes_and_replays_portable_state(tmp_path: Path) -> None:
     prepared = effects.prepare(reverb_graph(), 48000)
     inputs = graph_audio(prepared.definition)
     split, stop = 4798, 9003
@@ -242,42 +242,41 @@ def test_reverb_retimes_and_replays_portable_state(
         ]
     )
     actions.sort(key=lambda a: (a.tick, a.ordinal))
-    expected = effects.OfflineEffects(prepared, origin).advance(
+    expected = effects.OfflineEffects(prepared, "native").advance(
         inputs, actions, 0, 48000
     )
-    first = effects.OfflineEffects(prepared, origin)
-    head = first.advance(
-        {n: a[:split] for n, a in inputs.items()},
-        [a for a in actions if a.tick < split],
-        0,
-        split,
-    )
-    saved = effects.EffectSnapshot.model_validate_json(
-        first.snapshot().model_dump_json()
-    )
-    second = effects.OfflineEffects(prepared, target)
-    if origin == target == "native":
-        before = second.snapshot()
-        invalid = saved.model_copy(deep=True)
-        network = invalid.processors["room"].reverb
-        assert network is not None
-        network.lines[0].pop()
-        with pytest.raises(ValueError, match="delay-line snapshot"):
-            second.restore(invalid)
-        assert second.snapshot() == before
-    second.restore(saved)
-    tail = second.advance(
-        {n: a[split:] for n, a in inputs.items()},
-        [a for a in actions if a.tick >= split],
-        split,
-        48000,
-    )
-    actual = np.concatenate((head, tail))
-    assert np.any(actual[7200:stop])
-    assert not np.any(actual[stop:])
-    check_audio(tmp_path / "network-portable.wav", actual, expected)
-    if origin == target:
-        np.testing.assert_array_equal(actual, expected)
+    before = [a for a in actions if a.tick < split]
+    after = [a for a in actions if a.tick >= split]
+    for origin in ("numpy", "native"):
+        first = effects.OfflineEffects(prepared, origin)
+        head = first.advance(
+            {n: a[:split] for n, a in inputs.items()}, before, 0, split
+        )
+        saved = effects.EffectSnapshot.model_validate_json(
+            first.snapshot().model_dump_json()
+        )
+        targets = ("native",) if origin == "numpy" else ("numpy", "native")
+        for target in targets:
+            second = effects.OfflineEffects(prepared, target)
+            if origin == target:
+                initial = second.snapshot()
+                invalid = saved.model_copy(deep=True)
+                network = invalid.processors["room"].reverb
+                assert network is not None
+                network.lines[0].pop()
+                with pytest.raises(ValueError, match="delay-line snapshot"):
+                    second.restore(invalid)
+                assert second.snapshot() == initial
+            second.restore(saved)
+            tail = second.advance(
+                {n: a[split:] for n, a in inputs.items()}, after, split, 48000
+            )
+            actual = np.concatenate((head, tail))
+            assert np.any(actual[7200:stop])
+            assert not np.any(actual[stop:])
+            check_audio(tmp_path / f"network-{origin}-{target}.wav", actual, expected)
+            if origin == target:
+                np.testing.assert_array_equal(actual, expected)
     callback, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "retime-callback.wav", callback, expected)
