@@ -34,7 +34,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-type RenderedOperators<'py> = (Bound<'py, PyArray2<f64>>, [i64; 2]);
+type RenderedTx81z<'py> = (Bound<'py, PyArray2<f64>>, [i64; 4], [i64; 2]);
 type RenderedDx7<'py> = (Bound<'py, PyArray2<f64>>, [i64; 6], [i64; 2]);
 type EnvelopeParameters = ([u8; 4], u16, u8);
 type EnvelopeState = (u16, u8);
@@ -361,16 +361,18 @@ pub(crate) fn render_dx7_operators<'py>(
 pub(crate) fn render_tx81z_operators<'py>(
     py: Python<'py>,
     algorithm: u8,
-    phases: PyReadonlyArray2<'py, i64>,
+    steps: PyReadonlyArray2<'py, i64>,
     attenuation: PyReadonlyArray2<'py, i64>,
     waveforms: PyReadonlyArray2<'py, u16>,
     power: PyReadonlyArray1<'py, u16>,
+    mut phases: [i64; 4],
     mut history: [i64; 2],
     feedback: u8,
-) -> PyResult<RenderedOperators<'py>> {
-    let frames = phases.shape()[0];
-    if phases.shape() != [frames, 4]
-        || attenuation.shape() != phases.shape()
+    advance_before_read: bool,
+) -> PyResult<RenderedTx81z<'py>> {
+    let frames = steps.shape()[0];
+    if steps.shape() != [frames, 4]
+        || attenuation.shape() != steps.shape()
         || waveforms.shape() != [4, 1024]
         || power.shape() != [256]
         || feedback > 7
@@ -378,24 +380,26 @@ pub(crate) fn render_tx81z_operators<'py>(
         return Err(PyValueError::new_err("Invalid TX81Z operator block"));
     }
     let (order, sources, carriers, feedback_operator) = prepare_tx81z_algorithm(algorithm)?;
-    let phases = phases.as_array();
+    let steps = steps.as_array();
     let attenuation = attenuation.as_array();
     let waveforms = waveforms.as_array();
     let power = power.as_array();
     let mut output = numpy::ndarray::Array2::zeros((frames, 1));
-    for (frame, (phases, attenuation)) in phases
-        .rows()
-        .into_iter()
-        .zip(attenuation.rows())
-        .enumerate()
+    for (frame, (steps, attenuation)) in
+        steps.rows().into_iter().zip(attenuation.rows()).enumerate()
     {
+        let prior = phases;
+        for (phase, step) in phases.iter_mut().zip(steps) {
+            *phase = phase.wrapping_add(*step) & ((1 << 20) - 1);
+        }
+        let observed = if advance_before_read { &phases } else { &prior };
         let mut values = [0_i64; 4];
         for operator in order {
             let mut modulation = sources[operator].iter().map(|&i| values[i]).sum::<i64>() >> 1;
             if operator == feedback_operator && feedback != 0 {
                 modulation += history[0].wrapping_add(history[1]) >> (10 - feedback);
             }
-            let phase = ((phases[operator] >> 10).wrapping_add(modulation) & 1023) as usize;
+            let phase = ((observed[operator] >> 10).wrapping_add(modulation) & 1023) as usize;
             let entry = waveforms[[operator, phase]];
             let level = i64::from(entry & 32767) + 4 * attenuation[operator].clamp(0, 4096);
             let value = i64::from(power[(level & 255) as usize])
@@ -406,7 +410,7 @@ pub(crate) fn render_tx81z_operators<'py>(
         output[[frame, 0]] = carriers.iter().map(|&i| values[i]).sum::<i64>() as f64 / 8192.0;
         history = [history[1], values[feedback_operator]];
     }
-    Ok((output.into_pyarray(py), history))
+    Ok((output.into_pyarray(py), phases, history))
 }
 
 // OPZ attenuation increments reported by ymfm, ymfm_fm.ipp.

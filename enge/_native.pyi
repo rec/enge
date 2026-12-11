@@ -727,13 +727,15 @@ def render_tx81z_lfo(
 ) -> tuple[np.ndarray, list[int], list[list[int]], int, bytes]: ...
 def render_tx81z_operators(
     algorithm: int,
-    phases: np.ndarray,
+    steps: np.ndarray,
     attenuation: np.ndarray,
     waveforms: np.ndarray,
     power: np.ndarray,
+    phases: list[int],
     history: list[int],
     feedback: int,
-) -> tuple[np.ndarray, list[int]]: ...
+    advance_before_read: bool,
+) -> tuple[np.ndarray, list[int], list[int]]: ...
 def prepare_wt11_patch(
     patch: bytes, additional: bytes, additional2: bytes
 ) -> tuple[

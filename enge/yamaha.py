@@ -1469,27 +1469,23 @@ def _tx81z_operator_rows(
     if not len(steps):
         return np.empty((0, 1)), state.model_copy(deep=True)
     mask = 2**20 - 1
-    boundaries = np.empty((len(steps) + 1, 4), dtype=np.int64)
-    boundaries[0] = [p & mask for p in state.phases]
-    np.cumsum(steps.astype(np.int64) & mask, axis=0, out=boundaries[1:])
-    boundaries[1:] += boundaries[0]
-    boundaries &= mask
-    phases = boundaries[1:] if native else boundaries[:-1]
     attenuation = np.rint(-64 * np.log2(np.maximum(gains, 2.0**-64))).astype(np.int64)
     # Only the low phase bits affect feedback lookup, even for an imported state.
     history = [v & mask for v in state.feedback]
-    output, returned_history = render_tx81z_operators(
+    output, phases, returned_history = render_tx81z_operators(
         algorithm,
-        phases,
+        steps.astype(np.int64, copy=False),
         attenuation,
         np.take(_TX_WAVEFORMS, waveforms, axis=0),
         _TX_POWER,
+        [p & mask for p in state.phases],
         history,
         feedback,
+        native,
     )
     if len(steps) == 1:
         returned_history[0] = state.feedback[1]
-    return output, TX81ZState(phases=boundaries[-1].tolist(), feedback=returned_history)
+    return output, TX81ZState(phases=phases, feedback=returned_history)
 
 
 def _tx81z_ratio_steps(

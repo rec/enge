@@ -99,7 +99,7 @@ def test_native_operator_ticks_observe_current_increment_and_restore_feedback(
         17000,
     ]
     steps[:200] = 0
-    steps[20000:, 1] += 2**20
+    steps[20000:, 1] += 2**62 + 2**20
     gains = np.full((48000, 4), 0.25)
     initial = TX81ZState(phases=[2**20 - 16, 123, 246, 70000])
     waveforms = [0, 3, 7, 4]
