@@ -708,6 +708,15 @@ def prepare_tx81z_additional_globals(additional: bytes) -> tuple[int, int, int]:
 def prepare_tx81z_algorithm(
     number: int,
 ) -> tuple[list[int], list[list[int]], list[int], int]: ...
+def clock_tx81z_envelope(
+    parameters: tuple[list[int], int, int], state: tuple[int, int], counter: int
+) -> tuple[int, int]: ...
+def render_tx81z_envelopes(
+    parameters: list[tuple[list[int], int, int]],
+    states: list[tuple[int, int]],
+    counter: int,
+    boundaries: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[int, int]]]: ...
 def render_tx81z_operators(
     algorithm: int,
     phases: np.ndarray,

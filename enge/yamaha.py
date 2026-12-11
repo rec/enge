@@ -11,6 +11,7 @@ from ufor import tx81z, wt11
 from ufor.dx7 import DX7Operator, DX7Voice
 
 from ._native import (
+    clock_tx81z_envelope,
     prepare_dx7_algorithm,
     prepare_dx7_globals,
     prepare_dx7_operators,
@@ -21,6 +22,7 @@ from ._native import (
     prepare_tx81z_operators,
     prepare_wt11_patch,
     render_dx7_operators,
+    render_tx81z_envelopes,
     render_tx81z_operators,
 )
 from .synth import EngineError
@@ -101,23 +103,12 @@ class TX81ZEnvelope(BaseModel):
         """Advance one shared envelope observation and return shifted attenuation."""
         if counter < 0:
             raise EngineError("TX81Z envelope counter must be nonnegative")
-        if self.stage == 0 and self.attenuation == 0:
-            self.stage = 1
-        if self.stage == 1 and self.attenuation >= self.sustain:
-            self.stage = 2
-        rate = self.reverb_rate if self.stage == 4 else self.rates[self.stage]
-        shift = rate >> 2
-        scaled = counter << shift
-        if scaled & 2047 == 0:
-            index = (scaled >> max(11, shift)) & 7
-            increment = (_TX_INCREMENTS[rate] >> (4 * index)) & 15
-            if self.stage == 0:
-                if rate < 62:
-                    self.attenuation += (~self.attenuation * increment) >> 4
-            else:
-                self.attenuation = min(1023, self.attenuation + increment)
-                if self.stage == 3 and self.reverb_rate and self.attenuation >= 192:
-                    self.stage = 4
+        # The chip's rate divider and eight-step table use at most 14 counter bits.
+        self.attenuation, self.stage = clock_tx81z_envelope(
+            (self.rates, self.sustain, self.reverb_rate),
+            (self.attenuation, self.stage),
+            counter & 0x3FFF,
+        )
         return self.attenuation >> self.shift
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -152,16 +143,25 @@ class TX81ZEnvelopeBank(BaseModel):
         return self._attenuation_boundaries(ticks, 64 * self.sample_rate)[1:]
 
     def _attenuation_boundaries(self, count: int, increment: int) -> np.ndarray:
-        output = np.empty((count + 1, 4), dtype=np.int64)
-        output[0] = [e.attenuation for e in self.envelopes]
         divisor = 192 * self.sample_rate
-        for index in range(1, count + 1):
-            ticks, self.remainder = divmod(self.remainder + increment, divisor)
-            for _ in range(ticks):
-                self.counter += 1
-                for envelope in self.envelopes:
-                    envelope.clock(self.counter)
-            output[index] = [e.attenuation for e in self.envelopes]
+        remainder = self.remainder
+        boundaries = np.fromiter(
+            ((remainder + i * increment) // divisor for i in range(1, count + 1)),
+            dtype=np.uint64,
+            count=count,
+        )
+        output, states = render_tx81z_envelopes(
+            [(e.rates, e.sustain, e.reverb_rate) for e in self.envelopes],
+            [(e.attenuation, e.stage) for e in self.envelopes],
+            self.counter & 0x3FFF,
+            boundaries,
+        )
+        for envelope, (attenuation, stage) in zip(self.envelopes, states, strict=True):
+            envelope.attenuation = attenuation
+            envelope.stage = stage
+        if count:
+            ticks, self.remainder = divmod(remainder + count * increment, divisor)
+            self.counter += ticks
         return output
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -1898,27 +1898,6 @@ _TX_RATIO_COARSE = sorted(
     (m * r, m, d)
     for m in [0.5, *range(1, 16)]
     for d, r in ((0, 1), (600, 1.41), (781, 1.57), (950, 1.73))
-)
-# OPZ attenuation increments reported by ymfm, ymfm_fm.ipp.
-# Each hexadecimal nibble gives one step in the eight-counter sequence.
-_TX_INCREMENTS = (
-    [0, 0, 0x10101010, 0x10101010, 0x10101010, 0x10101010, 0x11101110, 0x11101110]
-    + [0x10101010, 0x10111010, 0x11101110, 0x11111110] * 10
-    + [
-        0x11111111,
-        0x21112111,
-        0x21212121,
-        0x22212221,
-        0x22222222,
-        0x42224222,
-        0x42424242,
-        0x44424442,
-        0x44444444,
-        0x84448444,
-        0x84848484,
-        0x88848884,
-    ]
-    + [0x88888888] * 4
 )
 # Measured DX7 rate/level data reported by MSFA, pitchenv.cc:
 # https://github.com/google/music-synthesizer-for-android/blob/master/app/src/main/jni/pitchenv.cc

@@ -5,6 +5,108 @@ use pyo3::prelude::*;
 
 type RenderedOperators<'py> = (Bound<'py, PyArray2<f64>>, [i64; 2]);
 type RenderedDx7<'py> = (Bound<'py, PyArray2<f64>>, [i64; 6], [i64; 2]);
+type EnvelopeParameters = ([u8; 4], u16, u8);
+type EnvelopeState = (u16, u8);
+type RenderedEnvelopes<'py> = (Bound<'py, PyArray2<i64>>, [EnvelopeState; 4]);
+
+#[pyfunction]
+pub(crate) fn clock_tx81z_envelope(
+    parameters: EnvelopeParameters,
+    mut state: EnvelopeState,
+    counter: u32,
+) -> PyResult<EnvelopeState> {
+    validate_envelope(parameters, state)?;
+    clock_envelope(parameters, &mut state, counter);
+    Ok(state)
+}
+
+#[pyfunction]
+pub(crate) fn render_tx81z_envelopes<'py>(
+    py: Python<'py>,
+    parameters: [EnvelopeParameters; 4],
+    mut states: [EnvelopeState; 4],
+    mut counter: u32,
+    boundaries: PyReadonlyArray1<'py, u64>,
+) -> PyResult<RenderedEnvelopes<'py>> {
+    for (config, state) in parameters.into_iter().zip(states) {
+        validate_envelope(config, state)?;
+    }
+    let boundaries = boundaries.as_array();
+    let mut output = numpy::ndarray::Array2::zeros((boundaries.len() + 1, 4));
+    for (value, (attenuation, _)) in output.row_mut(0).iter_mut().zip(states) {
+        *value = i64::from(attenuation);
+    }
+    let mut previous = 0;
+    for (mut row, &boundary) in output.rows_mut().into_iter().skip(1).zip(boundaries) {
+        if boundary < previous {
+            return Err(PyValueError::new_err(
+                "TX81Z envelope boundaries must be ordered",
+            ));
+        }
+        for _ in previous..boundary {
+            counter = counter.wrapping_add(1);
+            for (config, state) in parameters.into_iter().zip(&mut states) {
+                clock_envelope(config, state, counter);
+            }
+        }
+        for (value, (attenuation, _)) in row.iter_mut().zip(states) {
+            *value = i64::from(attenuation);
+        }
+        previous = boundary;
+    }
+    Ok((output.into_pyarray(py), states))
+}
+
+fn validate_envelope(
+    (rates, sustain, reverb_rate): EnvelopeParameters,
+    (attenuation, stage): EnvelopeState,
+) -> PyResult<()> {
+    if rates.iter().any(|&rate| rate > 63)
+        || sustain > 1023
+        || reverb_rate > 63
+        || attenuation > 1023
+        || stage > 4
+    {
+        return Err(PyValueError::new_err("Invalid TX81Z envelope"));
+    }
+    Ok(())
+}
+
+fn clock_envelope(
+    (rates, sustain, reverb_rate): EnvelopeParameters,
+    (attenuation, stage): &mut EnvelopeState,
+    counter: u32,
+) {
+    if *stage == 0 && *attenuation == 0 {
+        *stage = 1;
+    }
+    if *stage == 1 && *attenuation >= sustain {
+        *stage = 2;
+    }
+    let rate = if *stage == 4 {
+        reverb_rate
+    } else {
+        rates[usize::from(*stage)]
+    };
+    let shift = rate >> 2;
+    let scaled = counter << shift;
+    if scaled & 2047 != 0 {
+        return;
+    }
+    let index = (scaled >> shift.max(11)) & 7;
+    let increment = ((TX81Z_ENVELOPE_INCREMENTS[usize::from(rate)] >> (4 * index)) & 15) as u16;
+    if *stage == 0 {
+        if rate < 62 {
+            let level = i32::from(*attenuation);
+            *attenuation = (level + ((!level * i32::from(increment)) >> 4)) as u16;
+        }
+    } else {
+        *attenuation = (*attenuation + increment).min(1023);
+        if *stage == 3 && reverb_rate != 0 && *attenuation >= 192 {
+            *stage = 4;
+        }
+    }
+}
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -133,3 +235,72 @@ pub(crate) fn render_tx81z_operators<'py>(
     }
     Ok((output.into_pyarray(py), history))
 }
+
+// OPZ attenuation increments reported by ymfm, ymfm_fm.ipp.
+// Each hexadecimal nibble gives one step in the eight-counter sequence.
+const TX81Z_ENVELOPE_INCREMENTS: [u32; 64] = [
+    0x0000_0000,
+    0x0000_0000,
+    0x1010_1010,
+    0x1010_1010,
+    0x1010_1010,
+    0x1010_1010,
+    0x1110_1110,
+    0x1110_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1010_1010,
+    0x1011_1010,
+    0x1110_1110,
+    0x1111_1110,
+    0x1111_1111,
+    0x2111_2111,
+    0x2121_2121,
+    0x2221_2221,
+    0x2222_2222,
+    0x4222_4222,
+    0x4242_4242,
+    0x4442_4442,
+    0x4444_4444,
+    0x8444_8444,
+    0x8484_8484,
+    0x8884_8884,
+    0x8888_8888,
+    0x8888_8888,
+    0x8888_8888,
+    0x8888_8888,
+];
