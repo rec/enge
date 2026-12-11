@@ -43,7 +43,18 @@ def test_quiet_gate_uses_raw_attenuation_before_envelope_shift(
 @pytest.mark.parametrize(
     "algorithm,feedback,profile",
     [
-        (a, f, p)
+        pytest.param(
+            a,
+            f,
+            p,
+            marks=()
+            if (
+                (p, f) in ((0, 0), (1, 7))
+                or (a == 1 and p < 2 and f == 3)
+                or (p >= 2 and (a == 8 or (a == 1 and f == 7)))
+            )
+            else pytest.mark.renderer_qualification,
+        )
         for a in range(1, 9)
         for f in range(8)
         for p in range(6)

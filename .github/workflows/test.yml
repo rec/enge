@@ -87,9 +87,9 @@ jobs:
           fi
       - name: Check FLAC availability
         run: flac --version
-      - name: Test both renderers
+      - name: Test both renderers with full qualification
         if: ${{ !inputs.port_qualification }}
-        run: uv run --no-sync pytest ${{ matrix.profile == 'rubberband' && '--require-rubberband' || '' }}
+        run: uv run --no-sync pytest -m "" ${{ matrix.profile == 'rubberband' && '--require-rubberband' || '' }}
       - name: Qualify Rust port integration
         if: inputs.port_qualification
         run: >-

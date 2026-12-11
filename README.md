@@ -433,7 +433,7 @@ Build with `uv sync`. Python packaging uses
 [PyO3](https://pyo3.rs/), and
 [rust-numpy](https://docs.rs/numpy/).
 After changing Rust, run `uv sync --reinstall-package enge` to rebuild the extension.
-Run `uv run pytest` for the shared NumPy/native conformance suite. It uses all
+Run `uv run pytest` for the routine NumPy/native conformance suite. It uses all
 available pytest workers and work-stealing to balance long audio cases. Use
 `uv run pytest -n 0` to reproduce a failure serially. Native cases are required,
 not skipped when compilation is unavailable. `cargo fmt --check` and
@@ -461,6 +461,9 @@ For a quick feedback loop, select the changed test file or individual cases;
 run the complete suite before committing. Use `--durations=30` to identify slow
 cases, and compare `-n 4`, `-n 6`, and `-n 10` sequentially on the same selection
 before tuning worker counts. More workers do not necessarily finish sooner.
+Run `uv run --no-sync pytest -m renderer_qualification` to check the additional
+pinned renderer sweeps. Use `uv run --no-sync pytest -m ''` to run the complete
+suite, including qualification.
 See [test performance](doc/test-performance.md) for measurements and profiling
 instructions. Audio regressions retain at least one second at 48 kHz.
 

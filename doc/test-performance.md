@@ -9,7 +9,7 @@ instrumentation overhead and are not ordinary test timings.
 
 ```sh
 mkdir -p build
-uv run pytest --durations=30
+uv run pytest -m '' --durations=30
 uv run pytest -n 0 test/test_control.py
 uv run python -m cProfile -o build/enge-latch.prof -m pytest -n 0 -q \
   'test/test_envelfo_latch.py::test_latch_captures_delivery_frame_with_independent_gates_and_snapshot[1.0-lfo-numpy]'

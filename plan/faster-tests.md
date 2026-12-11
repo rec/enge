@@ -45,6 +45,15 @@ The same families accounted for 1,168 cases and 79.9 summed testcase minutes in 
 
 For the seven changed multitap tests, one process used 7.20 CPU seconds in 7.27 elapsed seconds. Two workers used 9.33 CPU seconds in 5.72 elapsed seconds. Measure the complete candidate before changing the runner default.
 
+The TX81Z pinned note sweep retains 30 routine cases across all eight algorithms,
+including feedback off, intermediate and maximum feedback, and all four LFO
+waveforms. The other 162 cases are marked `renderer_qualification`. Run them
+with `uv run --no-sync pytest -m renderer_qualification`. Release CI includes
+both selections. With the allocation audit and one process, the 192-case sweep
+used 8.92 CPU seconds and 9.07 seconds elapsed before selection. The routine
+part used 2.31 CPU seconds and 2.36 seconds elapsed. The additional qualification
+part used 7.63 CPU seconds and 7.71 seconds elapsed when invoked separately.
+
 ## Additional work beyond the prompt
 
 None.
