@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_modulated_multitap import replay_audio
 from test_persistent_effects import callback_audio
 from test_synth import check_audio
 from ufor import audio_effects
@@ -87,8 +88,9 @@ def test_resonance_matches_passive_transfer_and_damping_compensated_tuning(
         / (1 + low_a * fundamental)
     )
     assert abs(np.angle(phase_loop)) < 1e-12
+    split = 23928 if decay >= 1 else 2601
     source = np.zeros((48000, 2))
-    source[[0, 23923 - frames]] = [0.2, -0.1]
+    source[[0, split - 5 - frames]] = [0.2, -0.1]
     size = 131072
     z = np.exp(-2j * np.pi * np.arange(size // 2 + 1) / size)
     read = z**frames * (a + z) / (1 + a * z)
@@ -101,13 +103,14 @@ def test_resonance_matches_passive_transfer_and_damping_compensated_tuning(
     expected = np.fft.irfft(
         np.fft.rfft(source, n=size, axis=0) * transfer[:, None], n=size, axis=0
     )[:48000]
-    replay_resonance(
+    replay_audio(
         tmp_path,
         resonant_graph(frequency, cutoff, decay),
         source,
-        [audio_effects.InputEndAction(tick=24000, ordinal=0, input="main")],
+        [audio_effects.InputEndAction(tick=split + 72, ordinal=0, input="main")],
         expected,
         decay < 1,
+        split=split,
     )
 
 
@@ -119,10 +122,11 @@ def test_resonance_retains_active_decay_ramps_and_filter_memories(
     source = np.column_stack(
         [0.1 * np.sin(2 * np.pi * f * frames / 48000) for f in [220, 330]]
     )
-    source[30000:] = 0
+    input_end = 6000
+    source[input_end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=23880,
+            tick=3880,
             ordinal=0,
             processor="string",
             parameter="decay_seconds",
@@ -130,26 +134,25 @@ def test_resonance_retains_active_decay_ramps_and_filter_memories(
             duration_frames=64,
         ),
         audio_effects.ParameterAction(
-            tick=24000,
+            tick=4000,
             ordinal=0,
             processor="string",
             parameter="mix",
             value=0.25,
             duration_frames=64,
         ),
-        audio_effects.InputEndAction(tick=30000, ordinal=0, input="main"),
         audio_effects.BypassAction(
-            tick=25000, ordinal=0, processor="string", bypassed=True
+            tick=5000, ordinal=0, processor="string", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=26000, ordinal=0, processor="string", bypassed=False
+            tick=5500, ordinal=0, processor="string", bypassed=False
         ),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
-    actions.sort(key=lambda a: (a.tick, a.ordinal))
     expected = effects.OfflineEffects(effects.prepare(graph, 48000)).advance(
         {"main": source}, actions, 0, 48000
     )
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=3928)
 
 
 @pytest.mark.parametrize("field", ["history", "write", "tuning", "damping"])
@@ -157,12 +160,18 @@ def test_resonant_snapshot_rejects_malformed_state_without_replacing_audio(
     tmp_path: Path, field: str
 ) -> None:
     prepared = effects.prepare(resonant_graph(), 48000)
+    split = 2928
     source = np.zeros((48000, 2))
-    source[[0, 23800]] = [0.2, -0.1]
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    source[[0, split - 128]] = [0.2, -0.1]
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=split + 73, ordinal=0, input="main")
+    ]
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     for backend in ["numpy", "native"]:
         renderer = effects.OfflineEffects(prepared, backend)
-        head = renderer.advance({"main": source[:23928]}, [], 0, 23928)
+        head = renderer.advance({"main": source[:split]}, [], 0, split)
         saved = renderer.snapshot()
         broken = saved.model_copy(deep=True)
         state = broken.processors["string"].resonant_delay
@@ -178,7 +187,8 @@ def test_resonant_snapshot_rejects_malformed_state_without_replacing_audio(
         with pytest.raises(ValueError, match="resonant"):
             renderer.restore(broken)
         assert renderer.snapshot() == saved
-        tail = renderer.advance({"main": source[23928:]}, [], 23928, 48000)
+        tail = renderer.advance({"main": source[split:]}, actions, split, 48000)
+        assert renderer.drained
         check_audio(
             tmp_path / f"preserved-{backend}.wav", np.vstack([head, tail]), expected
         )
