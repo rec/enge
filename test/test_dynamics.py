@@ -440,9 +440,11 @@ def test_dynamics_align_sidechain_and_same_frame_follower_control(
         ],
     }
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    assert prepared.latency_frames == 48
+    latency = prepared.latency_frames
+    assert latency == 48
+    split, active_end = 2428, 4800
     source = program_audio()
-    peak = 0.03 * (1 + np.sin(2 * np.pi * 5 * np.arange(48000) / 48000))
+    peak = 0.03 * (1 + np.sin(2 * np.pi * 50 * np.arange(48000) / 48000))
     threshold = 10 ** ((-40 + 20 * np.max(np.abs(source), axis=1)) / 20)
     gain = (
         (peak >= threshold).astype(float)
@@ -450,12 +452,16 @@ def test_dynamics_align_sidechain_and_same_frame_follower_control(
         else np.minimum(1, peak / threshold)
     )
     expected = np.zeros_like(source)
-    expected[48:] = source[:-48] * gain[:-48, None]
+    dry_end = active_end - latency
+    expected[latency:active_end] = source[:dry_end] * gain[:dry_end, None]
     inputs = {"main": source, "detector": np.column_stack([peak / 2, -peak, peak / 4])}
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=active_end, ordinal=0)
+    ]
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
         before = renderer.advance(
-            {n: a[:23928] for n, a in inputs.items()}, [], 0, 23928
+            {n: a[:split] for n, a in inputs.items()}, [], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -463,16 +469,17 @@ def test_dynamics_align_sidechain_and_same_frame_follower_control(
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
         after = restored.advance(
-            {n: a[23928:] for n, a in inputs.items()}, [], 23928, 48000
+            {n: a[split:] for n, a in inputs.items()}, actions, split, 48000
         )
         check_audio(
             tmp_path / f"aligned-{origin}-{target}.wav",
             np.vstack([before, after]),
             expected,
         )
-    actual, replay, _ = callback_audio(prepared, inputs, [])
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=split)
+    assert drained
     check_audio(tmp_path / "aligned-callback.wav", actual, expected)
-    check_audio(tmp_path / "aligned-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_gate_rejects_unrepresentable_prepared_hold() -> None:
