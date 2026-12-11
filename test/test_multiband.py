@@ -204,7 +204,7 @@ def test_failed_multiband_callback_silences_latches_and_restores(
     )
     saved = runtime.snapshot()
     runtime.submit_effects(np.array([[12003, 0, 0, 7 + 5, 1e9, 0]], dtype=np.float64))
-    source = source_audio()
+    source = source_audio(36003)
     actual = np.ones_like(source)
     with pytest.raises(ValueError, match="compressor"):
         runtime.process_into(actual, [source])
