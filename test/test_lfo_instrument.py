@@ -86,6 +86,7 @@ def test_patch_transforms_share_children_and_match_native_runtime(
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
+    voice["envelope"]["release"][0]["duration"] = "1/16 s"
     voice["envelfos"] = {
         "gesture": {
             "kind": "patch",
@@ -101,22 +102,22 @@ def test_patch_transforms_share_children_and_match_native_runtime(
                 "vib": {
                     "kind": "lfo",
                     "shape": "triangle",
-                    "rate": "2",
+                    "rate": "8" if clock == "seconds" else "2",
                     "phase": "1/4",
-                    "delay": "1/8",
-                    "fade_in": "1/8",
+                    "delay": "1/32" if clock == "seconds" else "1/8",
+                    "fade_in": "1/32" if clock == "seconds" else "1/8",
                 },
                 "env": {
                     "kind": "envelope",
                     "segments": [
                         {
-                            "duration": "1/2 s" if clock == "seconds" else "1/2 beats",
+                            "duration": "1/8 s" if clock == "seconds" else "1/2 beats",
                             "to": 1,
                         }
                     ],
                     "release": [
                         {
-                            "duration": "1/4 s" if clock == "seconds" else "1/4 beats",
+                            "duration": "1/16 s" if clock == "seconds" else "1/4 beats",
                             "to": 0,
                         }
                     ],
@@ -128,7 +129,7 @@ def test_patch_transforms_share_children_and_match_native_runtime(
     }
     voice["bindings"][0].update(reference="gesture", output="level")
     if release_timing == "voice":
-        voice["minimum_hold_seconds"] = "1"
+        voice["minimum_hold_seconds"] = "1/4"
         voice["envelfos"]["gesture"]["outputs"]["envelope"] = "env"
         voice["bindings"].append(
             {
@@ -179,8 +180,8 @@ def test_patch_transforms_share_children_and_match_native_runtime(
         TempoMap.model_validate(
             {
                 "points": [
-                    {"at_seconds": "0", "bpm": "120", "beat": "0"},
-                    {"at_seconds": "1/2", "bpm": "90", "beat": "1"},
+                    {"at_seconds": "0", "bpm": "480", "beat": "0"},
+                    {"at_seconds": "1/8", "bpm": "360", "beat": "1"},
                 ]
             }
         )
@@ -191,15 +192,28 @@ def test_patch_transforms_share_children_and_match_native_runtime(
         document.body,
         [
             onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=9000, ordinal=0, part="main", trigger_id="note"),
         ],
         seed=7,
     ).actions
-    seconds = np.arange(48000) / 48000
+    active_end, split = 12000, 6000
+    if release_timing == "voice":
+        started = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+        actions.append(
+            instrument_trace.VoiceRetirement(
+                tick=active_end,
+                ordinal=99,
+                voice_id=started.voice_id,
+                action="stop",
+                cause="transport_stop",
+            )
+        )
+    # Evaluate the authored tempo and modulation on the normalized interval.
+    progress = np.arange(active_end) / active_end
     position = (
-        seconds
+        progress
         if clock == "seconds"
-        else np.where(seconds < 0.5, 2 * seconds, 1 + 1.5 * (seconds - 0.5))
+        else np.where(progress < 0.5, 2 * progress, 1 + 1.5 * (progress - 0.5))
     )
     vib = (1 - 4 * np.abs(((0.25 + 2 * position) % 1) - 0.5)) * np.clip(
         (position - 0.125) / 0.125, 0, 1
@@ -208,39 +222,32 @@ def test_patch_transforms_share_children_and_match_native_runtime(
     release_position = 0.75 if clock == "seconds" else 1.375
     if release_timing == "immediate":
         env = np.where(
-            seconds < 0.75, env, np.maximum(1 - (position - release_position) / 0.25, 0)
+            progress < 0.75,
+            env,
+            np.maximum(1 - (position - release_position) / 0.25, 0),
         )
     signal = 0.5 + 0.25 * (vib * env + vib)
-    baseline_raw = document.model_dump(mode="json")
-    baseline_voice = baseline_raw["body"]["voices"][0]
-    baseline_voice.update(envelfos={}, bindings=[], modulation={})
-    baseline = SynthInstrumentScore.model_validate(baseline_raw)
-    baseline_actions = synth_trace.prepare(
-        baseline.body,
-        [
-            onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
-        ],
-        seed=7,
-    ).actions
-    expected = (
-        synth.OfflineSynth(synth.prepare(baseline)).advance(baseline_actions, 0, 48000)
-        * signal[:, None]
+    # The 0.1 Hz square wave remains positive throughout the active window.
+    amplitude = (
+        np.clip((1 - progress) / 0.25, 0, 1) if release_timing == "immediate" else 1
     )
+    expected = np.zeros((48000, 2))
+    expected[:active_end, 0] = signal * amplitude
     for renderer_kind in ("numpy", "native", "persistent"):
         renderer = (
             synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
             if renderer_kind == "persistent"
             else synth.OfflineSynth(definition, renderer_kind, tempo_map=tempo)
         )
-        first = renderer.advance([a for a in actions if a.tick < 24000], 0, 24000)
+        first = renderer.advance([a for a in actions if a.tick < split], 0, split)
         snapshot = renderer.snapshot()
         if renderer_kind != "persistent":
             assert len(snapshot.lfos) == len(snapshot.envelopes) == 1
-        second = renderer.advance([a for a in actions if a.tick >= 24000], 24000, 48000)
+        continuation = [a for a in actions if a.tick >= split]
+        second = renderer.advance(continuation, split, 48000)
         renderer.restore(snapshot)
         np.testing.assert_array_equal(
-            renderer.advance([a for a in actions if a.tick >= 24000], 24000, 48000),
+            renderer.advance(continuation, split, 48000),
             second,
         )
         check_audio(
@@ -336,10 +343,10 @@ def test_beat_envelope_follows_tempo_without_following_transport_seek(
     clock = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/4", "beat": "1/2", "bpm": "60"},
-                {"at_seconds": "1/2", "beat": "3/4", "bpm": "60", "running": False},
-                {"at_seconds": "3/4", "beat": "8", "bpm": "120"},
+                {"at_seconds": "0", "beat": "0", "bpm": "480"},
+                {"at_seconds": "1/16", "beat": "1/2", "bpm": "240"},
+                {"at_seconds": "1/8", "beat": "3/4", "bpm": "240", "running": False},
+                {"at_seconds": "3/16", "beat": "8", "bpm": "480"},
             ]
         }
     )
@@ -348,17 +355,26 @@ def test_beat_envelope_follows_tempo_without_following_transport_seek(
         [onset(0, pitch=0.1).model_copy(update={"controls": {}})],
         seed=0,
     ).actions
+    active_end, split = 12000, 6000
+    started = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=started.voice_id,
+        action="stop",
+        cause="transport_stop",
+    )
     with pytest.raises(synth.EngineError, match="requires a host tempo map"):
         synth.OfflineSynth(definition, backend)
     with pytest.raises(synth.EngineError, match="requires a host tempo map"):
         synth.PersistentSynth(definition)
     renderer = synth.OfflineSynth(definition, backend, tempo_map=clock)
-    first = renderer.advance(actions, 0, 24000)
+    first = renderer.advance(actions, 0, split)
     saved = renderer.snapshot()
-    second = renderer.advance([], 24000, 48000)
+    second = renderer.advance([stop], split, 48000)
     replay = synth.OfflineSynth(definition, backend, tempo_map=clock)
     replay.restore(synth.SynthSnapshot.model_validate_json(saved.model_dump_json()))
-    np.testing.assert_array_equal(replay.advance([], 24000, 48000), second)
+    np.testing.assert_array_equal(replay.advance([stop], split, 48000), second)
     with pytest.raises(synth.EngineError, match="different host tempo map"):
         synth.OfflineSynth(
             definition,
@@ -367,25 +383,25 @@ def test_beat_envelope_follows_tempo_without_following_transport_seek(
                 {"points": [{"at_seconds": "0", "beat": "0", "bpm": "120"}]}
             ),
         ).restore(saved)
-    seconds = np.arange(48000) / 48000
+    seconds = np.arange(active_end) / 48000
     beats = (
-        2 * np.minimum(seconds, 0.25)
-        + np.clip(seconds - 0.25, 0, 0.25)
-        + 2 * np.maximum(seconds - 0.75, 0)
+        8 * np.minimum(seconds, 1 / 16)
+        + 4 * np.clip(seconds - 1 / 16, 0, 1 / 16)
+        + 8 * np.maximum(seconds - 3 / 16, 0)
     )
     expected = np.zeros((48000, 2), dtype=np.float64)
-    expected[:, 0] = 0.25 + 0.75 * beats / 2
+    expected[:active_end, 0] = 0.25 + 0.75 * beats / 2
     check_audio(
         tmp_path / f"beat-envelope-{backend}.wav", np.vstack((first, second)), expected
     )
     persistent = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
-    native_first = persistent.advance(actions, 0, 24000)
+    native_first = persistent.advance(actions, 0, split)
     native_snapshot = persistent.snapshot()
-    native_second = persistent.advance([], 24000, 48000)
+    native_second = persistent.advance([stop], split, 48000)
     native_replay = synth.PersistentSynth(definition, voices=2, tempo_map=clock)
     native_replay.restore(native_snapshot)
     np.testing.assert_array_equal(
-        native_replay.advance([], 24000, 48000), native_second
+        native_replay.advance([stop], split, 48000), native_second
     )
     with pytest.raises(ValueError, match="different synth runtime"):
         synth.PersistentSynth(
