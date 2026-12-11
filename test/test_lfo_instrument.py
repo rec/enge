@@ -1793,7 +1793,7 @@ def test_persistent_beat_envelope_releases_at_frame_boundary_while_clock_stops(
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
-    voice["envelope"]["release"] = [{"duration": "1 s", "to": 0}]
+    voice["envelope"]["release"] = [{"duration": "1/8 s", "to": 0}]
     voice["envelfos"]["envelfo"] = {
         "kind": "envelope",
         "initial": 1,
@@ -1808,9 +1808,9 @@ def test_persistent_beat_envelope_releases_at_frame_boundary_while_clock_stops(
     clock = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/2", "beat": "1", "bpm": "120", "running": False},
-                {"at_seconds": "3/4", "beat": "8", "bpm": "120"},
+                {"at_seconds": "0", "beat": "0", "bpm": "960"},
+                {"at_seconds": "1/16", "beat": "1", "bpm": "960", "running": False},
+                {"at_seconds": "3/32", "beat": "8", "bpm": "960"},
             ]
         }
     )
@@ -1818,7 +1818,7 @@ def test_persistent_beat_envelope_releases_at_frame_boundary_while_clock_stops(
         document.body,
         [
             onset(0, pitch=0.1).model_copy(update={"controls": {}}),
-            Release(tick=24000, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=3000, ordinal=0, part="main", trigger_id="note"),
         ],
         seed=0,
     ).actions
@@ -2463,7 +2463,7 @@ def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
                 "name": "wave",
                 "envelfo": {
                     "kind": "lfo",
-                    "rate": "3",
+                    "rate": "32",
                     "phase": "1/7",
                     "center": 0.3,
                     "depth": 0.4,
@@ -2475,9 +2475,8 @@ def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
     }
     document = SynthInstrumentScore.model_validate(raw)
     prepared = synth.prepare(document)
-    actions = synth_trace.prepare(
-        document.body, [onset(0, pitch=0.1).model_copy(update={"controls": {}})], seed=0
-    ).actions
+    active_end = 4501
+    actions = one_note_trace(document, active_end)
     tempo_map = (
         TempoMap.model_validate({"points": [{"at_seconds": 0, "beat": 0, "bpm": 60}]})
         if clock == "beats"
@@ -2487,17 +2486,18 @@ def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
         prepared, backend, control_interval=interval, tempo_map=tempo_map
     )
     whole = renderer.advance(actions, 0, 48000)
-    frames = np.arange(48000)
+    frames = np.arange(active_end)
     weights = np.clip((frames - 1.5) / 2400.5, 0, 1)
-    values = 0.3 + 0.4 * weights * np.sin(2 * np.pi * (1 / 7 + frames * 3 / 48000))
-    expected = np.column_stack((0.625 + 0.375 * values, np.zeros(48000)))
+    values = 0.3 + 0.4 * weights * np.sin(2 * np.pi * (1 / 7 + frames * 32 / 48000))
+    expected = np.zeros((48000, 2))
+    expected[:active_end, 0] = 0.625 + 0.375 * values
     check_audio(
         tmp_path / f"stage-lfo-{backend}-{interval}-{clock}.wav", whole, expected
     )
     partitioned = synth.OfflineSynth(
         prepared, backend, control_interval=interval, tempo_map=tempo_map
     )
-    pieces = [partitioned.advance(actions, 0, 1), partitioned.advance([], 1, 2)]
+    pieces = [partitioned.advance(actions[:-1], 0, 1), partitioned.advance([], 1, 2)]
     saved = partitioned.snapshot()
     # Cross the end of the fade at frame 2402 in both continuations.
     replay_end = 3001
