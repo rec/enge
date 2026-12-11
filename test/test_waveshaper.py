@@ -451,13 +451,8 @@ def test_waveshaper_aligns_a_mono_detector_with_stereo_audio(tmp_path: Path) -> 
     np.testing.assert_array_equal(replay, actual)
 
 
-@pytest.mark.parametrize(
-    "origin,target", [("numpy", "native"), ("native", "numpy"), ("native", "native")]
-)
 def test_waveshaper_delays_granular_freeze_and_preserves_pending_commands(
     tmp_path: Path,
-    origin: Literal["numpy", "native"],
-    target: Literal["numpy", "native"],
 ) -> None:
     grain = audio_effects.Granulator(
         name="cloud",
@@ -482,16 +477,17 @@ def test_waveshaper_delays_granular_freeze_and_preserves_pending_commands(
     source = np.column_stack(
         [0.3 * np.cos(np.arange(48000) * f / 48000) for f in (631, 997)]
     )
-    source[36000:] = 0
+    split, input_end = 3928, 7200
+    source[input_end:] = 0
     delayed = np.concatenate((np.zeros((48, 2)), source[:-48]))
     actions: list[audio_effects.EffectAction] = [
         audio_effects.FreezeAction(
-            tick=23920, ordinal=0, processor="cloud", frozen=True
+            tick=3920, ordinal=0, processor="cloud", frozen=True
         ),
         audio_effects.FreezeAction(
-            tick=25000, ordinal=0, processor="cloud", frozen=False
+            tick=5000, ordinal=0, processor="cloud", frozen=False
         ),
-        audio_effects.InputEndAction(tick=36000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     expected = effects.OfflineEffects(effects.prepare(reference, 48000)).advance(
         {"main": delayed},
@@ -508,21 +504,29 @@ def test_waveshaper_delays_granular_freeze_and_preserves_pending_commands(
         48000,
     )
     prepared = effects.prepare(graph, 48000)
-    first = effects.OfflineEffects(prepared, origin)
-    head = first.advance({"main": source[:23928]}, actions[:1], 0, 23928)
-    saved = effects.EffectSnapshot.model_validate_json(
-        first.snapshot().model_dump_json()
+    for origin in ("numpy", "native"):
+        first = effects.OfflineEffects(prepared, origin)
+        head = first.advance({"main": source[:split]}, actions[:1], 0, split)
+        saved = effects.EffectSnapshot.model_validate_json(
+            first.snapshot().model_dump_json()
+        )
+        assert saved.processors["cloud"].freeze_target
+        state = saved.processors["cloud"].granulator
+        assert state is not None and not state.frozen
+        for target in ("native", "numpy"):
+            if origin == target == "numpy":
+                continue
+            restored = effects.OfflineEffects(prepared, target)
+            restored.restore(saved)
+            tail = restored.advance({"main": source[split:]}, actions[1:], split, 48000)
+            check_audio(
+                tmp_path / f"freeze-{origin}-{target}.wav",
+                np.vstack([head, tail]),
+                expected,
+            )
+    callback, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
     )
-    assert saved.processors["cloud"].freeze_target
-    state = saved.processors["cloud"].granulator
-    assert state is not None and not state.frozen
-    second = effects.OfflineEffects(prepared, target)
-    second.restore(saved)
-    actual = np.concatenate(
-        (head, second.advance({"main": source[23928:]}, actions[1:], 23928, 48000))
-    )
-    check_audio(tmp_path / "freeze-portable.wav", actual, expected)
-    callback, replay, drained = callback_audio(prepared, {"main": source}, actions)
     assert drained
     check_audio(tmp_path / "freeze-callback.wav", callback, expected)
-    check_audio(tmp_path / "freeze-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
