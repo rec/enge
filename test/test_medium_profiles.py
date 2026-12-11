@@ -53,7 +53,7 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
     phases = 2 * np.pi * frames[:, None] * np.array([60, 1000, 8000]) / rate
     signal = np.sin(phases).sum(axis=1)
     source = np.column_stack([0.06 * signal, 0.1 * signal])
-    end = 7201
+    end = 4003
     source[end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
@@ -64,11 +64,11 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
         {"main": source}, actions, 0, rate
     )
     # This window contains an integer number of periods of all three tones.
-    window = slice(2400, 4800)
+    window = slice(1200, 3600)
     energy = np.abs(expected[window, 0] @ np.exp(-1j * phases[window]))
     assert energy[0] < 0.2 * energy[1]
     assert energy[2] < 0.4 * energy[1]
-    replay_audio(tmp_path, graph, source, actions, expected, True, split=4801)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=2201)
 
 
 def test_vinyl_surface_input_keeps_its_own_level_and_end(tmp_path: Path) -> None:

@@ -145,7 +145,7 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
     raw = graph("scrub").model_dump()
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
-    raw["envelfos"]["motion"]["rate"] = "10"
+    raw["envelfos"]["motion"]["rate"] = "20"
     target = {"name": "capture", "parameter": "position"}
     raw["modulation"]["parameters"][0].update(
         target=target, unit="ratio", minimum=0, maximum=1, default=0.25
@@ -156,26 +156,29 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
         points=[{"input": -1, "amount": -0.05}, {"input": 1, "amount": 0.05}],
     )
     frames = np.arange(48000)
+    capture_at, ramp_at, ramp_frames = 1401, 1603, 1200
+    release_at, input_end = 3303, 3603
     positions = (
         0.25
-        + 0.5 * np.clip((frames - 2403) / 3000, 0, 1)
-        + 0.05 * np.where((frames // 2400) % 2 == 0, 1, -1)
+        + 0.5 * np.clip((frames - ramp_at) / ramp_frames, 0, 1)
+        + 0.05 * np.where((frames // 1200) % 2 == 0, 1, -1)
     )
-    input_end = 7203
     source = source_audio(input_end)
-    wet = region_audio(source, 1601, "scrub", positions)
-    gain = capture_gain(1601, "scrub") * (1 - np.clip((frames - 6603) / 64, 0, 1))
+    wet = region_audio(source, capture_at, "scrub", positions)
+    gain = capture_gain(capture_at, "scrub") * (
+        1 - np.clip((frames - release_at) / 64, 0, 1)
+    )
     actions: list[audio_effects.EffectAction] = [
-        capture(1601),
+        capture(capture_at),
         audio_effects.ParameterAction(
-            tick=2403,
+            tick=ramp_at,
             ordinal=0,
             processor="capture",
             parameter="position",
             value=0.75,
-            duration_frames=3000,
+            duration_frames=ramp_frames,
         ),
-        release(6603),
+        release(release_at),
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     replay_audio(
@@ -185,7 +188,7 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
         actions,
         source + gain[:, None] * (wet - source),
         True,
-        split=3601,
+        split=2201,
     )
 
 
@@ -211,7 +214,7 @@ def test_held_capture_survives_input_end_until_explicit_stop(
 def test_capture_commands_follow_upstream_latency_and_survive_pending_snapshot(
     tmp_path: Path, mode: Literal["reverse", "scrub", "stutter"]
 ) -> None:
-    input_end, capture_at, release_at = 7003, 3900, 6003
+    input_end, capture_at, release_at = 3603, 1900, 3303
     source = source_audio(input_end)
     delayed = np.vstack([np.zeros((512, 2)), source])[:48000]
     frames = np.arange(48000)
