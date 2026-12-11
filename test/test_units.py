@@ -89,13 +89,13 @@ def test_quantity_authored_instruments_match_canonical_audio(
 def test_quantity_authored_envelfo_preserves_fractional_event_delivery(
     tmp_path: Path, backend: Literal["numpy", "native", "persistent"]
 ) -> None:
-    canonical = latch_score("lfo", 1)
+    canonical = latch_score("lfo", 1, rate_scale=10)
     raw = canonical.model_dump(mode="json")
     patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
-    patch["envelfos"]["clock"]["rate"] = "8 Hz"
-    patch["envelfos"]["wave"]["rate"] = "2 Hz"
-    patch["events"][0]["delay"] = "12001/192 ms"
-    patch["events"][1]["delay"] = "31.25 ms"
+    patch["envelfos"]["clock"]["rate"] = "80 Hz"
+    patch["envelfos"]["wave"]["rate"] = "20 Hz"
+    patch["events"][0]["delay"] = "1201/192 ms"
+    patch["events"][1]["delay"] = "3.125 ms"
     authored = SynthInstrumentScore.model_validate(raw)
     assert authored == canonical
     events: list[PerformanceEvent] = [
@@ -104,27 +104,41 @@ def test_quantity_authored_envelfo_preserves_fractional_event_delivery(
     actions: list[instrument_trace.TraceAction] = list(
         synth_trace.prepare(authored.body, events, seed=81).actions
     )
+    split, active_end = 900, 4800
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = synth.prepare(authored)
     renderer = (
         synth.PersistentSynth(definition, voices=1)
         if backend == "persistent"
         else synth.OfflineSynth(definition, backend)
     )
-    first = renderer.advance(actions, 0, 9000)
+    first = renderer.advance(actions, 0, split)
     snapshot = renderer.snapshot()
-    tail = renderer.advance([], 9000, 48000)
+    tail = renderer.advance([], split, active_end)
     if isinstance(renderer, synth.PersistentSynth):
         assert isinstance(snapshot, synth.PersistentSynthSnapshot)
         renderer.restore(snapshot)
     else:
         assert isinstance(snapshot, synth.SynthSnapshot)
         renderer.restore(snapshot)
-    np.testing.assert_array_equal(renderer.advance([], 9000, 48000), tail)
+    np.testing.assert_array_equal(renderer.advance([], split, active_end), tail)
+    silence = renderer.advance([stop], active_end, 48000)
     reference = synth.OfflineSynth(synth.prepare(canonical))
+    expected = reference.advance([*actions, stop], 0, 48000)
+    # The marker at 750 queues a capture 300.25 frames later.
+    assert expected[1049, 0] == expected[1050, 0]
+    assert expected[1051, 0] != expected[1050, 0]
     check_audio(
         tmp_path / f"units-envelfo-{backend}.wav",
-        np.vstack((first, tail)),
-        reference.advance(actions, 0, 48000),
+        np.vstack((first, tail, silence)),
+        expected,
     )
 
 
