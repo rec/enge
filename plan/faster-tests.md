@@ -261,6 +261,60 @@ The 85-case allocation-audited probe passed through the capped default
 in 6.62 seconds elapsed and 29.53 aggregate CPU seconds. The report is
 `target/faster-tests-runner-probe-cap.xml`.
 
+## Focused changes after the last full run
+
+The following comparisons ran only affected cases, serially with callback
+allocation auditing. The tests still write one-second WAVs at 48 kHz where
+they compare audio.
+
+| Commit | Cases passed | CPU before | CPU after | Retained coverage |
+| --- | ---: | ---: | ---: | --- |
+| `ab9fbb2` | 16 | 13.60 s | 10.72 s | Independent oversampling transfers, FIR history across restore, and callback allocation checks |
+| `29fd7bf` | 23 | 12.95 s | 6.75 s | Native sampler Patch events, fixed seed playback, shared Yamaha LFO clocks and continuation |
+| `f0a1c5b` | 10 | 11.23 s | 7.19 s | Hilbert response, uninterrupted phase, and snapshot restore across ring wrap |
+| `ea25221` | 6 | 7.38 s | 4.95 s | Voice coloration attenuation, upstream delay, and pending capture restore |
+| `6d1720a` | 16 | 10.33 s | 4.00 s | Seconds and stopped beat clocks, sustain and release, and recovery after coefficient errors |
+| `cef28ea` | 10 | 6.27 s | 4.72 s | Multitap ramp and natural tail, capped EQ at stop, and recovery from invalid controls |
+| `9f3b6e2` | 9 | 5.45 s | 2.01 s | Fractional LFO delay and fade, one-frame partitions, and beat envelope release over a stopped clock |
+
+Temporary perturbations verified two of the retained Yamaha regressions.
+Routing the instrument-wide control to a single part broke the independent
+audio comparison at frame 2001. Clearing the fractional chip-clock
+remainder in the paired TX81Z LFO snapshot caused restore to reject it.
+Both cases passed again after removing the perturbations. The reports are
+`target/faster-tests-mutation.xml` and
+`target/faster-tests-mutation-restored.xml`.
+
+## Repeated comparison on seven changed cases
+
+The original checkout at `12af5f6` and the candidate at `9f3b6e2` each
+passed three serial runs of the seven-case selection on bolt.local.
+Both used warm allocation-audited builds, Python 3.13.12, and
+`/usr/bin/time -p`. The current slew case has a different parameter ID
+because its active window and rates changed. It still exercises the same
+seconds-clock ramp and restore.
+
+| Revision | Elapsed runs | Median elapsed | Aggregate CPU runs | Median CPU |
+| --- | --- | ---: | --- | ---: |
+| Original | 39.57, 39.67, 39.72 s | 39.67 s | 39.11, 39.23, 39.42 s | 39.23 s |
+| Candidate | 3.09, 3.09, 3.12 s | 3.09 s | 3.04, 3.05, 3.06 s | 3.05 s |
+
+This selection used 12.9× less CPU. The first original run is
+`target/faster-tests-matched-sample-baseline.xml`. The remaining
+original and all candidate reports are
+`target/faster-tests-matched-original-{2,3}.xml` and
+`target/faster-tests-matched-candidate-{1,2,3}.xml`, with corresponding
+`.time` files.
+
+The last complete routine measurement used 471.49 CPU seconds, plus
+4.36 CPU seconds for the extra TX81Z qualification cases. The elapsed
+goal has been reached. The intermediate goal of three CPU minutes and
+the 100× whole-suite CPU goal remain open. The original XML establishes
+elapsed time and identifies expensive cases. Establishing the original
+aggregate CPU baseline still requires timing the original full invocation
+with child-process accounting. The latest measurements ran changed
+cases only.
+
 ## Additional work beyond the prompt
 
 None.
