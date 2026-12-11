@@ -288,6 +288,9 @@ they compare audio.
 | `c7cc7b2` | 3 | 4.43 s | 2.66 s | Reverb and delay sidechain attack and release, portable retiming in both directions, callback replay, and invalid snapshot rejection |
 | `a62abd6` | 6 | 4.89 s | 3.05 s | Independent sampler bus reference across both offline restore paths and native live, with the full-length identity scenario |
 | `05a5c44` | 4 | 5.81 s | 3.83 s | Synth, FM, fractional Envelfo delivery, and sampler asset traversal from unit-authored scores across three backends |
+| `16239ba` | 12 | 5.62 s | 2.79 s | Exact sampler output and final cursor state after pitch changes and JSON restore, including full-length mirror playback |
+| `8790d14` | 39 | 5.57 s | 5.30 s | Integral and fractional releases, repeat and loop traversal, and end-fade state across pitch changes and restore |
+| `f76e298` | 39 | 5.30 s | 5.24 s | The same release, traversal, and restore cases after direct interior lookahead |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -388,6 +391,17 @@ The 28-case effects and LFO profile at `05a5c44` recorded 42,010 calls to
 profiled seconds. Native LFO definition caching is a low priority for this
 selection. Reports are `target/faster-tests-native-generator-preparation.prof`
 and `target/faster-tests-native-generator-preparation.xml`.
+
+## Sampler lookahead profile
+
+The 12 traversal cases made 267,153 shallow copy calls before direct
+interior reads and 144,153 after. The profiled sampler interpolation time
+fell from 1.83 to 1.26 seconds. The broader 39-case run saved 0.06 CPU
+seconds, so the profile does not establish a material whole-suite saving.
+The NumPy cursor still uses its existing lookahead for samples at loop
+and end boundaries. Reports are `target/faster-tests-sampler-lookahead.prof`
+and `target/faster-tests-sampler-lookahead-direct.prof`, with corresponding
+XML reports.
 
 ## Prototype timings
 
