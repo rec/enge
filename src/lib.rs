@@ -243,6 +243,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(yamaha::clock_tx81z_envelope, module)?)?;
     module.add_function(wrap_pyfunction!(yamaha::render_tx81z_envelopes, module)?)?;
+    module.add_function(wrap_pyfunction!(yamaha::render_tx81z_lfo, module)?)?;
     module.add_function(wrap_pyfunction!(yamaha::render_tx81z_operators, module)?)?;
     module.add_function(wrap_pyfunction!(yamaha::render_dx7_operators, module)?)?;
     module.add_function(wrap_pyfunction!(

@@ -717,6 +717,14 @@ def render_tx81z_envelopes(
     counter: int,
     boundaries: np.ndarray,
 ) -> tuple[np.ndarray, list[tuple[int, int]]]: ...
+def render_tx81z_lfo(
+    boundaries: np.ndarray,
+    channels: list[tuple[int, int, int, int, int, list[int]]],
+    secondary: bool,
+    noise: int,
+    table: list[int],
+    native: bool,
+) -> tuple[np.ndarray, list[int], list[list[int]], int, bytes]: ...
 def render_tx81z_operators(
     algorithm: int,
     phases: np.ndarray,

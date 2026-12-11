@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ufor import tx81z, wt11
 from ufor.dx7 import DX7Voice
 
+from ._native import render_tx81z_lfo
 from .synth import EngineError
 from .yamaha import dx7_global_parameters, tx81z_lfo_rate, tx81z_voice_parameters
 
@@ -287,102 +288,70 @@ class TX81ZLFOContext:
         if frames < 0:
             raise EngineError("TX81Z LFO frame count must be nonnegative")
         state = self.state
-        counter, secondary = state.counter, state.secondary_counter
-        remainder, noise = state.clock_remainder, state.noise_lfsr
-        table = state.noise_table.copy()
-        count = 1 if state.secondary_rate is None else 2
-        pitch = [state.wave_pitch, state.secondary_wave_pitch]
-        amplitude = [state.wave_amplitude, state.secondary_wave_amplitude]
-        progress = [state.delay_progress, state.secondary_delay_progress]
-        waveforms = [state.waveform, state.secondary_waveform]
-        elapsed = [state.delay_elapsed, state.secondary_delay_elapsed]
-        increment = (16 | (state.rate & 15)) << (state.rate >> 4)
-        secondary_rate = state.secondary_rate or 0
-        secondary_increment = (16 | (secondary_rate & 15)) << (secondary_rate >> 4)
         divisor = 64 * state.sample_rate
-        ends = np.empty(frames if native else 0, dtype=np.int64)
-        length = (
-            (remainder + frames * state.clock_hz) // divisor + 1 if native else frames
-        )
-        output = np.empty((length, count, 4), dtype=np.int64)
-        durations = [
-            _TX_DELAY_TICKS[x] * state.sample_rate
-            for x in (state.delay, state.secondary_delay)
-        ]
-        held = np.array(
-            [
-                pitch[:count],
-                amplitude[:count],
-                progress[:count],
-                [max(1, d) for d in durations[:count]],
-            ],
+        boundaries = np.fromiter(
+            (
+                (state.clock_remainder + i * state.clock_hz) // divisor
+                for i in range(1, frames + 1)
+            ),
+            count=frames,
             dtype=np.int64,
-        ).T
-        if native:
-            output[0] = held
-        tick = 0
-        for frame in range(frames):
-            ticks, remainder = divmod(remainder + state.clock_hz, divisor)
-            for _ in range(ticks):
-                tick += 1
-                for _ in range(2):
-                    noise = (noise << 1) & (2**32 - 1)
-                    noise |= ((noise >> 17) ^ (noise >> 14) ^ 1) & 1
-                counter = (counter + increment) & (2**32 - 1)
-                secondary = (secondary + secondary_increment) & (2**32 - 1)
-                index = (counter >> 22) & 255
-                noise_value = (noise >> 17) & 255
-                table[(index + 1) & 255] = noise_value
-                table[(((secondary >> 22) & 255) + 1) & 255] = noise_value
-                for lfo in range(count):
-                    index = ((secondary if lfo else counter) >> 22) & 255
-                    match waveforms[lfo]:
-                        case 0:
-                            am, pm = index ^ 255, index
-                        case 1:
-                            am = 0 if index & 128 else 255
-                            pm = am ^ 128
-                        case 2:
-                            am = (
-                                (index << 1) if index & 128 else ((index ^ 255) << 1)
-                            ) & 255
-                            pm = am if index & 64 else (am ^ 255)
-                        case _:
-                            am = pm = table[index]
-                    pitch[lfo] = pm if pm < 128 else pm - 256
-                    amplitude[lfo] = am
-                    duration = durations[lfo]
-                    progress[lfo] = (
-                        min(duration, max(0, 96 * (elapsed[lfo] + frame) - duration))
-                        if duration
-                        else 1
-                    )
-                    held[lfo, :3] = pitch[lfo], amplitude[lfo], progress[lfo]
-                if native:
-                    output[tick] = held
-            if native:
-                ends[frame] = tick
-            else:
-                output[frame] = held
+        )
+        _, remainder = divmod(state.clock_remainder + frames * state.clock_hz, divisor)
+        primary_duration = _TX_DELAY_TICKS[state.delay] * state.sample_rate
+        secondary_duration = _TX_DELAY_TICKS[state.secondary_delay] * state.sample_rate
+        secondary = state.secondary_rate is not None
+        output, counters, held, noise, table = render_tx81z_lfo(
+            boundaries,
+            [
+                (
+                    state.rate,
+                    state.waveform,
+                    state.counter,
+                    min(state.delay_elapsed, primary_duration),
+                    primary_duration,
+                    [state.wave_pitch, state.wave_amplitude, state.delay_progress],
+                ),
+                (
+                    state.secondary_rate or 0,
+                    state.secondary_waveform,
+                    state.secondary_counter,
+                    min(state.secondary_delay_elapsed, secondary_duration),
+                    secondary_duration,
+                    [
+                        state.secondary_wave_pitch,
+                        state.secondary_wave_amplitude,
+                        state.secondary_delay_progress,
+                    ],
+                ),
+            ],
+            secondary,
+            state.noise_lfsr,
+            state.noise_table,
+            native,
+        )
         self.state = state.model_copy(
             update={
                 "frame": state.frame + frames,
                 "delay_elapsed": state.delay_elapsed + frames,
-                "counter": counter,
-                "secondary_counter": secondary,
+                "counter": counters[0],
+                "secondary_counter": counters[1],
                 "clock_remainder": remainder,
                 "noise_lfsr": noise,
-                "noise_table": table,
-                "wave_pitch": pitch[0],
-                "wave_amplitude": amplitude[0],
-                "delay_progress": progress[0],
-                "secondary_wave_pitch": pitch[1],
-                "secondary_wave_amplitude": amplitude[1],
-                "secondary_delay_progress": progress[1],
-                "secondary_delay_elapsed": elapsed[1] + frames if count == 2 else 0,
+                "noise_table": list(table),
+                "wave_pitch": held[0][0],
+                "wave_amplitude": held[0][1],
+                "delay_progress": held[0][2],
+                "secondary_wave_pitch": held[1][0],
+                "secondary_wave_amplitude": held[1][1],
+                "secondary_delay_progress": held[1][2],
+                "secondary_delay_elapsed": state.secondary_delay_elapsed + frames
+                if secondary
+                else 0,
             }
         )
-        return ends, output[:, 0] if count == 1 else output
+        ends = boundaries if native else np.empty(0, dtype=np.int64)
+        return ends, output if secondary else output[:, 0]
 
 
 # Measured completion times in 1/48 second, with reported uncertainty of one tick.

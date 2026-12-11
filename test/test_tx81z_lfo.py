@@ -36,7 +36,7 @@ def test_tx81z_dual_lfos_match_pinned_shared_noise_and_snapshot(
     saved = TX81ZLFOSnapshot.model_validate_json(context.snapshot().model_dump_json())
     restored = TX81ZLFOContext(primary, secondary=secondary)
     restored.restore(saved)
-    actual = np.concatenate([rows, restored.advance(30997)])
+    actual = np.concatenate([rows, restored.advance(137), restored.advance(30860)])
     with np.load(Path(__file__).with_name("data") / "tx81z-dual-lfo.npz") as reference:
         expected = reference[f"wave{first}{second}"]
     scaled = ((actual[:, :, :2] * 127) >> 7).reshape(48000, 4)
@@ -77,7 +77,8 @@ def test_shared_tick_rows_match_native_capture_across_host_partitions(
         tmp_path / "native-lfo-ticks.wav", scaled.astype(float), expected.astype(float)
     )
     host = TX81ZLFOContext(primary, rate, secondary=secondary)
-    np.testing.assert_array_equal(host.advance(rate), all_rows[all_ends])
+    host_rows = np.concatenate([host.advance(228), host.advance(rate - 228)])
+    np.testing.assert_array_equal(host_rows, all_rows[all_ends])
     assert host.snapshot() == replay.snapshot()
 
 
@@ -103,6 +104,19 @@ def test_tx81z_dual_lfos_reset_delays_and_only_synced_phases(sync: bool) -> None
     assert after.delay_progress == after.secondary_delay_progress == 0
     assert after.noise_table == before.noise_table
     assert after.noise_lfsr == before.noise_lfsr
+    context.restore(
+        after.model_copy(
+            update={
+                "delay_elapsed": 1 << 84,
+                "secondary_delay_elapsed": 1 << 85,
+            }
+        )
+    )
+    _, ticks = context.advance_ticks(17)
+    np.testing.assert_array_equal(ticks[0, :, 2], 0)
+    np.testing.assert_array_equal(ticks[1:, :, 2], ticks[1:, :, 3])
+    assert context.snapshot().delay_elapsed == (1 << 84) + 17
+    assert context.snapshot().secondary_delay_elapsed == (1 << 85) + 17
 
 
 def test_tx81z_dual_lfo_rejects_foreign_secondary_before_restore() -> None:
@@ -138,7 +152,9 @@ def test_tx81z_lfo_matches_pinned_ymfm_rows_and_restores_noise(
     saved_json = saved.model_dump_json()
     restored = TX81ZLFOContext(voice)
     restored.restore(saved)
-    actual = np.concatenate([first, restored.advance(30997)])
+    assert restored.advance(0).shape == (0, 4)
+    assert restored.snapshot() == saved
+    actual = np.concatenate([first, restored.advance(1), restored.advance(30996)])
     scaled = (actual[:, :2] * 127) >> 7
     check_audio(tmp_path / "tx81z-ymfm-lfo.wav", scaled.astype(float), expected)
     assert saved.model_dump_json() == saved_json

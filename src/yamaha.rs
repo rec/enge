@@ -1,13 +1,186 @@
+// The OPZ LFO arithmetic below is adapted from ymfm under this license:
+// BSD 3-Clause License
+//
+// Copyright (c) 2021, Aaron Giles
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// 3. Neither the name of the copyright holder nor the names of its
+//    contributors may be used to endorse or promote products derived from
+//    this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+
 use crate::performance::{prepare_dx7_algorithm, prepare_tx81z_algorithm};
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 type RenderedOperators<'py> = (Bound<'py, PyArray2<f64>>, [i64; 2]);
 type RenderedDx7<'py> = (Bound<'py, PyArray2<f64>>, [i64; 6], [i64; 2]);
 type EnvelopeParameters = ([u8; 4], u16, u8);
 type EnvelopeState = (u16, u8);
 type RenderedEnvelopes<'py> = (Bound<'py, PyArray2<i64>>, [EnvelopeState; 4]);
+type LfoChannelInput = (u8, u8, u32, i64, i64, [i64; 3]);
+type RenderedLfo<'py> = (
+    Bound<'py, PyArray3<i64>>,
+    [u32; 2],
+    [[i64; 3]; 2],
+    u32,
+    Bound<'py, PyBytes>,
+);
+
+struct LfoChannel {
+    increment: u32,
+    waveform: u8,
+    counter: u32,
+    delay_elapsed: i64,
+    delay_duration: i64,
+    held: [i64; 3],
+}
+
+impl LfoChannel {
+    fn new(
+        (rate, waveform, counter, delay_elapsed, delay_duration, held): LfoChannelInput,
+    ) -> Self {
+        Self {
+            increment: (16 | u32::from(rate & 15)) << (rate >> 4),
+            waveform,
+            counter,
+            delay_elapsed,
+            delay_duration,
+            held,
+        }
+    }
+
+    fn index(&self) -> u8 {
+        ((self.counter >> 22) & 255) as u8
+    }
+
+    fn observe(&mut self, frame: usize, table: &[u8; 256]) {
+        let index = self.index();
+        let (am, pm) = match self.waveform {
+            0 => (index ^ 255, index),
+            1 => {
+                let am = if index & 128 == 0 { 255 } else { 0 };
+                (am, am ^ 128)
+            }
+            2 => {
+                let am = if index & 128 != 0 { index } else { index ^ 255 } << 1;
+                let pm = if index & 64 != 0 { am } else { am ^ 255 };
+                (am, pm)
+            }
+            _ => (table[usize::from(index)], table[usize::from(index)]),
+        };
+        let duration = i128::from(self.delay_duration);
+        let age = i128::from(self.delay_elapsed) + frame as i128;
+        let progress = if duration == 0 {
+            1
+        } else {
+            (96 * age - duration).clamp(0, duration) as i64
+        };
+        self.held = [i64::from(pm as i8), i64::from(am), progress];
+    }
+}
+
+#[pyfunction]
+pub(crate) fn render_tx81z_lfo<'py>(
+    py: Python<'py>,
+    boundaries: PyReadonlyArray1<'py, i64>,
+    input: [LfoChannelInput; 2],
+    secondary: bool,
+    mut noise: u32,
+    mut table: [u8; 256],
+    native: bool,
+) -> PyResult<RenderedLfo<'py>> {
+    let boundaries = boundaries.as_array();
+    let frames = boundaries.len();
+    let count = if secondary { 2 } else { 1 };
+    let length = if native {
+        usize::try_from(boundaries.last().copied().unwrap_or(0))
+            .map_err(|_| PyValueError::new_err("Invalid TX81Z LFO tick count"))?
+            .checked_add(1)
+            .ok_or_else(|| PyValueError::new_err("Invalid TX81Z LFO tick count"))?
+    } else {
+        frames
+    };
+    let capacity = length
+        .checked_mul(count * 4)
+        .ok_or_else(|| PyValueError::new_err("Invalid TX81Z LFO row count"))?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| PyValueError::new_err("Invalid TX81Z LFO row count"))?;
+    let mut channels = input.map(LfoChannel::new);
+    if channels.iter().any(|c| c.delay_duration < 0) {
+        return Err(PyValueError::new_err("Invalid TX81Z LFO delay duration"));
+    }
+    let emit = |output: &mut Vec<i64>, channels: &[LfoChannel; 2]| {
+        for channel in &channels[..count] {
+            output.extend(channel.held);
+            output.push(channel.delay_duration.max(1));
+        }
+    };
+    if native {
+        emit(&mut output, &channels);
+    }
+    let mut previous = 0;
+    for (frame, &boundary) in boundaries.iter().enumerate() {
+        if boundary < previous || (native && boundary > (length - 1) as i64) {
+            return Err(PyValueError::new_err(
+                "TX81Z LFO boundaries must be ordered",
+            ));
+        }
+        for _ in previous..boundary {
+            for _ in 0..2 {
+                noise <<= 1;
+                noise |= ((noise >> 17) ^ (noise >> 14) ^ 1) & 1;
+            }
+            // Both chip counters write into the shared table before either reads it.
+            for channel in &mut channels {
+                channel.counter = channel.counter.wrapping_add(channel.increment);
+                table[usize::from(channel.index().wrapping_add(1))] = (noise >> 17) as u8;
+            }
+            for channel in &mut channels[..count] {
+                channel.observe(frame, &table);
+            }
+            if native {
+                emit(&mut output, &channels);
+            }
+        }
+        if !native {
+            emit(&mut output, &channels);
+        }
+        previous = boundary;
+    }
+    let output = numpy::ndarray::Array3::from_shape_vec((length, count, 4), output)
+        .map_err(|_| PyValueError::new_err("Invalid TX81Z LFO block shape"))?;
+    Ok((
+        output.into_pyarray(py),
+        [channels[0].counter, channels[1].counter],
+        [channels[0].held, channels[1].held],
+        noise,
+        PyBytes::new(py, &table),
+    ))
+}
 
 #[pyfunction]
 pub(crate) fn clock_tx81z_envelope(
