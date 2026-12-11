@@ -33,15 +33,13 @@ def graph(compress: bool = False) -> audio_effects.EffectGraph:
     )
 
 
-def source_audio() -> np.ndarray:
+def source_audio(input_end: int) -> np.ndarray:
     frames = np.arange(48000)
     time = frames / 48000
     low = 0.1 * np.sin(2 * np.pi * 70 * time)
-    high = (
-        0.4 * np.sin(2 * np.pi * 7000 * time) * ((frames >= 12003) & (frames < 30007))
-    )
+    high = 0.4 * np.sin(2 * np.pi * 7000 * time) * ((frames >= 2403) & (frames < 5407))
     source = np.column_stack([low + high, low * 0.5 + high * 0.1])
-    source[36003:] = 0
+    source[input_end:] = 0
     return source
 
 
@@ -49,7 +47,8 @@ def source_audio() -> np.ndarray:
 def test_multiband_matches_independent_transfers_and_linked_compression_across_replay(
     tmp_path: Path, compress: bool
 ) -> None:
-    source = source_audio()
+    input_end, split = 9603, 4801
+    source = source_audio(input_end)
     low, mid, high = bands(source)
     expected = (
         low + mid + (compressed(high, -24, 4, 6, 0.001, 0.05) if compress else high)
@@ -57,7 +56,7 @@ def test_multiband_matches_independent_transfers_and_linked_compression_across_r
     prepared = effects.prepare(graph(compress), 48000)
     assert prepared.latency_frames == 0 and prepared.channels == ["left", "right"]
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
@@ -65,31 +64,37 @@ def test_multiband_matches_independent_transfers_and_linked_compression_across_r
     ]
     for origin, target in pairs:
         first = effects.OfflineEffects(prepared, origin)
-        head = first.advance({"main": source[:23928]}, [], 0, 23928)
+        head = first.advance({"main": source[:split]}, [], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
         )
         second = effects.OfflineEffects(prepared, target)
         second.restore(saved)
-        tail = second.advance({"main": source[23928:]}, actions, 23928, 48000)
+        tail = second.advance({"main": source[split:]}, actions, split, 48000)
         assert second.drained
         actual = np.vstack([head, tail])
-        assert np.any(actual[36003:37000])
+        assert np.any(actual[input_end : input_end + 997])
         check_audio(tmp_path / f"{origin}-{target}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_multiband_neutral_impulse_has_allpass_magnitude(tmp_path: Path) -> None:
     source = np.zeros((48000, 2))
     source[0] = [1, -0.5]
     expected = np.sum(bands(source), axis=0)
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=7200, ordinal=0)
+    ]
     for backend in BACKENDS:
         actual = effects.process_audio(
             effects.prepare(graph(), 48000),
             {"main": source},
+            actions,
             backend=backend,
             block_frames=137,
         )
@@ -114,6 +119,7 @@ def test_multiband_scoped_modulation_and_ramps_keep_crossover_state(
     raw = graph(True).model_dump()
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
+    raw["envelfos"]["motion"]["rate"] = "10"
     target = {"name": "bands", "parameter": "high-threshold_db"}
     raw["modulation"]["parameters"][0].update(
         target=target, unit="db", minimum=-48, maximum=-6, default=-24
@@ -124,46 +130,50 @@ def test_multiband_scoped_modulation_and_ramps_keep_crossover_state(
         points=[{"input": -1, "amount": -6}, {"input": 1, "amount": 6}],
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = source_audio()
+    input_end = 9603
+    source = source_audio(input_end)
     frames = np.arange(48000)
     threshold = (
         -24
-        - 6 * np.clip((frames - 15003) / 6000, 0, 1)
-        + 6 * np.where((frames // 12000) % 2 == 0, 1, -1)
+        - 6 * np.clip((frames - 3003) / 1200, 0, 1)
+        + 6 * np.where((frames // 2400) % 2 == 0, 1, -1)
     )
     low, mid, high = bands(source)
     expected = low + mid + compressed(high, threshold, 4, 6, 0.001, 0.05)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=15003,
+            tick=3003,
             ordinal=0,
             processor="bands",
             parameter="high-threshold_db",
             value=-30,
-            duration_frames=6000,
+            duration_frames=1200,
         ),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     for backend in BACKENDS:
         actual = effects.process_audio(
             prepared, {"main": source}, actions, backend, 137
         )
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=3503
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_multiband_mono_stop_and_malformed_snapshot(tmp_path: Path) -> None:
     raw = graph().model_dump()
     raw["inputs"][0]["channels"] = ["mono"]
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = source_audio()[:, :1]
+    stop = 4807
+    source = source_audio(stop)[:, :1]
     expected = np.sum(bands(source), axis=0)
-    expected[24007:] = 0
+    expected[stop:] = 0
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.StopAction(tick=24007, ordinal=0)
+        audio_effects.StopAction(tick=stop, ordinal=0)
     ]
     for backend in BACKENDS:
         renderer = effects.OfflineEffects(prepared, backend)
@@ -176,10 +186,12 @@ def test_multiband_mono_stop_and_malformed_snapshot(tmp_path: Path) -> None:
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         assert renderer.drained
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=3801
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_failed_multiband_callback_silences_latches_and_restores(
