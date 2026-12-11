@@ -186,14 +186,14 @@ def test_dynamic_eq_mono_instantaneous_cap_stop_and_snapshot_validation(
         attack_seconds=0, release_seconds=0, knee_db=0, maximum_cut_db=6
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = source_audio()[:, :1]
-    expected = bell_audio(
-        source, static_band(source), knee=0, attack=0, release=0, maximum=6
+    source = source_audio(burst_start=1203, burst_end=4507, input_end=6003)[:, :1]
+    stop = audio_effects.StopAction(tick=4807, ordinal=0)
+    prefix = source[: stop.tick]
+    expected = np.zeros_like(source)
+    expected[: stop.tick] = bell_audio(
+        prefix, static_band(prefix), knee=0, attack=0, release=0, maximum=6
     )
-    expected[24007:] = 0
-    actions: list[audio_effects.EffectAction] = [
-        audio_effects.StopAction(tick=24007, ordinal=0)
-    ]
+    actions: list[audio_effects.EffectAction] = [stop]
     for backend in BACKENDS:
         renderer = effects.OfflineEffects(prepared, backend)
         original = renderer.snapshot()
@@ -208,10 +208,26 @@ def test_dynamic_eq_mono_instantaneous_cap_stop_and_snapshot_validation(
         assert renderer.snapshot() == original
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=2301
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)
+
+
+@pytest.fixture(scope="module")
+def dynamic_eq_recovery_audio() -> tuple[
+    np.ndarray, np.ndarray, audio_effects.StopAction
+]:
+    source = source_audio(burst_start=1203, burst_end=4507, input_end=6003)
+    stop = audio_effects.StopAction(tick=5403, ordinal=0)
+    prefix = source[: stop.tick]
+    expected = np.zeros_like(source)
+    expected[: stop.tick] = bell_audio(prefix, static_band(prefix))
+    source.setflags(write=False)
+    expected.setflags(write=False)
+    return source, expected, stop
 
 
 @pytest.mark.parametrize(
@@ -219,7 +235,11 @@ def test_dynamic_eq_mono_instantaneous_cap_stop_and_snapshot_validation(
     [(4, 0, "filter"), (5, 0.5, "compressor"), (9, -1, "compressor")],
 )
 def test_failed_dynamic_eq_callbacks_silence_latch_and_restore(
-    tmp_path: Path, parameter: int, value: float, message: str
+    tmp_path: Path,
+    parameter: int,
+    value: float,
+    message: str,
+    dynamic_eq_recovery_audio: tuple[np.ndarray, np.ndarray, audio_effects.StopAction],
 ) -> None:
     prepared = effects.prepare(graph(), 48000)
     runtime = _native.LiveRuntime.empty(48000, 2, 48000, 64)
@@ -228,19 +248,19 @@ def test_failed_dynamic_eq_callbacks_silence_latch_and_restore(
     )
     saved = runtime.snapshot()
     runtime.submit_effects(
-        np.array([[12003, 0, 0, parameter, value, 0]], dtype=np.float64)
+        np.array([[1203, 0, 0, parameter, value, 0]], dtype=np.float64)
     )
-    source = source_audio()
+    source, expected, stop = dynamic_eq_recovery_audio
     actual = np.ones_like(source)
     with pytest.raises(ValueError, match=message):
         runtime.process_into(actual, [source])
     assert runtime.failed()
     check_audio(tmp_path / "failed.wav", actual, np.zeros_like(source))
     runtime.restore(saved)
+    runtime.submit_effects(effects.native_live_actions(prepared, [stop], 0, 48000))
     runtime.process_into(actual, [source])
-    check_audio(
-        tmp_path / "restored.wav", actual, bell_audio(source, static_band(source))
-    )
+    assert runtime.effects_drained
+    check_audio(tmp_path / "restored.wav", actual, expected)
 
 
 def test_multiple_dynamic_eq_nodes_keep_independent_band_and_reduction_state(

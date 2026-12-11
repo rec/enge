@@ -90,7 +90,8 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
 ) -> None:
     taps = profile_taps(profile, stereo)
     graph = profile_graph(profile, stereo, taps)
-    frames = np.arange(48000)
+    delay_at, gain_at, input_end = 1801, 2403, 3603
+    frames = np.arange(input_end)
     source = np.column_stack(
         [
             0.1 * np.sin(2 * np.pi * f * frames / 48000)
@@ -98,27 +99,31 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
             for f in ([220, 330] if stereo else [220])
         ]
     )
-    source[6000:] = 0
+    source = np.pad(source, ((0, 48000 - input_end), (0, 0)))
     expected = (
         source.copy() if stereo else np.repeat(source / np.sqrt(2), 2, axis=1)
     ) * 10 ** ((0 if profile == "doubling" else -3) / 20)
     for index, tap in enumerate(taps):
         delay = tap.delay
+        # A delayed read cannot reach the source after this frame.
+        wet_frames = np.arange(
+            input_end + int(np.ceil(48000 * delay.maximum_delay_seconds))
+        )
         base = delay.base_delay_seconds + (
-            0.001 * np.clip((frames - 3600) / 240, 0, 1) if index == 0 else 0
+            0.001 * np.clip((wet_frames - delay_at) / 240, 0, 1) if index == 0 else 0
         )
         wet = np.column_stack(
             [
                 np.interp(
-                    frames
+                    wet_frames
                     - 48000
                     * (
                         base
                         + delay.depth_seconds
-                        * np.sin(2 * np.pi * (delay.rate_hz * frames / 48000 + p))
+                        * np.sin(2 * np.pi * (delay.rate_hz * wet_frames / 48000 + p))
                     ),
-                    np.arange(-1, 48000),
-                    np.concatenate([[0], source[:, c]]),
+                    np.arange(-1, input_end + 1),
+                    np.concatenate([[0], source[: input_end + 1, c]]),
                     left=0,
                     right=0,
                 )
@@ -131,14 +136,16 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
             else [np.cos((tap.pan + 1) * np.pi / 4), np.sin((tap.pan + 1) * np.pi / 4)]
         )
         gain = tap.gain_db + (
-            (-15 - tap.gain_db) * np.clip((frames - 4800) / 200, 0, 1)
+            (-15 - tap.gain_db) * np.clip((wet_frames - gain_at) / 200, 0, 1)
             if index == 0
             else 0
         )
-        expected += wet * placement * np.asarray(10 ** (gain / 20)).reshape(-1, 1)
+        expected[: len(wet_frames)] += (
+            wet * placement * np.asarray(10 ** (gain / 20)).reshape(-1, 1)
+        )
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=3600,
+            tick=delay_at,
             ordinal=0,
             processor=f"{profile}-tap-one",
             parameter="base_delay_seconds",
@@ -146,16 +153,16 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
             duration_frames=240,
         ),
         audio_effects.ParameterAction(
-            tick=4800,
+            tick=gain_at,
             ordinal=0,
             processor=profile,
             parameter="tap-one-gain_db",
             value=-15,
             duration_frames=200,
         ),
-        audio_effects.InputEndAction(tick=6000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True, split=4813)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=gain_at + 13)
 
 
 def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
