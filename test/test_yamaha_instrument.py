@@ -320,15 +320,25 @@ def test_minimum_hold_and_retimed_fade_survive_snapshot(
         Trigger(tick=0, ordinal=0, part="main", trigger_id="note", key=69),
         Release(tick=100, ordinal=0, part="main", trigger_id="note"),
     ]
+    stop = VoiceRetirement(
+        tick=2000,
+        ordinal=0,
+        voice_id="voice-0",
+        cause=RetirementCause.transport_stop,
+        action="stop",
+    )
     actions = synth_trace.prepare(document.body, events, seed=0).actions
+    actions.append(stop)
     definition = yamaha_instrument.prepare(document)
     baseline = yamaha_instrument.OfflineYamaha(definition).advance(actions, 0, 48000)
     delayed = synth_trace.prepare(
         document.body, [events[0], events[1].model_copy(update={"tick": 480})], seed=0
     ).actions
+    delayed.append(stop)
     expected = yamaha_instrument.OfflineYamaha(definition).advance(delayed, 0, 48000)
     check_audio(tmp_path / "minimum-hold.wav", baseline, expected)
     for tick in (1000, 1240):
+        fade_frames = 480.5
         actions.append(
             VoiceRetirement(
                 tick=tick,
@@ -336,24 +346,28 @@ def test_minimum_hold_and_retimed_fade_survive_snapshot(
                 voice_id="voice-0",
                 cause=RetirementCause.transport_stop,
                 action="fade",
-                fade_seconds=0.01,
+                fade_seconds=fade_frames / 48000,
             )
         )
     gains = np.ones(48000)
-    gains[1000:1240] = 1 - np.arange(240) / 480
-    gains[1240:1720] = 0.5 * (1 - np.arange(480) / 480)
-    gains[1720:] = 0
+    actions.sort(key=lambda a: (a.tick, a.ordinal))
+    gains[1000:1240] = 1 - np.arange(240) / fade_frames
+    gains[1240:1721] = (1 - 240 / fade_frames) * (1 - np.arange(481) / fade_frames)
+    gains[1721:] = 0
     renderer = yamaha_instrument.OfflineYamaha(definition)
-    head = renderer.advance([a for a in actions if a.tick < 1200], 0, 1200)
-    renderer.restore(
-        yamaha_instrument.YamahaSnapshot.model_validate_json(
-            renderer.snapshot().model_dump_json()
+    chunks = []
+    for start, end in [(0, 313), (313, 1200), (1200, 48000)]:
+        chunks.append(
+            renderer.advance([a for a in actions if start <= a.tick < end], start, end)
         )
-    )
-    tail = renderer.advance([a for a in actions if a.tick >= 1200], 1200, 48000)
+        renderer.restore(
+            yamaha_instrument.YamahaSnapshot.model_validate_json(
+                renderer.snapshot().model_dump_json()
+            )
+        )
     check_audio(
         tmp_path / "retimed-fade.wav",
-        np.concatenate([head, tail]),
+        np.concatenate(chunks),
         baseline * gains[:, None],
     )
     assert renderer.snapshot().voices == []

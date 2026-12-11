@@ -615,13 +615,12 @@ class OfflineYamaha:
                 )
             if isinstance(voice.renderer, yamaha.WT11Renderer):
                 assignments |= voice.renderer.has_aftertouch_assignments
-            for i in range(frames):
-                at = start + i
-                if (
-                    voice.fade_at is not None
-                    and at - voice.fade_at >= voice.fade_frames
-                ):
-                    break
+            limit = frames
+            if voice.fade_at is not None:
+                limit = min(limit, voice.fade_at + ceil(voice.fade_frames) - start)
+            control_blocks = []
+            while count < limit:
+                at = start + count
                 if (
                     not voice.released
                     and voice.release_at is not None
@@ -631,6 +630,11 @@ class OfflineYamaha:
                     voice.released = True
                 if _complete(voice):
                     break
+                # Only a released voice can finish inside a block.
+                length = 1 if voice.released else limit - count
+                if not voice.released and voice.release_at is not None:
+                    length = min(length, voice.release_at - at)
+                end = count + length
                 tuning = None
                 bend = None
                 controllers = None
@@ -639,7 +643,8 @@ class OfflineYamaha:
                 portamento_enabled = None
                 aftertouch = None
                 if dynamic_tuning or pitch_bend or assignments or portamento_switch:
-                    values = self.controls.values(template, voice.sources, at, 1)
+                    values = self.controls.values(template, voice.sources, at, length)
+                    control_blocks.append(values)
                     if portamento_switch:
                         portamento_enabled = values[("yamaha", "portamento")]
                     if dynamic_tuning:
@@ -659,9 +664,9 @@ class OfflineYamaha:
                             tuning = cents if tuning is None else tuning + cents
                     if assignments:
                         controllers = (
-                            _dx7_controller_row(template.performance, values)
+                            _dx7_controller_rows(template.performance, values, length)
                             if isinstance(template, YamahaDX7Voice)
-                            else _tx81z_controller_row(depths, values)
+                            else _tx81z_controller_rows(depths, values, length)
                         )
                         if isinstance(template, (YamahaTX81ZVoice, YamahaWT11Voice)):
                             breath = values.get(("yamaha", "breath"))
@@ -669,19 +674,23 @@ class OfflineYamaha:
                         if isinstance(template, YamahaWT11Voice):
                             aftertouch = values.get(("yamaha", "aftertouch"))
                 if isinstance(voice.renderer, yamaha.DX7Renderer):
-                    audio[i] = voice.renderer.render(
-                        1, rows[voice.template][i : i + 1], tuning, bend, controllers
-                    )[0]
+                    audio[count:end] = voice.renderer.render(
+                        length,
+                        rows[voice.template][count:end],
+                        tuning,
+                        bend,
+                        controllers,
+                    )
                 else:
                     ends = tick_ends[voice.template]
-                    begin = int(ends[i - 1]) if i else 0
-                    end = int(ends[i])
+                    begin_tick = int(ends[count - 1]) if count else 0
+                    end_tick = int(ends[end - 1])
                     modulation = (
-                        ends[i : i + 1] - begin,
-                        rows[voice.template][begin : end + 1],
+                        ends[count:end] - begin_tick,
+                        rows[voice.template][begin_tick : end_tick + 1],
                     )
-                    audio[i] = voice.renderer.render(
-                        1,
+                    audio[count:end] = voice.renderer.render(
+                        length,
                         modulation,
                         tuning,
                         controllers,
@@ -689,12 +698,20 @@ class OfflineYamaha:
                         foot,
                         portamento_enabled,
                         aftertouch=aftertouch,
-                    )[0]
-                count += 1
+                    )
+                count = end
             gain = 10 ** (template.processing.volume_db / 20)
             if template.processing.invert_polarity:
                 gain = -gain
-            values = self.controls.values(template, voice.sources, start, count)
+            if len(control_blocks) == 1:
+                values = control_blocks[0]
+            elif control_blocks:
+                values = {
+                    k: np.concatenate([b[k] for b in control_blocks])
+                    for k in control_blocks[0]
+                }
+            else:
+                values = self.controls.values(template, voice.sources, start, count)
             _, amplitudes, parameters = synth.processing_parameters(
                 template, values, self.definition.sample_rate, start, count
             )
@@ -857,11 +874,11 @@ def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> Prepare
     return PreparedYamaha(sample_rate=rate, channels=channels, score=score)
 
 
-def _dx7_controller_row(
-    performance: DX7Performance, values: dict[tuple[str, str], np.ndarray]
+def _dx7_controller_rows(
+    performance: DX7Performance, values: dict[tuple[str, str], np.ndarray], frames: int
 ) -> np.ndarray:
     """Dexed's quantized range scaling and strongest assigned contribution."""
-    row = np.zeros((1, 3))
+    rows = np.zeros((frames, 3))
     eg_assigned = False
     for name, assignment in (
         ("modulation_wheel", performance.modulation_wheel),
@@ -869,31 +886,33 @@ def _dx7_controller_row(
         ("foot", performance.foot),
     ):
         position = values.get(("yamaha", name))
-        cc = 0 if position is None else int(127 * position[0])
-        amount = int(cc * (0.01 * assignment.range))
+        cc = 0 if position is None else np.trunc(127 * position)
+        amount = np.trunc(cc * (0.01 * assignment.range))
         for i, enabled in enumerate(
             (assignment.pitch, assignment.amplitude, assignment.eg_bias)
         ):
             if enabled:
-                row[0, i] = max(row[0, i], amount)
+                np.maximum(rows[:, i], amount, out=rows[:, i])
         eg_assigned |= assignment.eg_bias
-    row[0, :2] /= 128
-    row[0, 2] = (127 - row[0, 2]) / 128 if eg_assigned else 0
-    return row
+    rows[:, :2] /= 128
+    if eg_assigned:
+        rows[:, 2] = (127 - rows[:, 2]) / 128
+    return rows
 
 
-def _tx81z_controller_row(
+def _tx81z_controller_rows(
     depths: tuple[tuple[str, int, int], ...],
     values: dict[tuple[str, str], np.ndarray],
+    frames: int,
 ) -> np.ndarray:
     """Sum firmware byte-depth contributions before patch addition/conversion."""
-    row = np.zeros((1, 2), dtype=np.int64)
+    rows = np.zeros((frames, 2), dtype=np.int64)
     for name, pitch, amplitude in depths:
         if (position := values.get(("yamaha", name))) is not None:
-            cc = floor(position[0] * 127)
-            row[0, 0] += ((pitch * 165 >> 6) * cc * 2) >> 8
-            row[0, 1] += ((amplitude * 165 >> 6) * cc * 2) >> 8
-    return np.minimum(row, 255)
+            cc = np.floor(position * 127).astype(np.int64)
+            rows[:, 0] += ((pitch * 165 >> 6) * cc * 2) >> 8
+            rows[:, 1] += ((amplitude * 165 >> 6) * cc * 2) >> 8
+    return np.minimum(rows, 255)
 
 
 def _note(
