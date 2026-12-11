@@ -584,7 +584,11 @@ class SamplePitchMapping:
 class SampleCrossfades:
     def __init__(self, documents: list[str]) -> None: ...
     def onset_gain(
-        self, key: int | None, velocity: float, volume_db: tuple[float, float, float]
+        self,
+        key: int | None,
+        velocity: float,
+        volume_db: tuple[float, float, float],
+        apply_note_fades: bool,
     ) -> float: ...
     def control_routes(
         self, declarations: str, sample_rate: int

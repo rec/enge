@@ -361,9 +361,20 @@ impl SampleCrossfades {
         Ok(Self { latched, controls })
     }
 
-    #[pyo3(signature = (key, velocity, volume_db))]
-    fn onset_gain(&self, key: Option<i64>, velocity: f64, volume_db: [f64; 3]) -> PyResult<f64> {
-        onset_gain(&self.latched, key, velocity, volume_db)
+    #[pyo3(signature = (key, velocity, volume_db, apply_note_fades))]
+    fn onset_gain(
+        &self,
+        key: Option<i64>,
+        velocity: f64,
+        volume_db: [f64; 3],
+        apply_note_fades: bool,
+    ) -> PyResult<f64> {
+        let fades = if apply_note_fades {
+            self.latched.as_slice()
+        } else {
+            &[]
+        };
+        onset_gain(fades, key, velocity, volume_db)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 

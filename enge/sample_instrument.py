@@ -1305,13 +1305,14 @@ class OfflineSampler:
             settings.processing.volume_db,
             action.variation.gain_db,
         )
+        apply_note_fades = action.key is not None or slot.control_trigger is None
         if self.backend == "native":
             try:
                 ratio = self.native_mappings[slot.name].pitch_ratio(
                     action.pitch_hz, 0, action.variation.pitch_cents
                 )
                 gain = self.native_crossfades[slot.name].onset_gain(
-                    action.key, action.velocity, volume_db
+                    action.key, action.velocity, volume_db, apply_note_fades
                 )
             except ValueError as error:
                 raise synth.EngineError(str(error)) from error
@@ -1328,9 +1329,8 @@ class OfflineSampler:
                 slot.mapping, action.pitch_hz, 0, action.variation.pitch_cents
             )
             instrument_db, slot_db, variation_db = volume_db
-            gain = _layer_gain(slot, action) * 10 ** (
-                (instrument_db + slot_db + variation_db) / 20
-            )
+            note_gain = _layer_gain(slot, action) if apply_note_fades else 1.0
+            gain = note_gain * 10 ** ((instrument_db + slot_db + variation_db) / 20)
         envelope = settings.envelope or common.envelope
         assert envelope is not None
         voice = {
@@ -3371,6 +3371,8 @@ def _crossfade_weight(fade: crossfade.Crossfade, values: np.ndarray) -> np.ndarr
     if fade.curve == enums.FadeCurve.equal_power:
         curved = np.sin(pi * position / 2) if inward else np.cos(pi * position / 2)
         weight = np.where((position == 0) | (position == 1), weight, curved)
+    elif fade.curve == enums.FadeCurve.square_root:
+        weight = np.sqrt(weight)
     return weight
 
 
