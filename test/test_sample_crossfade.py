@@ -73,6 +73,7 @@ def test_latched_layer_weights_preserve_silent_voices_and_sum_without_normalizin
     definition = sample_instrument.prepare(
         document, {"asset": np.tile([0.1, 0.2], (96000, 1))}
     )
+    split, second_note, active_end = 1703, 2400, 4200
     actions = trace.prepare(
         document.body,
         [
@@ -83,7 +84,7 @@ def test_latched_layer_weights_preserve_silent_voices_and_sum_without_normalizin
                     "velocity": position,
                 }
             ),
-            onset(24000, "second", pitch=440).model_copy(
+            onset(second_note, "second", pitch=440).model_copy(
                 update={
                     "controls": {},
                     "key": round((1 - position) * 100),
@@ -93,39 +94,53 @@ def test_latched_layer_weights_preserve_silent_voices_and_sum_without_normalizin
         ],
         seed=0,
     ).actions
+    started = [
+        a.voice_id for a in actions if isinstance(a, instrument_trace.VoiceStart)
+    ]
+    actions.extend(
+        instrument_trace.VoiceRetirement(
+            tick=active_end,
+            ordinal=i,
+            voice_id=voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+        for i, voice_id in enumerate(started)
+    )
     if curve == "linear" or position in (0.0, 1.0):
         incoming, outgoing = position, 1 - position
     else:
         incoming, outgoing = sin(pi * position / 2), cos(pi * position / 2)
     gain = 2 * incoming**2 + outgoing**2
-    expected = np.tile([0.1 * gain, 0.225 * gain], (48000, 1))
+    expected = np.zeros((48000, 2))
+    expected[:active_end] = [0.1 * gain, 0.225 * gain]
     later_gain = 2 * outgoing**2 + incoming**2
-    expected[24000:] += [0.1 * later_gain, 0.225 * later_gain]
-    early = [a for a in actions if a.tick < 17003]
-    later = [a for a in actions if a.tick >= 17003]
+    expected[second_note:active_end] += [0.1 * later_gain, 0.225 * later_gain]
+    early = [a for a in actions if a.tick < split]
+    later = [a for a in actions if a.tick >= split]
     for backend in ("numpy", "native"):
         renderer = sample_instrument.OfflineSampler(definition, backend)
-        first = renderer.advance(early, 0, 17003)
+        first = renderer.advance(early, 0, split)
         saved = renderer.snapshot()
         assert len(saved.voices) == 3
         restored = sample_instrument.OfflineSampler(definition, backend)
         restored.restore(saved)
-        tail = renderer.advance(later, 17003, 48000)
+        tail = renderer.advance(later, split, 48000)
         check_audio(
             tmp_path / f"layers-{backend}.wav", np.concatenate([first, tail]), expected
         )
-        np.testing.assert_array_equal(restored.advance(later, 17003, 48000), tail)
+        np.testing.assert_array_equal(restored.advance(later, split, 48000), tail)
     source = sample_instrument.PersistentSampler(definition)
-    engine = live.NativeLiveEngine({"sample": source}, 31000)
+    engine = live.NativeLiveEngine({"sample": source}, 48000)
     actual = np.empty((48000, 2))
-    engine.advance_into({"sample": early}, [], 0, 17003, actual[:17003])
+    engine.advance_into({"sample": early}, [], 0, split, actual[:split])
     saved_live = engine.snapshot()
-    engine.advance_into({"sample": later}, [], 17003, 48000, actual[17003:])
+    engine.advance_into({"sample": later}, [], split, 48000, actual[split:])
     check_audio(tmp_path / "layers-live.wav", actual, expected)
     engine.restore(saved_live)
-    replay = np.empty((30997, 2))
-    engine.advance_into({"sample": later}, [], 17003, 48000, replay)
-    np.testing.assert_array_equal(replay, actual[17003:])
+    replay = np.empty((48000 - split, 2))
+    engine.advance_into({"sample": later}, [], split, 48000, replay)
+    np.testing.assert_array_equal(replay, actual[split:])
 
 
 @pytest.mark.parametrize("curve", ["linear", "equal_power"])

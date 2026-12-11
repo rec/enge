@@ -1991,11 +1991,12 @@ def test_sampler_envelope_playback_and_release_survive_restore(
 ) -> None:
     raw = lfo_score("sampler", "voice").model_dump(mode="json")
     slot = raw["body"]["slots"][0]
+    slot["envelope"]["release"][0]["duration"] = "1/40 s"
     slot["envelfos"]["envelfo"] = {
         "kind": "envelope",
         "playback": playback,
-        "segments": [{"duration": "1/2 s", "to": 1}],
-        "release": [{"duration": "1/4 s", "to": 0}],
+        "segments": [{"duration": "1/20 s", "to": 1}],
+        "release": [{"duration": "1/40 s", "to": 0}],
     }
     slot["modulation"]["sources"][0]["minimum"] = 0
     slot["modulation"]["routes"][0]["points"][0]["input"] = 0
@@ -2003,7 +2004,7 @@ def test_sampler_envelope_playback_and_release_survive_restore(
     events = [
         onset(0, pitch=0.1).model_copy(update={"controls": {}}),
         EnvelfoChange(
-            tick=26000,
+            tick=2600,
             ordinal=0,
             name="envelfo",
             part="main",
@@ -2011,27 +2012,27 @@ def test_sampler_envelope_playback_and_release_survive_restore(
             action="shift",
             offset=1.5,
         ),
-        Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=3600, ordinal=0, part="main", trigger_id="note"),
     ]
     actions = trace.prepare(document.body, events, seed=0).actions
     definition = sample_instrument.prepare(document, {"asset": np.ones((96000, 2))})
     expected = sample_instrument.OfflineSampler(definition).advance(actions, 0, 48000)
     renderer = sample_instrument.OfflineSampler(definition)
     actual = np.empty_like(expected)
-    for start in range(0, 48000, 997):
-        end = min(48000, start + 997)
+    split = 2493
+    for start, end in pairwise((0, 997, 1994, split, 2991, 3988, 4985, 48000)):
         actual[start:end] = renderer.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
-        if end == 24925:
+        if end == split:
             snapshot = renderer.snapshot()
     check_audio(tmp_path / f"sampler-envelope-{playback}.wav", actual, expected)
     restored = sample_instrument.OfflineSampler(definition)
     restored.restore(snapshot)
     replay = restored.advance(
-        [a for a in actions if 24925 <= a.tick < 48000], 24925, 48000
+        [a for a in actions if split <= a.tick < 48000], split, 48000
     )
-    np.testing.assert_allclose(replay, actual[24925:], atol=1e-12)
+    np.testing.assert_allclose(replay, actual[split:], atol=1e-12)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "native"])

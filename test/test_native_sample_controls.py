@@ -206,14 +206,14 @@ def test_authored_sample_controls_preserve_contexts_and_inherited_routes(
     tmp_path: Path, scope: str, interpolation: str
 ) -> None:
     raw = sample_score(native_rate=24000).model_dump(mode="json")
-    dynamic = dynamic_score(scope, smoothing="4801/96000").model_dump(mode="json")[
+    dynamic = dynamic_score(scope, smoothing="1201/96000").model_dump(mode="json")[
         "body"
     ]
     common = raw["body"]["settings"]
     common["controls"] = dynamic["controls"]
     common["envelope"] = {
         "segments": [{"duration": 0, "to": 1}],
-        "release": [{"duration": "0.5 s", "to": 0}],
+        "release": [{"duration": "1/8 s", "to": 0}],
     }
     settings = dynamic["voices"][0]
     settings["modulation"]["routes"][0].update(
@@ -231,7 +231,7 @@ def test_authored_sample_controls_preserve_contexts_and_inherited_routes(
     for name in ("bindings", "modulation"):
         slot.pop(name, None)
     slot["group"] = "group"
-    slot["playback"]["start_delay_seconds"] = 0.01
+    slot["playback"]["start_delay_seconds"] = 0.0025
     document = instrument.SampleInstrumentScore.model_validate(raw)
     ramp = np.arange(96000) / 96000
     definition = sample_instrument.prepare(
@@ -241,16 +241,16 @@ def test_authored_sample_controls_preserve_contexts_and_inherited_routes(
         document.body,
         [
             change(0, 1, scope=scope),
-            onset(1000, pitch=440),
-            onset(3000, "other", "other", pitch=330),
-            change(1500, 0.1, scope=scope),
-            change(1701, 0.8, scope=scope),
-            change(4000, 0.5, control="bend", scope=scope),
-            Release(tick=6000, ordinal=0, part="main", trigger_id="note"),
-            onset(12000, pitch=220, gain=0.2),
-            change(13000, 0.4, scope=scope),
-            Release(tick=18000, ordinal=0, part="main", trigger_id="note"),
-            Release(tick=19000, ordinal=0, part="other", trigger_id="other"),
+            onset(250, pitch=440),
+            onset(750, "other", "other", pitch=330),
+            change(375, 0.1, scope=scope),
+            change(426, 0.8, scope=scope),
+            change(1000, 0.5, control="bend", scope=scope),
+            Release(tick=1500, ordinal=0, part="main", trigger_id="note"),
+            onset(3000, pitch=220, gain=0.2),
+            change(3250, 0.4, scope=scope),
+            Release(tick=4500, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=4750, ordinal=0, part="other", trigger_id="other"),
         ],
         seed=0,
     ).actions
@@ -258,37 +258,42 @@ def test_authored_sample_controls_preserve_contexts_and_inherited_routes(
     source = sample_instrument.PersistentSampler(definition, voices=3)
     engine = live.NativeLiveEngine({"sample": source}, 48000)
     actual = np.empty((48000, 2))
+    before_onset, split = 125, 3503
     engine.advance_into(
-        {"sample": [a for a in actions if a.tick < 500]}, [], 0, 500, actual[:500]
+        {"sample": [a for a in actions if a.tick < before_onset]},
+        [],
+        0,
+        before_onset,
+        actual[:before_onset],
     )
     engine.advance_into(
-        {"sample": [a for a in actions if 500 <= a.tick < 14003]},
+        {"sample": [a for a in actions if before_onset <= a.tick < split]},
         [],
-        500,
-        14003,
-        actual[500:14003],
+        before_onset,
+        split,
+        actual[before_onset:split],
     )
     saved = engine.snapshot()
     engine.advance_into(
-        {"sample": [a for a in actions if a.tick >= 14003]},
+        {"sample": [a for a in actions if a.tick >= split]},
         [],
-        14003,
+        split,
         48000,
-        actual[14003:],
+        actual[split:],
     )
     check_audio(tmp_path / "authored-native-controls.wav", actual, expected)
     engine.restore(saved)
-    replay = np.empty((33997, 2))
-    for start in range(14003, 48000, 997):
+    replay = np.empty((48000 - split, 2))
+    for start in range(split, 48000, 997):
         end = min(start + 997, 48000)
         engine.advance_into(
             {"sample": [a for a in actions if start <= a.tick < end]},
             [],
             start,
             end,
-            replay[start - 14003 : end - 14003],
+            replay[start - split : end - split],
         )
-    np.testing.assert_array_equal(replay, actual[14003:])
+    np.testing.assert_array_equal(replay, actual[split:])
     if scope != "instrument":
         limited = live.NativeLiveEngine(
             {
