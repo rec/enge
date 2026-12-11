@@ -62,6 +62,7 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
     tmp_path: Path,
 ) -> None:
     prepared = effects.prepare(mixer_graph(), 48000)
+    split = 3928
     frames = np.arange(48000)
     inputs = {
         n: np.column_stack(
@@ -74,18 +75,18 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
             ("d", 0.15, 770),
         ]
     }
-    endings = {"main": 30000, "b": 32000, "c": 36000, "d": 40000}
+    endings = {"main": 6000, "b": 6400, "c": 7200, "d": 8000}
     for name, end in endings.items():
         inputs[name][end:] = 0
     changes = [
-        (10000, "b-solo", 1),
-        (10016, "b-muted", 1),
-        (10032, "b-solo", 0),
-        (10048, "b-muted", 0),
-        (23900, "a-muted", 1),
-        (23920, "d-solo", 1),
-        (23940, "d-solo", 0),
-        (23960, "a-muted", 0),
+        (1000, "b-solo", 1),
+        (1016, "b-muted", 1),
+        (1032, "b-solo", 0),
+        (1048, "b-muted", 0),
+        (3900, "a-muted", 1),
+        (3920, "d-solo", 1),
+        (3940, "d-solo", 0),
+        (3960, "a-muted", 0),
     ]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
@@ -96,7 +97,7 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
     actions.extend(
         [
             audio_effects.ParameterAction(
-                tick=15003,
+                tick=1503,
                 ordinal=0,
                 processor="sum",
                 parameter="c-gain_db",
@@ -104,7 +105,7 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
                 duration_frames=512,
             ),
             audio_effects.ParameterAction(
-                tick=23600,
+                tick=3600,
                 ordinal=0,
                 processor="sum",
                 parameter="d-gain_db",
@@ -120,30 +121,30 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
     actions.sort(key=lambda a: (a.tick, a.ordinal))
     early = (
         1
-        - 0.5 * np.clip((frames - 10000) / 32, 0, 1)
-        + 0.5 * np.clip((frames - 10032) / 64, 0, 1)
+        - 0.5 * np.clip((frames - 1000) / 32, 0, 1)
+        + 0.5 * np.clip((frames - 1032) / 64, 0, 1)
     )
     early_b = (
         1
-        - 0.5 * np.clip((frames - 10016) / 32, 0, 1)
-        + 0.5 * np.clip((frames - 10048) / 64, 0, 1)
+        - 0.5 * np.clip((frames - 1016) / 32, 0, 1)
+        + 0.5 * np.clip((frames - 1048) / 64, 0, 1)
     )
     late_a = (
         1
-        - (60 / 64) * np.clip((frames - 23900) / 60, 0, 1)
-        + (60 / 64) * np.clip((frames - 23960) / 64, 0, 1)
+        - (60 / 64) * np.clip((frames - 3900) / 60, 0, 1)
+        + (60 / 64) * np.clip((frames - 3960) / 64, 0, 1)
     )
     late_bc = (
         1
-        - (20 / 64) * np.clip((frames - 23920) / 20, 0, 1)
-        + (20 / 64) * np.clip((frames - 23940) / 64, 0, 1)
+        - (20 / 64) * np.clip((frames - 3920) / 20, 0, 1)
+        + (20 / 64) * np.clip((frames - 3940) / 64, 0, 1)
     )
     weights = {
         "main": early + late_a - 1,
         "b": early_b + late_bc - 1,
         "c": (early + late_bc - 1)
-        * 10 ** (-12 * np.clip((frames - 15003) / 512, 0, 1) / 20),
-        "d": early * 10 ** ((-6 + 3 * np.clip((frames - 23600) / 1200, 0, 1)) / 20),
+        * 10 ** (-12 * np.clip((frames - 1503) / 512, 0, 1) / 20),
+        "d": early * 10 ** ((-6 + 3 * np.clip((frames - 3600) / 1200, 0, 1)) / 20),
     }
     expected = sum(inputs[n] * weights[n][:, None] for n in inputs)
     for origin, target in (
@@ -153,10 +154,10 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
     ):
         renderer = effects.OfflineEffects(prepared, origin)
         first = renderer.advance(
-            {n: a[:23928] for n, a in inputs.items()},
-            [a for a in actions if a.tick < 23928],
+            {n: a[:split] for n, a in inputs.items()},
+            [a for a in actions if a.tick < split],
             0,
-            23928,
+            split,
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -171,9 +172,9 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
                 restored.restore(invalid)
             assert restored.snapshot() == saved
         last = restored.advance(
-            {n: a[23928:] for n, a in inputs.items()},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {n: a[split:] for n, a in inputs.items()},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         assert restored.drained
@@ -182,10 +183,10 @@ def test_four_input_mixer_retimes_mute_solo_and_replays_pending_fades(
             np.vstack([first, last]),
             expected,
         )
-    callback, replay, drained = callback_audio(prepared, inputs, actions)
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "four-input-callback.wav", callback, expected)
-    check_audio(tmp_path / "four-input-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
 
 
 @pytest.mark.parametrize("law", ["linear", "equal_power"])
@@ -193,6 +194,7 @@ def test_crossfader_ramps_preserve_law_and_independent_input_endings(
     tmp_path: Path, law: str
 ) -> None:
     prepared = effects.prepare(crossfader_graph(law), 48000)
+    split = 3928
     frames = np.arange(48000)
     inputs = {
         "main": np.column_stack(
@@ -202,12 +204,12 @@ def test_crossfader_ramps_preserve_law_and_independent_input_endings(
             [0.3 * np.sin(2 * pi * f * frames / 48000) for f in (440, 550)]
         ),
     }
-    inputs["main"][26000:] = 0
-    inputs["b"][36000:] = 0
-    position = np.clip((frames - 10003) / 1024, 0, 1) - 0.75 * np.clip(
-        (frames - 23800) / 1024, 0, 1
+    inputs["main"][5200:] = 0
+    inputs["b"][7200:] = 0
+    position = np.clip((frames - 1003) / 1024, 0, 1) - 0.75 * np.clip(
+        (frames - 3800) / 1024, 0, 1
     )
-    position[35000:] = 1
+    position[7000:] = 1
     left, right = 1 - position, position
     if law == "equal_power":
         left, right = np.cos(pi * position / 2), np.sin(pi * position / 2)
@@ -216,7 +218,7 @@ def test_crossfader_ramps_preserve_law_and_independent_input_endings(
     expected = inputs["main"] * left[:, None] + inputs["b"] * right[:, None]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=10003,
+            tick=1003,
             ordinal=0,
             processor="sum",
             parameter="position",
@@ -224,7 +226,7 @@ def test_crossfader_ramps_preserve_law_and_independent_input_endings(
             duration_frames=1024,
         ),
         audio_effects.ParameterAction(
-            tick=23800,
+            tick=3800,
             ordinal=0,
             processor="sum",
             parameter="position",
@@ -232,35 +234,35 @@ def test_crossfader_ramps_preserve_law_and_independent_input_endings(
             duration_frames=1024,
         ),
         audio_effects.ParameterAction(
-            tick=35000, ordinal=0, processor="sum", parameter="position", value=1
+            tick=7000, ordinal=0, processor="sum", parameter="position", value=1
         ),
-        audio_effects.InputEndAction(tick=26000, ordinal=0, input="main"),
-        audio_effects.InputEndAction(tick=36000, ordinal=0, input="b"),
+        audio_effects.InputEndAction(tick=5200, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=7200, ordinal=0, input="b"),
     ]
     actions.sort(key=lambda a: (a.tick, a.ordinal))
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         first = renderer.advance(
-            {n: a[:23928] for n, a in inputs.items()},
-            [a for a in actions if a.tick < 23928],
+            {n: a[:split] for n, a in inputs.items()},
+            [a for a in actions if a.tick < split],
             0,
-            23928,
+            split,
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
         renderer.restore(saved)
         last = renderer.advance(
-            {n: a[23928:] for n, a in inputs.items()},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {n: a[split:] for n, a in inputs.items()},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         assert renderer.drained
         check_audio(
             tmp_path / f"fade-{law}-{backend}.wav", np.vstack([first, last]), expected
         )
-    callback, replay, drained = callback_audio(prepared, inputs, actions)
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / f"fade-{law}-callback.wav", callback, expected)
     check_audio(tmp_path / f"fade-{law}-replay.wav", replay, callback)
@@ -317,7 +319,7 @@ def test_mixer_gain_and_crossfade_use_the_shared_envelfo_clock(
         else ("position", 0.5, 0.5, "ratio")
     )
     raw.update(
-        envelfos={"motion": {"kind": "lfo", "shape": "square", "rate": 2}},
+        envelfos={"motion": {"kind": "lfo", "shape": "square", "rate": 20}},
         bindings=[{"kind": "envelfo", "name": "motion", "reference": "motion"}],
         modulation={
             "sources": [
@@ -362,7 +364,7 @@ def test_mixer_gain_and_crossfade_use_the_shared_envelfo_clock(
         )
         for p, i in enumerate(graph.inputs)
     }
-    positive = (frames // 12000) % 2 == 0
+    positive = (frames // 1200) % 2 == 0
     if kind == "mixer":
         expected = (
             inputs["main"]
@@ -372,13 +374,19 @@ def test_mixer_gain_and_crossfade_use_the_shared_envelfo_clock(
         )
     else:
         expected = np.where(positive[:, None], inputs["b"], inputs["main"])
+    stop: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=6000, ordinal=0)
+    ]
+    expected[6000:] = 0
     for backend in ("numpy", "native"):
-        actual = effects.OfflineEffects(prepared, backend).advance(inputs, [], 0, 48000)
+        actual = effects.OfflineEffects(prepared, backend).advance(
+            inputs, stop, 0, 48000
+        )
         check_audio(tmp_path / f"lfo-{kind}-{backend}.wav", actual, expected)
-    callback, replay, drained = callback_audio(prepared, inputs, [])
-    assert not drained
+    callback, replay, drained = callback_audio(prepared, inputs, stop, split=3593)
+    assert drained
     check_audio(tmp_path / f"lfo-{kind}-callback.wav", callback, expected)
-    check_audio(tmp_path / f"lfo-{kind}-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
 
 
 def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
@@ -398,6 +406,7 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     assert prepared.latency_frames == 48
+    split = 3928
     frames = np.arange(48000)
     inputs = {
         n: np.column_stack(
@@ -412,10 +421,10 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
     }
     delayed = {}
     for name, source in inputs.items():
-        source[30000:] = 0
+        source[6000:] = 0
         delayed[name] = np.zeros_like(source)
         delayed[name][48:] = source[:-48]
-    gain = 10 ** (-6 * np.clip((frames - 23948) / 400, 0, 1) / 20)
+    gain = 10 ** (-6 * np.clip((frames - 3948) / 400, 0, 1) / 20)
     expected = (
         delayed["main"]
         + delayed["b"] * gain[:, None]
@@ -424,7 +433,7 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
     )
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=23900,
+            tick=3900,
             ordinal=0,
             processor="sum",
             parameter="b-gain_db",
@@ -433,7 +442,7 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
         )
     ]
     actions.extend(
-        audio_effects.InputEndAction(tick=30000, ordinal=i, input=n)
+        audio_effects.InputEndAction(tick=6000, ordinal=i, input=n)
         for i, n in enumerate(inputs)
     )
     for origin, target in (
@@ -443,7 +452,7 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
     ):
         renderer = effects.OfflineEffects(prepared, origin)
         first = renderer.advance(
-            {n: a[:23928] for n, a in inputs.items()}, [actions[0]], 0, 23928
+            {n: a[:split] for n, a in inputs.items()}, [actions[0]], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -451,7 +460,7 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
         last = restored.advance(
-            {n: a[23928:] for n, a in inputs.items()}, actions[1:], 23928, 48000
+            {n: a[split:] for n, a in inputs.items()}, actions[1:], split, 48000
         )
         assert restored.drained
         check_audio(
@@ -459,10 +468,10 @@ def test_four_mixer_ports_align_latency_controls_endings_and_json_state(
             np.vstack([first, last]),
             expected,
         )
-    callback, replay, drained = callback_audio(prepared, inputs, actions)
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "aligned-callback.wav", callback, expected)
-    check_audio(tmp_path / "aligned-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
 
 
 def test_mixer_preserves_small_signals_under_multichannel_cancellation(
