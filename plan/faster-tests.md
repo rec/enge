@@ -114,6 +114,27 @@ audio detector hold (10.6 s). The full timing and results are in
 `target/faster-tests-routine-full-6w.time` and
 `target/faster-tests-routine-full-6w.xml`.
 
+## Changed-test rerun at `bf35d36`
+
+After shortening the active audio and replay windows of 46 more test groups,
+all 142 affected cases passed together with six workers and allocation
+auditing. The run took 12.83 seconds elapsed and 65.53 aggregate CPU
+seconds. Those same cases accounted for 325.97 summed testcase seconds in
+the first full routine run and 56.61 summed testcase seconds in this
+focused run. The two selections impose different loads on their workers,
+so the case times do not establish whole-suite savings. The new report is
+`target/faster-tests-late-changed-6w.xml` with its corresponding `.time` file.
+
+The subsequent restoration and decimal LFO command changes passed all six
+affected cases. In a separate serial comparison they went from 5.85 to
+2.20 seconds elapsed and from 5.80 to 2.17 CPU seconds. The changed fixtures
+still generate one-second WAVs at 48 kHz. Their reports are
+`target/faster-tests-repair-lfo-before.xml` and
+`target/faster-tests-repair-lfo-final.xml`.
+
+The updated routine selection has yet to be timed as a whole. A matched
+historical CPU measurement and complete qualification timing are pending.
+
 ## Additional work beyond the prompt
 
 None.
