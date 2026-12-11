@@ -212,7 +212,7 @@ def test_invalid_resonant_actions_silence_the_callback_and_restore(
     )
     saved = runtime.snapshot()
     runtime.submit_effects(
-        np.array([[12003, 0, 0, parameter, value, 0]], dtype=np.float64)
+        np.array([[1203, 0, 0, parameter, value, 0]], dtype=np.float64)
     )
     source = np.zeros((48000, 2))
     source[0] = [0.2, -0.1]
@@ -222,8 +222,13 @@ def test_invalid_resonant_actions_silence_the_callback_and_restore(
     assert runtime.failed()
     check_audio(tmp_path / "failed.wav", actual, np.zeros_like(source))
     runtime.restore(saved)
+    actions = [audio_effects.InputEndAction(tick=1, ordinal=0, input="main")]
+    runtime.submit_effects(effects.native_live_actions(prepared, actions, 0, 48000))
     runtime.process_into(actual, [source])
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    assert runtime.effects_drained
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     check_audio(tmp_path / "recovered.wav", actual, expected)
 
 

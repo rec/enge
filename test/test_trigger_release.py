@@ -39,6 +39,7 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
     raw["body"].setdefault("controls", {})["hold"] = {"default": 1}
     raw["body"]["sustain"] = {"control": "hold"}
     document = SynthInstrumentScore.model_validate(raw)
+    key_up, pedal_up = 300, 901
     prepare_trace = synth_trace.prepare if backend == "numpy" else synth.prepare_trace
     trace = prepare_trace(
         document.body,
@@ -46,9 +47,9 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
             Trigger(
                 tick=0, ordinal=0, part="main", trigger_id="note", key=69, pitch_hz=440
             ),
-            Release(tick=1200, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=key_up, ordinal=0, part="main", trigger_id="note"),
             ControlChange(
-                tick=3600,
+                tick=pedal_up,
                 ordinal=0,
                 part="main",
                 scope="part",
@@ -59,7 +60,7 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
         seed=0,
     )
     actions = [a for a in trace.actions if not isinstance(a, TriggerRelease)]
-    split, active_end = 2000, 9000
+    split, active_end = 501, 3600
     voice = next(a for a in actions if isinstance(a, VoiceStart))
     stop = VoiceRetirement(
         tick=active_end,
@@ -71,7 +72,7 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
     observed = sorted(
         [
             *actions,
-            TriggerRelease(tick=1200, ordinal=0, part="main", trigger_id="note"),
+            TriggerRelease(tick=key_up, ordinal=0, part="main", trigger_id="note"),
         ],
         key=lambda a: (a.tick, a.ordinal),
     )
@@ -83,8 +84,12 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
     later = [a for a in observed if a.tick >= split]
     tail = engine.advance(later, split, active_end)
     engine.restore(saved)
+    replay_split = 1291
     replay = np.concatenate(
-        [engine.advance(later, split, 4229), engine.advance([], 4229, active_end)]
+        [
+            engine.advance(later, split, replay_split),
+            engine.advance([], replay_split, active_end),
+        ]
     )
     np.testing.assert_allclose(replay, tail, rtol=1e-9, atol=1e-10)
     silence = engine.advance([stop], active_end, 48000)

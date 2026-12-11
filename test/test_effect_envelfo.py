@@ -319,12 +319,14 @@ def test_effect_envelfo_matches_automation_and_native_callback_replay(
 
 @pytest.mark.parametrize("clock", ["seconds", "beats"])
 def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
-    tmp_path: Path, clock: str
+    tmp_path: Path, clock: str, effect_motion_input: tuple[np.ndarray, np.ndarray]
 ) -> None:
     graph, _, _, _ = modulated_graph("clip")
     raw = graph.model_dump()
     raw["envelfos"] = {
-        "motion": slew_score(80, 40, 0.5, clock, rate="2" if clock == "beats" else "20")
+        "motion": slew_score(
+            320, 160, 0.5, clock, rate="2" if clock == "beats" else "80"
+        )
         .body.voices[0]
         .envelfos["gesture"]
         .model_dump()
@@ -341,11 +343,11 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
         TempoMap.model_validate(
             {
                 "points": [
-                    {"at_seconds": "0", "beat": "0", "bpm": "1200"},
+                    {"at_seconds": "0", "beat": "0", "bpm": "4800"},
                     {
-                        "at_seconds": "1/80",
+                        "at_seconds": "1/320",
                         "beat": "1/4",
-                        "bpm": "1200",
+                        "bpm": "4800",
                         "running": False,
                     },
                 ]
@@ -355,22 +357,21 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
         else None
     )
     prepared = effects.prepare(graph, 48000, tempo)
-    split, active_end = 1403, 4800
+    split, active_end = 351, 1200
     inputs = (
-        np.where(np.arange(active_end) >= 600, 1.0, -1.0)
+        np.where(np.arange(active_end) >= 150, 1.0, -1.0)
         if clock == "beats"
-        else np.tile(np.repeat([-1.0, 1.0], 1200), 2)
+        else np.tile(np.repeat([-1.0, 1.0], 300), 2)
     )
     smooth = np.empty(active_end)
     smooth[0] = 0.5
     for i in range(1, active_end):
         smooth[i] = (
-            min(inputs[i], smooth[i - 1] + 80 / 48000)
+            min(inputs[i], smooth[i - 1] + 320 / 48000)
             if inputs[i] >= smooth[i - 1]
-            else max(inputs[i], smooth[i - 1] - 40 / 48000)
+            else max(inputs[i], smooth[i - 1] - 160 / 48000)
         )
-    start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
-    source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
+    start_action, source = effect_motion_input
     drive = (2.5 + 0.5 * smooth)[:, None]
     expected = np.zeros_like(source)
     expected[:active_end] = waveshaper_audio(source[:active_end], drive)
