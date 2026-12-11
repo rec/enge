@@ -54,22 +54,25 @@ def test_early_reflections_keep_spatially_placed_taps_after_input_end(
     )
     prepared = effects.prepare(graph, 48000)
     assert prepared.latency_frames == 0
+    impulse_at = 750
     source = np.zeros((48000, 1))
-    source[23750] = 0.5
+    source[impulse_at] = 0.5
     expected = np.zeros((48000, 2))
-    expected[23750] = 0.5 / np.sqrt(2)
-    expected[23990, 0] = 0.5 * 10 ** (-6 / 20)
-    expected[24134, 1] = 0.5 * 10 ** (-9 / 20)
-    expected[24518] = 0.5 * 10 ** (-12 / 20) / np.sqrt(2)
+    expected[impulse_at] = 0.5 / np.sqrt(2)
+    expected[impulse_at + 240, 0] = 0.5 * 10 ** (-6 / 20)
+    expected[impulse_at + 384, 1] = 0.5 * 10 ** (-9 / 20)
+    expected[impulse_at + 768] = 0.5 * 10 ** (-12 / 20) / np.sqrt(2)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=23751, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=impulse_at + 1, ordinal=0, input="main")
     ]
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         assert renderer.drained
         check_audio(tmp_path / f"reflections-{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=928
+    )
     assert drained
     check_audio(tmp_path / "reflections-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
@@ -154,6 +157,8 @@ def test_doppler_composes_host_trajectory_delay_gain_and_lowpass(
 def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
     tmp_path: Path, stereo: bool
 ) -> None:
+    retime_at, ramp_at, input_end = 1900, 2000, 6000
+    split = 1928
     frames = np.arange(48000)
     source = np.column_stack(
         [
@@ -161,7 +166,7 @@ def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
             for i, f in enumerate([220, 330] if stereo else [220])
         ]
     )
-    source[36000:] = 0
+    source[input_end:] = 0
     taps = [
         audio_effects.DelayTap(
             name=n,
@@ -197,12 +202,12 @@ def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
         delayed = delayed_audio(source, tap.delay_seconds * 48000)
         gain = np.full(48000, tap.gain_db)
         if tap.name == "one":
-            progress = np.clip((frames - 23900) / 64, 0, 1)
+            progress = np.clip((frames - retime_at) / 64, 0, 1)
             delayed = (
                 delayed * (1 - progress[:, None])
                 + delayed_audio(source, 83.25) * progress[:, None]
             )
-            gain -= 9 * np.clip((frames - 24000) / 1200, 0, 1)
+            gain -= 9 * np.clip((frames - ramp_at) / 1200, 0, 1)
         if stereo:
             weights = [
                 1 - max(0, tap.pan),
@@ -215,27 +220,27 @@ def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
         expected += placed * (10 ** (gain / 20))[:, None]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=23900,
+            tick=retime_at,
             ordinal=0,
             processor="echo-tap-one",
             parameter="delay_seconds",
             value=83.25 / 48000,
         ),
         audio_effects.ParameterAction(
-            tick=24000,
+            tick=ramp_at,
             ordinal=0,
             processor="echo",
             parameter="tap-one-gain_db",
             value=-12,
             duration_frames=1200,
         ),
-        audio_effects.InputEndAction(tick=36000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     inputs = {"main": source}
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
         before = renderer.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
+            {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -243,9 +248,9 @@ def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
         after = restored.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {"main": source[split:]},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         assert restored.drained
@@ -254,7 +259,7 @@ def test_multitap_pan_gain_retime_end_and_portable_callback_replay(
             np.vstack([before, after]),
             expected,
         )
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "multitap-callback.wav", actual, expected)
     check_audio(tmp_path / "multitap-replay.wav", replay, actual)
@@ -286,8 +291,9 @@ def test_damped_echoes_match_feedback_transfer_and_replay_filter_tail(
     tmp_path: Path, delay: float
 ) -> None:
     prepared = effects.prepare(damping_graph(delay), 48000)
+    split = 1928
     source = np.zeros((48000, 2))
-    source[[0, 23840]] = [0.2, -0.1]
+    source[[0, 1840]] = [0.2, -0.1]
     size = 131072
     z = np.exp(-2j * np.pi * np.arange(size // 2 + 1) / size)
     g = np.tan(np.pi * 1200 / 48000)
@@ -301,11 +307,11 @@ def test_damped_echoes_match_feedback_transfer_and_replay_filter_tail(
         np.fft.rfft(source, n=size, axis=0) * transfer[:, None], n=size, axis=0
     )[:48000]
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=23900, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=1900, ordinal=0, input="main")
     ]
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
-        before = renderer.advance({"main": source[:23928]}, actions, 0, 23928)
+        before = renderer.advance({"main": source[:split]}, actions, 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
@@ -314,14 +320,16 @@ def test_damped_echoes_match_feedback_transfer_and_replay_filter_tail(
         assert max(abs(v) for v in delay_state.damping.memory) > 1e-9
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
-        after = restored.advance({"main": source[23928:]}, [], 23928, 48000)
+        after = restored.advance({"main": source[split:]}, [], split, 48000)
         assert restored.drained
         check_audio(
             tmp_path / f"damped-{origin}-{target}.wav",
             np.vstack([before, after]),
             expected,
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     assert actual[whole, 0] == pytest.approx(0.2 * (1 - fraction))
     check_audio(tmp_path / "damped-callback.wav", actual, expected)
