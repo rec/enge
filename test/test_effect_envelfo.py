@@ -204,6 +204,15 @@ def test_native_delay_control_bounds_combine_base_and_depth() -> None:
         _native.PreparedEffectGraph(json.dumps(raw))
 
 
+@pytest.fixture(scope="module")
+def effect_motion_input() -> tuple[np.ndarray, np.ndarray]:
+    onset = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
+    audio = native_oscillator_runtime().process_actions(48000, 0, 1, 0, onset)
+    onset.setflags(write=False)
+    audio.setflags(write=False)
+    return onset, audio
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -232,17 +241,16 @@ def test_native_delay_control_bounds_combine_base_and_depth() -> None:
     ],
 )
 def test_effect_envelfo_matches_automation_and_native_callback_replay(
-    tmp_path: Path, kind: str
+    tmp_path: Path, kind: str, effect_motion_input: tuple[np.ndarray, np.ndarray]
 ) -> None:
     graph, parameter, default, depth = modulated_graph(kind)
     raw = graph.model_dump()
-    half_period = 1200 if kind in {"grain", "resonant"} else 600
+    half_period = 1200 if kind in {"grain", "resonant"} else 300
     raw["envelfos"]["motion"]["rate"] = 24000 // half_period
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     raw.update(envelfos={}, bindings=[], modulation={})
     static = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
-    source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
+    start_action, source = effect_motion_input
     active_end, split = 5 * half_period, 3 * half_period - 101
     stop: list[audio_effects.EffectAction] = [
         audio_effects.StopAction(tick=active_end, ordinal=0)
