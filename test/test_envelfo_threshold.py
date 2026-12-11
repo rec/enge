@@ -182,29 +182,31 @@ def test_threshold_gate_and_next_frame_commands_survive_partitions_and_snapshots
     initial_high: bool,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
-    document = threshold_score(target, probability)
-    if initial_high:
-        raw = document.model_dump(mode="json")
-        raw["body"]["voices"][0]["envelfos"]["gesture"]["envelfos"]["clock"][
-            "phase"
-        ] = "0"
-        document = SynthInstrumentScore.model_validate(raw)
+    raw = threshold_score(target, probability).model_dump(mode="json")
+    patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
+    patch["envelfos"]["clock"].update(rate="40", phase="0" if initial_high else "1/2")
+    if target == "sample":
+        patch["events"][0]["delay"] = "1/1000"
+    if target == "start":
+        patch["envelfos"]["attack"]["segments"][0]["duration"] = "1/160 s"
+    document = SynthInstrumentScore.model_validate(raw)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=19).actions
-    gate = np.tile(np.repeat([0.5, 1.0], 6000), 4)
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    active_end = 4800
+    gate = np.tile(np.repeat([0.5, 1.0], 600), 4)
     if target in ("cue", "export"):
         gate = np.concatenate(([0.75], (0.5 + 0.5 * gate)[:-1]))
     if target == "sample":
-        start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
-        state = start.envelfo_key ^ envelfo_random.stream_key(
+        state = voice.envelfo_key ^ envelfo_random.stream_key(
             0, "patch-gesture-held:sample-hold"
         )
         state, word = random_word(state)
-        gate = np.full(48000, 0.75 + 0.25 * (word >> 11) / 2**53)
-        gate_state = start.envelfo_key ^ envelfo_random.stream_key(
+        gate = np.full(active_end, 0.75 + 0.25 * (word >> 11) / 2**53)
+        gate_state = voice.envelfo_key ^ envelfo_random.stream_key(
             0, "patch-gesture-held:start-0"
         )
-        for at in range(12000 if initial_high else 6000, 48000, 24000):
+        for at in range(1200 if initial_high else 600, active_end, 2400):
             if probability == 0:
                 continue
             if probability != 1:
@@ -212,12 +214,21 @@ def test_threshold_gate_and_next_frame_commands_survive_partitions_and_snapshots
                 if gate_word >> 11 >= int(probability * 2**53):
                     continue
             state, word = random_word(state)
-            gate[at + 481 :] = 0.75 + 0.25 * (word >> 11) / 2**53
+            gate[at + 49 :] = 0.75 + 0.25 * (word >> 11) / 2**53
     if target == "start":
-        gate = np.full(48000, 0.5)
-        gate[6001:9001] = 0.5 + 0.5 * np.arange(3000) / 3000
-        gate[9001:] = 1.0
-    expected = envelfo_baseline(0) * gate[:, None]
+        gate = np.full(active_end, 0.5)
+        gate[601:901] = 0.5 + 0.5 * np.arange(300) / 300
+        gate[901:] = 1.0
+    baseline = envelfo_baseline(0)
+    expected = np.zeros_like(baseline)
+    expected[:active_end] = baseline[:active_end] * gate[:, None]
+    retirement = instrument_trace.VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        action="stop",
+        cause="transport_stop",
+    )
     definition = synth.prepare(document)
     for backend in ("numpy", "native", "persistent"):
         renderer = (
@@ -225,14 +236,18 @@ def test_threshold_gate_and_next_frame_commands_survive_partitions_and_snapshots
             if backend == "persistent"
             else synth.OfflineSynth(definition, backend)
         )
-        parts = [renderer.advance(actions, 0, 6001)]
+        parts = [renderer.advance(actions, 0, 601)]
         snapshot = renderer.snapshot()
-        tail = renderer.advance([], 6001, 6500)
+        tail = renderer.advance([], 601, 650)
         renderer.restore(snapshot)
-        np.testing.assert_array_equal(renderer.advance([], 6001, 6500), tail)
+        np.testing.assert_array_equal(
+            np.vstack((renderer.advance([], 601, 623), renderer.advance([], 623, 650))),
+            tail,
+        )
         parts.append(tail)
-        for start, end in ((6500, 12345), (12345, 48000)):
+        for start, end in ((650, 1235), (1235, active_end)):
             parts.append(renderer.advance([], start, end))
+        parts.append(renderer.advance([retirement], active_end, 48000))
         check_audio(
             tmp_path / f"threshold-{target}-{backend}.wav", np.vstack(parts), expected
         )
