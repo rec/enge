@@ -32,36 +32,47 @@ def test_audio_detector_hold_reads_the_current_sample_and_resumes_live_tracking(
         )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), rate)
     assert prepared.latency_frames == detector_latency
+    capture_at, recapture_at, release_at = 951, 2503, 3651
+    detector_end, main_end = 3301, 4303
     frames = np.arange(rate)
     source = 0.1 * np.column_stack(
         [np.sin(2 * np.pi * frames / 100), np.cos(2 * np.pi * frames / 110)]
     )
-    source[43003:] = 0
+    source[main_end:] = 0
     key = np.select(
-        [frames < 9051, frames < 14501, frames < 25003, frames < 33001],
+        [
+            frames < capture_at,
+            frames < 1501,
+            frames < recapture_at,
+            frames < detector_end,
+        ],
         [0.2, 0.75, 0.4, 0.7],
         default=0,
     )
     level = key.copy()
-    level[9051:25003] = 0.75
-    level[25003:36501] = 0.7
+    level[capture_at:recapture_at] = 0.75
+    level[recapture_at:release_at] = 0.7
     expected = source * (10 ** ((-60 + 60 * level) / 20))[:, None]
     if detector_latency:
         expected = np.pad(expected[:-detector_latency], ((detector_latency, 0), (0, 0)))
     inputs = {"main": source, "detector": np.column_stack([key / 2, -key])}
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.CaptureAction(tick=9051, ordinal=0, processor="level"),
-        audio_effects.CaptureReleaseAction(tick=25003, ordinal=0, processor="level"),
-        audio_effects.CaptureAction(tick=25003, ordinal=1, processor="level"),
-        audio_effects.InputEndAction(tick=33001, ordinal=0, input="detector"),
-        audio_effects.CaptureReleaseAction(tick=36501, ordinal=0, processor="level"),
-        audio_effects.InputEndAction(tick=43003, ordinal=0, input="main"),
+        audio_effects.CaptureAction(tick=capture_at, ordinal=0, processor="level"),
+        audio_effects.CaptureReleaseAction(
+            tick=recapture_at, ordinal=0, processor="level"
+        ),
+        audio_effects.CaptureAction(tick=recapture_at, ordinal=1, processor="level"),
+        audio_effects.InputEndAction(tick=detector_end, ordinal=0, input="detector"),
+        audio_effects.CaptureReleaseAction(
+            tick=release_at, ordinal=0, processor="level"
+        ),
+        audio_effects.InputEndAction(tick=main_end, ordinal=0, input="main"),
     ]
     backends: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
         ("native", "numpy"),
     ]
-    split = 9070 if detector_latency else 23523
+    split = capture_at + 19 if detector_latency else 2355
     for origin, target in backends:
         renderer = effects.OfflineEffects(prepared, origin)
         head = renderer.advance(
@@ -78,7 +89,7 @@ def test_audio_detector_hold_reads_the_current_sample_and_resumes_live_tracking(
         )
         assert resumed.drained
         check_audio(tmp_path / f"held-{origin}.wav", np.vstack([head, tail]), expected)
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "held-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import numpy as np
-from test_resonant_delay import replay_resonance
+from test_modulated_multitap import replay_audio
 from ufor import audio_effects
 
 
@@ -36,10 +36,10 @@ def test_effect_latch_samples_control_at_delivery_and_restores_pending_capture(
                     "envelfos": {
                         "clock": {
                             "kind": "lfo",
-                            "rate": "8",
+                            "rate": "80",
                             "markers": [{"name": "pulse", "position": "1/4"}],
                         },
-                        "wave": {"kind": "lfo", "shape": "triangle", "rate": "1"},
+                        "wave": {"kind": "lfo", "shape": "triangle", "rate": "10"},
                         "level": {
                             "kind": "affine",
                             "input": "wave",
@@ -54,7 +54,7 @@ def test_effect_latch_samples_control_at_delivery_and_restores_pending_capture(
                             "source": "clock.pulse",
                             "target": "held",
                             "action": "capture",
-                            "delay": "5001/48000 s",
+                            "delay": "501/48000 s",
                         }
                     ],
                 }
@@ -97,15 +97,16 @@ def test_effect_latch_samples_control_at_delivery_and_restores_pending_capture(
             },
         }
     )
+    end = 4501
     held = np.zeros(rate)
-    for frame in range(6501, rate, 6000):
-        phase = frame / rate
+    for frame in range(651, end, 600):
+        phase = frame / 4800
         held[frame:] = 2 * min(phase, 1 - phase)
     source = np.full((rate, 2), 0.2)
-    end = 45001
     source[end:] = 0
     expected = source * (10 ** ((-12 + 12 * held) / 20))[:, None]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
     ]
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    # The first marker is queued at frame 150 and delivered at frame 651.
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=230)
