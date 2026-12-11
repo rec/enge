@@ -817,54 +817,55 @@ def test_scoped_yamaha_controls_smooth_amplitude_and_filters_across_restore(
 
 
 @pytest.mark.parametrize("kind", ["dx7", "tx81z"])
-@pytest.mark.parametrize("binding", ["key", "velocity"])
 @pytest.mark.parametrize("transpose", [0, 12])
 def test_yamaha_event_gain_uses_onset_key_or_unquantized_velocity(
-    tmp_path: Path, kind: str, binding: str, transpose: int
+    tmp_path: Path, kind: str, transpose: int
 ) -> None:
     plain = instrument(kind, transpose)
-    raw = plain.model_dump(mode="json")
-    voice = raw["body"]["voices"][0]
-    maximum = 127 if binding == "key" else 1
-    target = {"name": "processing", "parameter": "amplitude"}
-    voice["bindings"] = [{"name": "onset", "kind": binding}]
-    voice["modulation"] = {
-        "sources": [
-            {"name": "onset", "scope": "voice", "minimum": 0, "maximum": maximum}
-        ],
-        "parameters": [
-            {
-                "target": target,
-                "unit": "ratio",
-                "scope": "voice",
-                "minimum": 0,
-                "maximum": 1,
-                "default": 1,
-            }
-        ],
-        "routes": [
-            {
-                "name": "gain",
-                "source": "onset",
-                "target": target,
-                "unit": "ratio",
-                "operation": "multiply",
-                "points": [{"input": 0, "amount": 0}, {"input": maximum, "amount": 1}],
-            }
-        ],
-    }
-    document = SynthInstrumentScore.model_validate(raw)
     event = Trigger(
         tick=0, ordinal=0, part="main", trigger_id="note", key=64, velocity=0.25
     )
-    actual = yamaha_instrument.OfflineYamaha(
-        yamaha_instrument.prepare(document)
-    ).advance(synth_trace.prepare(document.body, [event], seed=0).actions, 0, 48000)
-    expected = yamaha_instrument.OfflineYamaha(
-        yamaha_instrument.prepare(plain)
-    ).advance(synth_trace.prepare(plain.body, [event], seed=0).actions, 0, 48000)
-    expected *= 64 / 127 if binding == "key" else 0.25
-    check_audio(tmp_path / "event-gain.wav", actual, expected)
+    dry = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(plain)).advance(
+        synth_trace.prepare(plain.body, [event], seed=0).actions, 0, 48000
+    )
+    target = {"name": "processing", "parameter": "amplitude"}
+    for binding, maximum, gain in (("key", 127, 64 / 127), ("velocity", 1, 0.25)):
+        raw = plain.model_dump(mode="json")
+        voice = raw["body"]["voices"][0]
+        voice["bindings"] = [{"name": "onset", "kind": binding}]
+        voice["modulation"] = {
+            "sources": [
+                {"name": "onset", "scope": "voice", "minimum": 0, "maximum": maximum}
+            ],
+            "parameters": [
+                {
+                    "target": target,
+                    "unit": "ratio",
+                    "scope": "voice",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 1,
+                }
+            ],
+            "routes": [
+                {
+                    "name": "gain",
+                    "source": "onset",
+                    "target": target,
+                    "unit": "ratio",
+                    "operation": "multiply",
+                    "points": [
+                        {"input": 0, "amount": 0},
+                        {"input": maximum, "amount": 1},
+                    ],
+                }
+            ],
+        }
+        document = SynthInstrumentScore.model_validate(raw)
+        actual = yamaha_instrument.OfflineYamaha(
+            yamaha_instrument.prepare(document)
+        ).advance(synth_trace.prepare(document.body, [event], seed=0).actions, 0, 48000)
+        check_audio(tmp_path / f"event-gain-{binding}.wav", actual, dry * gain)
 
 
 @pytest.mark.parametrize("kind", ["dx7", "tx81z"])
