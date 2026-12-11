@@ -418,14 +418,15 @@ def test_live_loop_exit_holds_the_terminal_sample_at_the_release_tick(
 
 @pytest.mark.parametrize(
     ("shape", "fallback"),
-    [("triangle", 3), ("parabolic", 3), ("square", 0), ("square", (1 << 63) - 1)],
+    [("triangle", 30), ("parabolic", 30), ("square", 0), ("square", (1 << 63) - 1)],
 )
 def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
     backend: Literal["numpy", "native"], tmp_path: Path, shape: str, fallback: int
 ) -> None:
     rate = 48000
-    onsets = [(0, "first"), (3000, "second"), (8000, "playing")]
-    delay = 600
+    active_end = 4800
+    onsets = [(0, "first"), (300, "second"), (800, "playing")]
+    delay = 60
     raw = sample_score(frames=rate).model_dump(mode="json")
     raw["body"]["slots"][0]["playback"]["start_delay_seconds"] = delay / rate
     raw["body"]["slots"][0].update(
@@ -480,17 +481,27 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         ],
         seed=0,
     ).actions
+    stop = [
+        VoiceRetirement(
+            tick=active_end,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, v in enumerate(a for a in actions if isinstance(a, trace.VoiceStart))
+    ]
     tempo = TempoMap(
         points=[
-            TempoPoint(at_seconds=0, beat=Fraction(5, 4), bpm=120, running=False),
-            TempoPoint(at_seconds=Fraction(1, 8), beat=Fraction(5, 4), bpm=120),
+            TempoPoint(at_seconds=0, beat=Fraction(5, 4), bpm=1200, running=False),
+            TempoPoint(at_seconds=Fraction(1, 80), beat=Fraction(5, 4), bpm=1200),
             TempoPoint(
-                at_seconds=Fraction(1, 4), beat=Fraction(3, 2), bpm=120, running=False
+                at_seconds=Fraction(1, 40), beat=Fraction(3, 2), bpm=1200, running=False
             ),
-            TempoPoint(at_seconds=Fraction(3, 8), beat=8, bpm=120, running=False),
-            TempoPoint(at_seconds=Fraction(1, 2), beat=8, bpm=120),
-            TempoPoint(at_seconds=Fraction(5, 8), beat=Fraction(1, 4), bpm=90),
-            TempoPoint(at_seconds=Fraction(3, 4), beat=Fraction(7, 16), bpm=150),
+            TempoPoint(at_seconds=Fraction(3, 80), beat=8, bpm=1200, running=False),
+            TempoPoint(at_seconds=Fraction(1, 20), beat=8, bpm=1200),
+            TempoPoint(at_seconds=Fraction(1, 16), beat=Fraction(1, 4), bpm=900),
+            TempoPoint(at_seconds=Fraction(3, 40), beat=Fraction(7, 16), bpm=1500),
         ]
     )
     with pytest.raises(EngineError, match="require a host tempo map"):
@@ -498,16 +509,16 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
     with pytest.raises(EngineError, match="require a host tempo map"):
         sample_instrument.PersistentSampler(prepared)
 
-    split = 21000
+    split = 2100
     renderer = sample_instrument.OfflineSampler(prepared, backend, tempo_map=tempo)
     first = renderer.advance(actions, 0, split)
     snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
         renderer.snapshot().model_dump_json()
     )
-    second = renderer.advance([], split, rate)
+    second = renderer.advance(stop, split, rate)
     restored = sample_instrument.OfflineSampler(prepared, backend, tempo_map=tempo)
     restored.restore(snapshot)
-    np.testing.assert_array_equal(restored.advance([], split, rate), second)
+    np.testing.assert_array_equal(restored.advance(stop, split, rate), second)
     different = tempo.model_copy(update={"points": tempo.points[:1]})
     wrong_host = sample_instrument.OfflineSampler(
         prepared, backend, tempo_map=different
@@ -516,21 +527,29 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         wrong_host.restore(snapshot)
     assert wrong_host.frame == 0
 
-    frames = np.arange(rate)
+    frames = np.arange(active_end)
     # Integer phase numerators keep square transitions exact at the duty boundary.
     phase_scale = 4 * rate
     song_phase = np.select(
-        [frames < rate // 4, frames < 5 * rate // 8, frames < 3 * rate // 4],
         [
-            5 * rate // 2 + 4 * (frames - rate // 8),
-            16 * rate + 4 * (frames - rate // 2),
-            rate // 2 + 3 * (frames - 5 * rate // 8),
+            frames < active_end // 4,
+            frames < 5 * active_end // 8,
+            frames < 3 * active_end // 4,
         ],
-        7 * rate // 8 + 5 * (frames - 3 * rate // 4),
+        [
+            5 * rate // 2 + 40 * (frames - active_end // 8),
+            16 * rate + 40 * (frames - active_end // 2),
+            rate // 2 + 30 * (frames - 5 * active_end // 8),
+        ],
+        7 * rate // 8 + 50 * (frames - 3 * active_end // 4),
     )
-    playing = ((frames >= rate // 8) & (frames < rate // 4)) | (frames >= rate // 2)
-    stopped = np.minimum(frames, rate // 8) + np.clip(frames - rate // 4, 0, rate // 4)
-    gain = np.zeros(rate)
+    playing = ((frames >= active_end // 8) & (frames < active_end // 4)) | (
+        frames >= active_end // 2
+    )
+    stopped = np.minimum(frames, active_end // 8) + np.clip(
+        frames - active_end // 4, 0, active_end // 4
+    )
+    gain = np.zeros(active_end)
     stopped_increment = 4 * (fallback % rate)
     for onset_frame, _ in onsets:
         frame = onset_frame + delay
@@ -549,7 +568,8 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
             centered = 2 * phase / phase_scale - 1
             wave = 0.5 - 2 * centered * (1 - abs(centered))
         gain += np.where(frames >= frame, wave, 0)
-    expected = gain[:, None] * np.array([0.125, 0.09375])
+    expected = np.zeros((rate, 2))
+    expected[:active_end] = gain[:, None] * np.array([0.125, 0.09375])
     check_audio(
         tmp_path / "stopped-rate-transport.wav",
         np.concatenate([first, second]),
@@ -564,7 +584,7 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         audio = np.empty_like(expected)
         engine.advance_into({"sample": actions}, [], 0, split, audio[:split])
         live_snapshot = engine.snapshot()
-        engine.advance_into({"sample": []}, [], split, rate, audio[split:])
+        engine.advance_into({"sample": stop}, [], split, rate, audio[split:])
         check_audio(tmp_path / "live-stopped-rate-transport.wav", audio, expected)
         wrong_live_host = live.NativeLiveEngine(
             {
@@ -580,7 +600,7 @@ def test_beat_lfo_tracks_host_and_retains_each_stopped_phase_on_restore(
         engine.restore(live_snapshot)
         replay = np.empty_like(audio[split:])
         engine.advance_into({"sample": []}, [], split, split + 773, replay[:773])
-        engine.advance_into({"sample": []}, [], split + 773, rate, replay[773:])
+        engine.advance_into({"sample": stop}, [], split + 773, rate, replay[773:])
         np.testing.assert_array_equal(replay, audio[split:])
 
 
