@@ -9,7 +9,7 @@ import test_synth
 import test_yamaha_instrument
 from ufor import synth_trace
 from ufor.events import ControlChange, Release, Trigger
-from ufor.instrument_trace import TriggerRelease
+from ufor.instrument_trace import TriggerRelease, VoiceRetirement, VoiceStart
 from ufor.synth import SynthInstrumentScore
 
 from enge import fm, noise, synth, yamaha_instrument
@@ -46,9 +46,9 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
             Trigger(
                 tick=0, ordinal=0, part="main", trigger_id="note", key=69, pitch_hz=440
             ),
-            Release(tick=12000, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=1200, ordinal=0, part="main", trigger_id="note"),
             ControlChange(
-                tick=36000,
+                tick=3600,
                 ordinal=0,
                 part="main",
                 scope="part",
@@ -59,26 +59,38 @@ def test_physical_release_does_not_retire_sustained_synth_voices(
         seed=0,
     )
     actions = [a for a in trace.actions if not isinstance(a, TriggerRelease)]
+    split, active_end = 2000, 9000
+    voice = next(a for a in actions if isinstance(a, VoiceStart))
+    stop = VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     observed = sorted(
         [
             *actions,
-            TriggerRelease(tick=12000, ordinal=0, part="main", trigger_id="note"),
+            TriggerRelease(tick=1200, ordinal=0, part="main", trigger_id="note"),
         ],
         key=lambda a: (a.tick, a.ordinal),
     )
-    expected = renderer(document, kind, backend).advance(actions, 0, 48000)
+    expected = renderer(document, kind, backend).advance([*actions, stop], 0, 48000)
     engine = renderer(document, kind, backend)
-    first = engine.advance([a for a in observed if a.tick < 20000], 0, 20000)
+    first = engine.advance([a for a in observed if a.tick < split], 0, split)
     saved = engine.snapshot()
     assert saved.voices
-    tail = engine.advance([a for a in observed if a.tick >= 20000], 20000, 48000)
-    actual = np.concatenate([first, tail])
-    test_synth.check_audio(tmp_path / "physical-release.wav", actual, expected)
+    later = [a for a in observed if a.tick >= split]
+    tail = engine.advance(later, split, active_end)
     engine.restore(saved)
-    replay = engine.advance([a for a in observed if a.tick >= 20000], 20000, 48000)
+    replay = np.concatenate(
+        [engine.advance(later, split, 4229), engine.advance([], 4229, active_end)]
+    )
+    np.testing.assert_allclose(replay, tail, rtol=1e-9, atol=1e-10)
+    silence = engine.advance([stop], active_end, 48000)
     test_synth.check_audio(
-        tmp_path / "physical-release-replay.wav",
-        np.concatenate([first, replay]),
+        tmp_path / "physical-release.wav",
+        np.concatenate([first, replay, silence]),
         expected,
     )
 
