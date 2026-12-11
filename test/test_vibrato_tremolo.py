@@ -60,23 +60,25 @@ def delayed_audio(
 def test_tremolo_matches_linear_amplitude_and_shared_phase_across_replay(
     tmp_path: Path, stereo: bool, depth: float, phase: float
 ) -> None:
+    rate_hz, input_end = 25, 2403
     graph = audio_effects.tremolo_graph(
         "pulse",
         audio_effects.AttachmentScope.master,
         input_stream(stereo),
         48000,
+        rate_hz=rate_hz,
         depth=depth,
         phase=phase,
     )
-    input_end = 12003
     source = source_audio(stereo, input_end)
-    time = np.arange(48000) / 48000
-    gain = 1 - depth / 2 + depth / 2 * np.sin(2 * np.pi * (5 * time + phase))
-    expected = source * gain[:, None]
+    time = np.arange(input_end) / 48000
+    gain = 1 - depth / 2 + depth / 2 * np.sin(2 * np.pi * (rate_hz * time + phase))
+    expected = np.zeros_like(source)
+    expected[:input_end] = source[:input_end] * gain[:, None]
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True, split=5003)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=1003)
 
 
 def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
@@ -94,19 +96,22 @@ def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
     tempo_map = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": 0, "beat": 0, "bpm": 480},
-                {"at_seconds": "1/8", "beat": 1, "bpm": 960},
+                {"at_seconds": 0, "beat": 0, "bpm": 2400},
+                {"at_seconds": "1/40", "beat": 1, "bpm": 4800},
             ]
         }
     )
     prepared = effects.prepare(graph, 48000, tempo_map)
-    tempo_change, input_end = 6000, 9003
+    tempo_change, input_end = 1200, 1803
     source = source_audio(True, input_end)
-    frame = np.arange(48000)
+    frame = np.arange(input_end)
     step = np.where(
-        frame < tempo_change, frame // 1500, 4 + (frame - tempo_change) // 750
+        frame < tempo_change, frame // 300, 4 + (frame - tempo_change) // 150
     )
-    expected = source * np.asarray(pattern)[step % len(pattern), None]
+    expected = np.zeros_like(source)
+    expected[:input_end] = (
+        source[:input_end] * np.asarray(pattern)[step % len(pattern), None]
+    )
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
@@ -150,7 +155,7 @@ def test_auto_pan_matches_equal_power_channel_gains_through_replay(
 
 @pytest.mark.parametrize(
     "stereo,depth,rate,phase",
-    [(False, 0, 10, 0), (True, 0.0005, 10, 0), (False, 0.0005, 7, 0.125)],
+    [(False, 0, 40, 0), (True, 0.0005, 40, 0), (False, 0.0005, 28, 0.125)],
 )
 def test_vibrato_matches_fractional_delay_bias_and_shared_motion_across_replay(
     tmp_path: Path, stereo: bool, depth: float, rate: float, phase: float
@@ -164,13 +169,13 @@ def test_vibrato_matches_fractional_delay_bias_and_shared_motion_across_replay(
         rate_hz=rate,
         phase=phase,
     )
-    input_end = 7203
+    input_end = 1803
     source = source_audio(stereo, input_end)
     expected = delayed_audio(source, depth, rate, phase)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True, split=3503)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=877)
 
 
 def test_vibrato_warm_bypass_keeps_shared_motion_and_history(tmp_path: Path) -> None:
