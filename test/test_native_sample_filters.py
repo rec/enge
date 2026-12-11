@@ -350,7 +350,8 @@ def test_native_sample_filter_rejects_cutoff_outside_authored_bounds(
 def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
     tmp_path: Path, order: str, response: str, dynamic: bool
 ) -> None:
-    raw = sample_score(frames=30000).model_dump(mode="json")
+    asset_frames = 6000
+    raw = sample_score(frames=asset_frames).model_dump(mode="json")
     raw["body"]["settings"] = {
         "controls": {"expression": {"default": 0.25}},
         "processing": {
@@ -359,8 +360,8 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
             "filters": [{"name": "common", "response": "highpass", "cutoff_hz": 80}],
         },
         "envelope": {
-            "segments": [{"duration": "0.04 s", "to": 1}],
-            "release": [{"duration": "0.125 s", "to": 0}],
+            "segments": [{"duration": "0.008 s", "to": 1}],
+            "release": [{"duration": "0.025 s", "to": 0}],
         },
     }
     raw["body"]["slots"][0]["processing"] = {
@@ -385,7 +386,7 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
             "end": 0.8,
             "direction": "in",
             "curve": "equal_power",
-            "smoothing_seconds": 0.025,
+            "smoothing_seconds": 0.005,
         }
     ]
     if dynamic:
@@ -399,7 +400,7 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
             settings["processing"]["filters"][0]["q"] = 1
             settings["bindings"] = [
                 {"name": n, "kind": "control", "control": "expression", "smoothing": s}
-                for n, s in [("cutoff", "0.03"), ("resonance", "0.007")]
+                for n, s in [("cutoff", "0.006"), ("resonance", "0.0014")]
             ]
             settings["modulation"] = {
                 "sources": [
@@ -456,7 +457,7 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
                 }
             )
     document = instrument.SampleInstrumentScore.model_validate(raw)
-    time = np.arange(30000) / 48000
+    time = np.arange(asset_frames) / 48000
     definition = sample_instrument.prepare(
         document,
         {
@@ -468,14 +469,15 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
             )
         },
     )
+    third_onset = 2400
     events = [
         onset(t, n, pitch=440).model_copy(update={"controls": {}})
-        for t, n in [(0, "first"), (4000, "second"), (12000, "third")]
+        for t, n in [(0, "first"), (800, "second"), (third_onset, "third")]
     ]
     events.extend(
         [
             ControlChange(
-                tick=12500, ordinal=0, control="expression", value=1, scope="instrument"
+                tick=2500, ordinal=0, control="expression", value=1, scope="instrument"
             ),
             *[
                 ControlChange(
@@ -487,16 +489,16 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
                     part="main",
                     trigger_id="second",
                 )
-                for t, v in [(5500, 0), (16000, 1)]
+                for t, v in [(1100, 0), (3200, 1)]
             ],
-            Release(tick=6000, ordinal=0, part="main", trigger_id="first"),
-            Release(tick=18000, ordinal=0, part="main", trigger_id="second"),
+            Release(tick=1200, ordinal=0, part="main", trigger_id="first"),
+            Release(tick=3600, ordinal=0, part="main", trigger_id="second"),
         ]
     )
     actions = trace.prepare(document.body, events, seed=0).actions
     actions.append(
         VoiceRetirement(
-            tick=8000,
+            tick=1600,
             ordinal=0,
             voice_id=next(
                 a.voice_id
@@ -511,24 +513,28 @@ def test_native_sample_filters_preserve_channels_voice_reuse_and_snapshots(
     source = sample_instrument.PersistentSampler(definition, voices=2)
     engine = live.NativeLiveEngine({"sample": source}, 48000)
     actual = np.empty((48000, 2))
+    split = 2601
     engine.advance_into(
-        {"sample": [a for a in actions if a.tick < 13001]}, [], 0, 13001, actual[:13001]
+        {"sample": [a for a in actions if a.tick < split]}, [], 0, split, actual[:split]
     )
     saved = engine.snapshot()
-    later = [a for a in actions if a.tick >= 13001]
-    engine.advance_into({"sample": later}, [], 13001, 48000, actual[13001:])
+    later = [a for a in actions if a.tick >= split]
+    engine.advance_into({"sample": later}, [], split, 48000, actual[split:])
     check_audio(tmp_path / "native-sample-filters.wav", actual, expected)
-    assert not np.any(actual[42000:])
+    natural_end = third_onset + asset_frames
+    assert not np.any(actual[natural_end:])
     assert not source.native_voices
     engine.restore(saved)
-    replay = np.empty((34999, 2))
-    for start in range(13001, 48000, 997):
-        end = min(48000, start + 997)
+    replay_end = natural_end + 997
+    replay = np.empty_like(actual[split:replay_end])
+    for start in range(split, replay_end, 997):
+        end = min(replay_end, start + 997)
         engine.advance_into(
             {"sample": [a for a in later if start <= a.tick < end]},
             [],
             start,
             end,
-            replay[start - 13001 : end - 13001],
+            replay[start - split : end - split],
         )
-    np.testing.assert_array_equal(replay, actual[13001:])
+    np.testing.assert_array_equal(replay, actual[split:replay_end])
+    assert not source.native_voices
