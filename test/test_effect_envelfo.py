@@ -499,8 +499,11 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
         "motion": {
             "kind": "envelope",
             "initial": 0,
-            "segments": [{"duration": "1/40 s", "to": 1}, {"duration": None}],
-            "release": [{"duration": "1/40 s", "to": 0}],
+            "segments": [
+                {"duration": "2401/96000 s", "to": 1, "curve": 4},
+                {"duration": None},
+            ],
+            "release": [{"duration": "2401/96000 s", "to": 0, "curve": -4}],
         }
     }
     raw["modulation"]["sources"][0]["minimum"] = 0
@@ -535,10 +538,12 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
         {"main": source}, [input_end, stop], 0, 48000
     )
     frames = np.arange(48000)
+    attack_progress = np.clip(frames / 1200.5, 0, 1)
+    release_progress = np.clip((frames - end_tick) / 1200.5, 0, 1)
     env = np.where(
         frames < end_tick,
-        np.minimum(frames / 1200, 1),
-        np.maximum(1 - (frames - end_tick) / 1200, 0) if end_tick else 0,
+        np.expm1(4 * attack_progress) / np.expm1(4),
+        1 - np.expm1(-4 * release_progress) / np.expm1(-4) if end_tick else 0,
     )
     base = np.where(
         frames < end_tick, -6, -8 - np.minimum(frames - end_tick, 600) / 100

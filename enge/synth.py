@@ -1912,9 +1912,15 @@ class ControlRenderer:
             and isinstance(self._clock, control.NativeTempoMap)
         ):
             tempo = self._clock.prepared
-        if (body.clock == "seconds" or tempo is not None) and (
-            span := self._envelfo_span(body, state, start, frames, tempo=tempo)
-        ) is not None:
+        scalar_envelope = (
+            self.backend == "numpy" and frames == 1 and isinstance(body, Envelope)
+        )
+        if (
+            not scalar_envelope
+            and (body.clock == "seconds" or tempo is not None)
+            and (span := self._envelfo_span(body, state, start, frames, tempo=tempo))
+            is not None
+        ):
             return np.column_stack((span, np.ones(frames)))
         return np.array(
             [
