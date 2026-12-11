@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 from test_effects import graph_input
+from test_modulated_multitap import replay_audio
 from test_resonant_delay import replay_resonance
 from ufor import audio_effects
 from ufor.samples.processing import FilterResponse, ResonantFilter
@@ -14,7 +15,7 @@ def test_hum_and_dc_repair_preserves_the_passband(tmp_path: Path) -> None:
     phase = 2 * np.pi * np.arange(rate) / rate
     signal = 0.2 + 0.12 * np.sin(60 * phase) + 0.1 * np.sin(990 * phase)
     source = np.column_stack([signal, -signal / 2])
-    end = 26003
+    end = 14703
     source[end:] = 0
     graph = effects.serial_graph(
         audio_effects.AttachmentScope.master,
@@ -38,7 +39,7 @@ def test_hum_and_dc_repair_preserves_the_passband(tmp_path: Path) -> None:
     ]
     renderer = effects.OfflineEffects(prepared)
     expected = renderer.advance({"main": source}, actions, 0, rate)
-    window = slice(8000, 24000)
+    window = slice(9600, 14400)
     result = expected[window, 0]
     hum, passband = (
         2 * abs(np.vdot(np.exp(1j * f * phase[window]), result)) / len(result)
@@ -48,7 +49,7 @@ def test_hum_and_dc_repair_preserves_the_passband(tmp_path: Path) -> None:
     assert hum < 1e-5
     assert 0.099 < passband < 0.101
     assert renderer.drained
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=12003)
 
 
 def test_click_reducer_repairs_an_isolated_spike_across_a_checkpoint(

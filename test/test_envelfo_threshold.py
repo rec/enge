@@ -256,44 +256,47 @@ def test_threshold_gate_and_next_frame_commands_survive_partitions_and_snapshots
 def test_threshold_hysteresis_resets_on_voice_slot_reuse(tmp_path: Path) -> None:
     raw = threshold_score("gate").model_dump(mode="json")
     children = raw["body"]["voices"][0]["envelfos"]["gesture"]["envelfos"]
-    children["clock"].update(shape="sine", rate="2", phase="0")
+    children["clock"].update(shape="sine", rate="20", phase="0")
     children["edge"].update(lower=-0.35, upper=0.45)
     document = SynthInstrumentScore.model_validate(raw)
+    first_end, reuse_at, active_end = 600, 3000, 4800
     events = [
         onset(frame=t, trigger_id=n, pitch=0.1).model_copy(update={"controls": {}})
-        for t, n in ((0, "first"), (30000, "second"))
+        for t, n in ((0, "first"), (reuse_at, "second"))
     ]
     actions = synth_trace.prepare(document.body, events, seed=5).actions
-    first = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    first, second = [a for a in actions if isinstance(a, instrument_trace.VoiceStart)]
     stop = instrument_trace.VoiceRetirement(
-        tick=6000,
+        tick=first_end,
         ordinal=0,
         voice_id=first.voice_id,
         action="stop",
         cause="transport_stop",
     )
-    actions.insert(next(i for i, a in enumerate(actions) if a.tick >= 30000), stop)
-    raw["body"]["voices"][0].update(envelfos={}, bindings=[], modulation={})
-    baseline = SynthInstrumentScore.model_validate(raw)
-    base_actions = synth_trace.prepare(baseline.body, events, seed=5).actions
-    base_actions.insert(
-        next(i for i, a in enumerate(base_actions) if a.tick >= 30000), stop
+    actions.insert(next(i for i, a in enumerate(actions) if a.tick >= reuse_at), stop)
+    actions.append(
+        instrument_trace.VoiceRetirement(
+            tick=active_end,
+            ordinal=0,
+            voice_id=second.voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
     )
-    expected = synth.OfflineSynth(synth.prepare(baseline)).advance(
-        base_actions, 0, 48000
-    )
-    for start, end in ((0, 6000), (30000, 48000)):
+    # Each 0.1 Hz square-wave note stays at +1 until retirement.
+    expected = np.zeros((48000, 2))
+    for start, end in ((0, first_end), (reuse_at, active_end)):
         high = False
         values = np.empty(end - start)
         for i, value in enumerate(
-            np.sin(2 * np.pi * 2 * np.arange(end - start) / 48000)
+            np.sin(2 * np.pi * 20 * np.arange(end - start) / 48000)
         ):
             if not high and value >= 0.45:
                 high = True
             elif high and value <= -0.35:
                 high = False
             values[i] = 1.0 if high else 0.5
-        expected[start:end] *= values[:, None]
+        expected[start:end, 0] = values
     definition = synth.prepare(document)
     for backend in ("numpy", "native", "persistent"):
         renderer = (
@@ -301,13 +304,14 @@ def test_threshold_hysteresis_resets_on_voice_slot_reuse(tmp_path: Path) -> None
             if backend == "persistent"
             else synth.OfflineSynth(definition, backend)
         )
-        before = renderer.advance([a for a in actions if a.tick < 6000], 0, 6000)
-        snapshot = renderer.snapshot()
-        tail = renderer.advance([a for a in actions if a.tick >= 6000], 6000, 48000)
-        renderer.restore(snapshot)
-        np.testing.assert_array_equal(
-            renderer.advance([a for a in actions if a.tick >= 6000], 6000, 48000), tail
+        before = renderer.advance(
+            [a for a in actions if a.tick < first_end], 0, first_end
         )
+        snapshot = renderer.snapshot()
+        after = [a for a in actions if a.tick >= first_end]
+        tail = renderer.advance(after, first_end, 48000)
+        renderer.restore(snapshot)
+        np.testing.assert_array_equal(renderer.advance(after, first_end, 48000), tail)
         check_audio(
             tmp_path / f"threshold-reuse-{backend}.wav",
             np.vstack((before, tail)),

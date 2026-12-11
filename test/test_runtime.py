@@ -1416,7 +1416,7 @@ def test_reversed_envelope_markers_repeat_across_native_snapshot(
                     "envelfo": {
                         "kind": "envelope",
                         "playback": "loop",
-                        "segments": [{"duration": "1/4 s", "to": 1}],
+                        "segments": [{"duration": "1/40 s", "to": 1}],
                         "markers": [
                             {"name": "quarter", "position": "1/4"},
                             {"name": "threequarter", "position": "3/4"},
@@ -1499,7 +1499,7 @@ def test_reversed_envelope_markers_repeat_across_native_snapshot(
     events = [
         onset(0, pitch=0.1).model_copy(update={"controls": {}}),
         EnvelfoChange(
-            tick=18000,
+            tick=1800,
             ordinal=0,
             name="clock",
             part="main",
@@ -1513,22 +1513,34 @@ def test_reversed_envelope_markers_repeat_across_native_snapshot(
         routes.append({**routes[0], "name": "second-level"})
         document = SynthInstrumentScore.model_validate(raw)
     actions = prepare_trace(document.body, events, seed=0).actions
+    split, active_end = 2401, 4800
+    started = next(a for a in actions if isinstance(a, VoiceStart))
+    actions.append(
+        VoiceRetirement(
+            tick=active_end,
+            ordinal=0,
+            voice_id=started.voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+    )
     definition = prepare(document)
     expected = OfflineSynth(definition, "numpy").advance(actions, 0, 48000)
     renderer = PersistentSynth(definition, voices=2)
-    first = renderer.advance([a for a in actions if a.tick < 24001], 0, 24001)
+    first = renderer.advance([a for a in actions if a.tick < split], 0, split)
     snapshot = renderer.snapshot()
-    second = renderer.advance([a for a in actions if a.tick >= 24001], 24001, 48000)
+    after = [a for a in actions if a.tick >= split]
+    second = renderer.advance(after, split, 48000)
     actual = np.concatenate((first, second))
     check_audio(tmp_path / "reversed-envelope-markers.wav", actual, expected)
     restored = PersistentSynth(definition, voices=2)
     restored.restore(snapshot)
     np.testing.assert_allclose(
-        restored.advance([a for a in actions if a.tick >= 24001], 24001, 48000),
+        restored.advance(after, split, 48000),
         second,
         atol=0,
     )
-    for boundary in (3000, 9000, 21000, 27000):
+    for boundary in (300, 900, 2100, 2700):
         assert not np.isclose(expected[boundary - 1, 0], expected[boundary + 1, 0]), (
             boundary
         )

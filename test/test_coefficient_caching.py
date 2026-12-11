@@ -64,30 +64,31 @@ def test_cached_coefficients_follow_controls_and_restore_across_parameter_change
             tick=t, ordinal=o, processor=p, parameter=n, value=v, duration_frames=d
         )
         for t, o, p, n, v, d in [
-            (4001, 0, "band", "tone-cutoff_hz", 1000, 0),
-            (8003, 0, "band", "tone-q", 0.1, 0),
-            (12007, 0, "compressor", "attack_seconds", 0, 0),
-            (16011, 0, "compressor", "release_seconds", 0.02, 0),
-            (20003, 0, "band", "tone-cutoff_hz", 6500, 2000),
-            (24011, 0, "band", "tone-q", 1.4, 1000),
-            (28013, 0, "compressor", "attack_seconds", 0.005, 500),
-            (32017, 0, "compressor", "release_seconds", 0, 0),
-            (36019, 0, "band", "tone-cutoff_hz", 6000, 0),
-            (36019, 1, "band", "tone-q", 0.7, 0),
-            (40021, 0, "compressor", "release_seconds", 0.1, 0),
-            (40021, 1, "compressor", "attack_seconds", 0.01, 0),
+            (401, 0, "band", "tone-cutoff_hz", 1000, 0),
+            (803, 0, "band", "tone-q", 0.1, 0),
+            (1207, 0, "compressor", "attack_seconds", 0, 0),
+            (1601, 0, "compressor", "release_seconds", 0.02, 0),
+            (2003, 0, "band", "tone-cutoff_hz", 6500, 200),
+            (2401, 0, "band", "tone-q", 1.4, 100),
+            (2801, 0, "compressor", "attack_seconds", 0.005, 50),
+            (3203, 0, "compressor", "release_seconds", 0, 0),
+            (3601, 0, "band", "tone-cutoff_hz", 6000, 0),
+            (3601, 1, "band", "tone-q", 0.7, 0),
+            (4003, 0, "compressor", "release_seconds", 0.1, 0),
+            (4003, 1, "compressor", "attack_seconds", 0.01, 0),
         ]
     ]
-    actions.append(audio_effects.StopAction(tick=45007, ordinal=0))
+    actions.append(audio_effects.StopAction(tick=4507, ordinal=0))
     expected = effects.process_audio(prepared, {"main": source}, actions, "numpy", 997)
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
         ("native", "numpy"),
     ]
+    split = 2397
     for origin, target in pairs:
         first = effects.OfflineEffects(prepared, origin)
         head = first.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
+            {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
@@ -95,15 +96,17 @@ def test_cached_coefficients_follow_controls_and_restore_across_parameter_change
         second = effects.OfflineEffects(prepared, target)
         second.restore(saved)
         tail = second.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {"main": source[split:]},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         check_audio(
             tmp_path / f"{origin}-{target}.wav", np.vstack([head, tail]), expected
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)
