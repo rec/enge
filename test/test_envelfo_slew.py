@@ -85,8 +85,10 @@ def test_slew_shared_state_limits_rates_and_restores_mid_ramp(
     clock: str,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
+    rise *= 4
+    fall *= 4
     document = slew_score(
-        rise, fall, initial, clock, rate="2" if clock == "beats" else "20"
+        rise, fall, initial, clock, rate="2" if clock == "beats" else "80"
     )
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=5).actions
@@ -94,11 +96,11 @@ def test_slew_shared_state_limits_rates_and_restores_mid_ramp(
         TempoMap.model_validate(
             {
                 "points": [
-                    {"at_seconds": "0", "beat": "0", "bpm": "1200"},
+                    {"at_seconds": "0", "beat": "0", "bpm": "4800"},
                     {
-                        "at_seconds": "1/80",
+                        "at_seconds": "1/320",
                         "beat": "1/4",
-                        "bpm": "1200",
+                        "bpm": "4800",
                         "running": False,
                     },
                 ]
@@ -107,11 +109,11 @@ def test_slew_shared_state_limits_rates_and_restores_mid_ramp(
         if clock == "beats"
         else None
     )
-    active_end = 4800
+    active_end = 1200
     inputs = (
-        np.where(np.arange(active_end) >= 600, 1.0, -1.0)
+        np.where(np.arange(active_end) >= 150, 1.0, -1.0)
         if clock == "beats"
-        else np.tile(np.repeat([-1.0, 1.0], 1200), 2)
+        else np.tile(np.repeat([-1.0, 1.0], 300), 2)
     )
     values = np.empty(active_end)
     values[0] = inputs[0] if initial is None else initial
@@ -123,7 +125,7 @@ def test_slew_shared_state_limits_rates_and_restores_mid_ramp(
             else max(inputs[i], previous - fall / 48000)
         )
     if clock == "beats":
-        assert values[2400] > values[1200]
+        assert values[600] > values[300]
     baseline = envelfo_baseline(0)
     expected = np.zeros_like(baseline)
     expected[:active_end] = baseline[:active_end] * (0.5 + 0.5 * values)[:, None]
@@ -142,12 +144,13 @@ def test_slew_shared_state_limits_rates_and_restores_mid_ramp(
             if backend == "persistent"
             else synth.OfflineSynth(definition, backend, tempo_map=tempo)
         )
-        first = renderer.advance(actions, 0, 1403)
+        split, replay_end = 351, 433
+        first = renderer.advance(actions, 0, split)
         snapshot = renderer.snapshot()
-        middle = renderer.advance([], 1403, 1731)
+        middle = renderer.advance([], split, replay_end)
         renderer.restore(snapshot)
-        np.testing.assert_array_equal(renderer.advance([], 1403, 1731), middle)
-        tail = renderer.advance([], 1731, active_end)
+        np.testing.assert_array_equal(renderer.advance([], split, replay_end), middle)
+        tail = renderer.advance([], replay_end, active_end)
         silence = renderer.advance([retirement], active_end, 48000)
         check_audio(
             tmp_path / f"slew-{clock}-{rise}-{fall}-{initial}-{backend}.wav",

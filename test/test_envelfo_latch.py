@@ -79,12 +79,12 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
     probability: float,
     envelfo_baseline: Callable[[int], np.ndarray],
 ) -> None:
-    document = latch_score(source_kind, probability, rate_scale=10)
+    document = latch_score(source_kind, probability, rate_scale=30)
     events = [onset(0, pitch=0.1).model_copy(update={"controls": {}})]
     actions = synth_trace.prepare(document.body, events, seed=81).actions
     start = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
-    stop = 4800
-    phase = (np.arange(stop) % 2400) / 2400
+    stop = 1600
+    phase = (np.arange(stop) % 800) / 800
     input_values = np.where(phase < 0.5, 2 * phase, 2 - 2 * phase)
     held_values: list[np.ndarray] = []
     for order, child in enumerate(("left", "right")):
@@ -92,10 +92,10 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
         state = start.envelfo_key ^ envelfo_random.stream_key(
             0, f"gesture:capture-{child}-{order}"
         )
-        every, offset, delay = (2, 1, 300.25) if order == 0 else (3, 0, 150)
+        every, offset, delay = (2, 1, 100.25) if order == 0 else (3, 0, 50)
         cutoff = int((probability if order == 0 else 1) * 2**53)
-        first = 300 if source_kind == "threshold" else 150
-        for i, at in enumerate(range(first, stop, 600)):
+        first = 100 if source_kind == "threshold" else 50
+        for i, at in enumerate(range(first, stop, 200)):
             if i < offset or (i - offset) % every or cutoff == 0:
                 continue
             if cutoff != 2**53:
@@ -116,11 +116,12 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
         else synth.OfflineSynth(definition, backend)
     )
     # Snapshot after emission, with delayed captures still queued.
-    first_audio = renderer.advance(actions, 0, 900)
+    split, replay_end = 301, 435
+    first_audio = renderer.advance(actions, 0, split)
     snapshot = renderer.snapshot()
-    middle = renderer.advance([], 900, 1303)
+    middle = renderer.advance([], split, replay_end)
     renderer.restore(snapshot)
-    np.testing.assert_array_equal(renderer.advance([], 900, 1303), middle)
+    np.testing.assert_array_equal(renderer.advance([], split, replay_end), middle)
     retire = instrument_trace.VoiceRetirement(
         tick=stop,
         ordinal=0,
@@ -128,7 +129,7 @@ def test_latch_captures_delivery_frame_with_independent_gates_and_snapshot(
         cause=instrument_trace.RetirementCause.transport_stop,
         action="stop",
     )
-    tail = renderer.advance([retire], 1303, 48000)
+    tail = renderer.advance([retire], replay_end, 48000)
     check_audio(
         tmp_path / f"latch-{source_kind}-{probability}-{backend}.wav",
         np.vstack((first_audio, middle, tail)),
