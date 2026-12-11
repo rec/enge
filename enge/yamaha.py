@@ -753,6 +753,18 @@ class DX7PitchEnvelope(BaseModel):
                 self.stage += 1
         return 2 ** (self.level / 2**24)
 
+    def sample_block(self, frames: int, *, cents: bool = False) -> np.ndarray:
+        """Advance active stages and fill the remaining held or completed span."""
+        values = np.empty(frames)
+        for i in range(frames):
+            ratio = self.sample()
+            value = 1200 * log2(ratio) if cents else ratio
+            if self.stage >= 3 and (self.held or self.stage >= 4):
+                values[i:] = value
+                break
+            values[i] = value
+        return values
+
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
@@ -876,7 +888,7 @@ class WT11Renderer(TX81ZRenderer):
         if breath is not None and self._wt11_breath_pitch_bias != 50 and np.any(breath):
             raise EngineError("WT11 breath pitch bias is not implemented")
         pitch = self.pitch_envelope.model_copy(deep=True)
-        cents = np.array([1200 * log2(pitch.sample()) for _ in range(frames)])
+        cents = pitch.sample_block(frames, cents=True)
         if tuning_cents is not None:
             cents += tuning_cents
         output = super().render(
@@ -1130,18 +1142,17 @@ class DX7Renderer:
             raise EngineError("DX7 shared LFO rows must have shape (frames, 2) in 0..1")
         if not frames:
             return np.empty((0, 1))
-        pitch_ratio = np.fromiter(
-            (self.pitch_envelope.sample() for _ in range(frames)),
-            dtype=np.float64,
-            count=frames,
-        )
+        pitch_ratio = self.pitch_envelope.sample_block(frames)
         amplitude_reduction = (
-            np.zeros(frames) if controllers is None else 52.75 / 8 * controllers[:, 2]
+            None if controllers is None else 52.75 / 8 * controllers[:, 2]
         )
         if modulation is not None:
             value, delay = modulation.T
-            amplitude_reduction = np.maximum(
-                amplitude_reduction, self.amplitude_modulation_level * value * delay / 8
+            patch_reduction = self.amplitude_modulation_level * value * delay / 8
+            amplitude_reduction = (
+                patch_reduction
+                if amplitude_reduction is None
+                else np.maximum(amplitude_reduction, patch_reduction)
             )
             pitch_depth = self.pitch_modulation_depth * delay / 32768
             if controllers is not None:
@@ -1163,11 +1174,14 @@ class DX7Renderer:
                 attenuation[position, i] = 16384 - (envelope.level >> 14)
                 position += 1
             attenuation[position:, i] = 16384 - (envelope.level >> 14)
-        attenuation += (
-            amplitude_reduction[:, None]
-            * self.amplitude_modulation_sensitivities
-            * 1024
-        ).astype(np.int64)
+        if amplitude_reduction is not None:
+            attenuation += (
+                amplitude_reduction[:, None]
+                * self.amplitude_modulation_sensitivities
+                * 1024
+            ).astype(np.int64)
+        if tuning is None and bend is None and (pitch_ratio == pitch_ratio[0]).all():
+            pitch_ratio = pitch_ratio[:1]
         steps = self.frequencies * pitch_ratio[:, None] / self.sample_rate
         for i, fixed in enumerate(self._fixed_frequency):
             if fixed:
@@ -1182,7 +1196,7 @@ class DX7Renderer:
         phase_steps = (quantized % 2**24).astype(np.int64)
         output, phases, history = render_dx7_operators(
             self._algorithm,
-            phase_steps,
+            np.broadcast_to(phase_steps, (frames, 6)),
             attenuation,
             _DX7_LOG_SINE,
             _DX7_EXP,

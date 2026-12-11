@@ -712,6 +712,7 @@ def test_pitch_envelope_release_and_partitioned_continuation(tmp_path: Path) -> 
         np.concatenate(chunks),
         np.concatenate([first, tail]),
     )
+    assert split.pitch_envelope == whole.pitch_envelope
 
 
 @pytest.mark.parametrize("coarse", [4, 31])

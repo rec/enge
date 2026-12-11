@@ -150,6 +150,7 @@ def test_wt11_pitch_projection_releases_and_restores_with_mixed_operator_modes(
         )
     )
     assert renderer.pitch_envelope.level == 0
+    assert renderer.pitch_envelope == envelope
     assert snapshot.model_dump_json() == saved
     assert snapshot.wt11_voice.data == patch.data
     assert snapshot.wt11_additional.data == additional.data
