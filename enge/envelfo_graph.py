@@ -1,5 +1,7 @@
 """Materialize audio-host bindings into one standalone scheduling graph."""
 
+from functools import cached_property
+
 from envelfo import patch
 from ufor import envelfo, envelfo_random
 from ufor.samples import processing
@@ -138,7 +140,7 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
             )
         )
         identities.append(f"{bindings[connection.destination].reference}:cue-{order}")
-    return patch.PreparedPatch.model_validate(
+    return _PreparedPatch.model_validate(
         {
             "envelfos": children,
             "outputs": outputs,
@@ -148,3 +150,15 @@ def prepare_graph(settings: processing.ModulationSettings) -> patch.PreparedPatc
             "connection_identities": identities,
         }
     )
+
+
+class _PreparedPatch(patch.PreparedPatch):
+    """Keep the signal order for a renderer-owned, fixed graph."""
+
+    @property
+    def signal_order(self) -> list[str]:
+        return list(self._signal_order)
+
+    @cached_property
+    def _signal_order(self) -> tuple[str, ...]:
+        return tuple(super().signal_order)
