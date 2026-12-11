@@ -6,7 +6,7 @@ import pytest
 from test_dynamic_synth import onset
 from test_lfo_instrument import lfo_score
 from test_synth import check_audio
-from ufor import synth_trace
+from ufor import instrument_trace, synth_trace
 from ufor.control import TempoMap
 from ufor.events import Release
 from ufor.synth import SynthInstrumentScore
@@ -28,7 +28,7 @@ def test_rational_named_loop_bounds_and_continuation_match_reference(
         "repeat_count": 3,
         "segments": [
             {
-                "duration": f"1/7 {'s' if clock == 'seconds' else 'beat'}",
+                "duration": "1/28 s" if clock == "seconds" else "1/7 beat",
                 "to": 1,
                 "curve": curve,
             }
@@ -50,33 +50,31 @@ def test_rational_named_loop_bounds_and_continuation_match_reference(
     tempo = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "137"},
+                {"at_seconds": "0", "beat": "0", "bpm": "548"},
                 {
-                    "at_seconds": "1/21",
+                    "at_seconds": "1/84",
                     "beat": "137/1260",
-                    "bpm": "137",
+                    "bpm": "548",
                     "running": False,
                 },
-                {"at_seconds": "1/7", "beat": "8", "bpm": "91"},
+                {"at_seconds": "1/28", "beat": "8", "bpm": "364"},
             ]
         }
     )
-    actions = synth_trace.prepare(
-        document.body, [onset(pitch=0.1).model_copy(update={"controls": {}})], seed=0
-    ).actions
+    start, stop = _held_note_actions(document, stop_at=7200)
     expected = synth.OfflineSynth(definition, tempo_map=tempo).advance(
-        actions, 0, 48000
+        [*start, stop], 0, 48000
     )
     renderer = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
-    first = renderer.advance(actions, 0, 4001)
+    first = renderer.advance(start, 0, 1001)
     restored = synth.PersistentSynth(definition, voices=2, tempo_map=tempo)
     restored.restore(renderer.snapshot())
-    tail = renderer.advance([], 4001, 48000)
+    tail = renderer.advance([stop], 1001, 48000)
     replay = np.concatenate(
         [
-            restored.advance([], 4001, 5000),
-            restored.advance([], 5000, 17003),
-            restored.advance([], 17003, 48000),
+            restored.advance([], 1001, 1250),
+            restored.advance([], 1250, 4251),
+            restored.advance([stop], 4251, 48000),
         ]
     )
     check_audio(
@@ -147,10 +145,8 @@ def test_fractional_routed_delivery_and_pending_queue_survive_restore(
     ]
     document = SynthInstrumentScore.model_validate(raw)
     definition = synth.prepare(document)
-    actions = synth_trace.prepare(
-        document.body, [onset(pitch=0.1).model_copy(update={"controls": {}})], seed=0
-    ).actions
-    expected = synth.OfflineSynth(definition).advance(actions, 0, 48000)
+    start, stop = _held_note_actions(document, stop_at=9600)
+    expected = synth.OfflineSynth(definition).advance([*start, stop], 0, 48000)
     assert expected[9000, 0] == pytest.approx(
         float(
             (9000 - Fraction(marker) - Fraction(delay.removesuffix(" s")) * 48000)
@@ -158,12 +154,18 @@ def test_fractional_routed_delivery_and_pending_queue_survive_restore(
         )
     )
     renderer = synth.PersistentSynth(definition, voices=2)
-    first = renderer.advance(actions, 0, 1)
+    first = renderer.advance(start, 0, 1)
     restored = synth.PersistentSynth(definition, voices=2)
     restored.restore(renderer.snapshot())
-    tail = renderer.advance([], 1, 48000)
+    tail = renderer.advance([stop], 1, 48000)
     actual = np.concatenate([first, tail])
-    np.testing.assert_allclose(restored.advance([], 1, 48000), tail, atol=0)
+    np.testing.assert_allclose(
+        np.concatenate(
+            [restored.advance([], 1, 97), restored.advance([stop], 97, 48000)]
+        ),
+        tail,
+        atol=0,
+    )
     check_audio(
         tmp_path / f"fractional-start-{marker.replace('/', '-')}.wav", actual, expected
     )
@@ -201,3 +203,20 @@ def test_fractional_minimum_hold_keeps_voice_timed_named_release_exact(
     expected = synth.OfflineSynth(definition).advance(actions, 0, 48000)
     actual = synth.PersistentSynth(definition, voices=2).advance(actions, 0, 48000)
     check_audio(tmp_path / "fractional-voice-release.wav", actual, expected)
+
+
+def _held_note_actions(
+    document: SynthInstrumentScore, stop_at: int
+) -> tuple[list[instrument_trace.TraceAction], instrument_trace.VoiceRetirement]:
+    actions = synth_trace.prepare(
+        document.body, [onset(pitch=0.1).model_copy(update={"controls": {}})], seed=0
+    ).actions
+    voice = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    stop = instrument_trace.VoiceRetirement(
+        tick=stop_at,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        action="stop",
+        cause="transport_stop",
+    )
+    return actions, stop
