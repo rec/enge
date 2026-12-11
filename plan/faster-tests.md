@@ -192,6 +192,53 @@ does not establish the best default worker count for the whole suite.
 Results are in `target/faster-tests-runner-probe-{serial,4w,6w}.xml` with
 matching `.time` files.
 
+The same selection at `cc68247` passed with automatic worker selection
+in 7.04 seconds elapsed and 42.63 aggregate CPU seconds. These timings
+were taken in a later session, so leave the runner default in place
+pending a matched full comparison. The report is
+`target/faster-tests-runner-probe-auto.xml` with its corresponding `.time` file.
+
+## Broader changed-test rerun at `cc68247`
+
+All 1,435 cases from 202 changed groups passed with six workers and callback
+allocation auditing. The run took 47.44 seconds elapsed and 268.59
+aggregate CPU seconds. The groups used 258.84 summed testcase seconds,
+compared with 661.35 for those groups in the first full routine report.
+The historical report records 6,411.55 summed testcase seconds for 201 of
+these groups, about 86% of its reported test time. The current report is
+`target/faster-tests-latest-changed-6w.xml` with its corresponding `.time`
+file.
+
+The earlier 166-group selection used 242.76 summed testcase seconds within
+this run, down from 296.46 in its own run. These figures help prioritize
+the remaining work. They include worker contention and do not measure CPU
+for an identical invocation.
+
+## Third full routine timing at `cc68247`
+
+The warm allocation-audited build passed the full routine selection with
+six workers. The run recorded 3,609 passed, 29 skipped, 81.89 seconds
+elapsed, and 471.49 aggregate CPU seconds. That is about 12× faster than
+the historical 975.89 seconds elapsed. It used 44% less CPU than the first
+reduced full run at `e72a739`. The two revisions have different routine
+selections. The original historical report still has no aggregate CPU
+measurement, so it cannot establish a CPU speedup against the original
+suite.
+
+The 162 additional TX81Z qualification cases passed in a separate serial
+invocation using 4.36 CPU seconds in 4.43 seconds elapsed. Together the
+two invocations exercised 3,771 passed cases and 29 skipped cases, using
+475.85 CPU seconds and 86.32 seconds elapsed. This is the cost of the
+two reported invocations, including startup for both.
+
+The largest remaining groups in the full routine report were coloration
+(8.3 summed testcase seconds), common and slot sample generators (7.6),
+native effect input-end handling (6.8), shared Yamaha generator timing
+(6.6), and frequency translation (5.7). The reports are
+`target/faster-tests-routine-third-6w.xml` and
+`target/faster-tests-third-qualification.xml`, with corresponding
+`.time` files.
+
 ## Additional work beyond the prompt
 
 None.
