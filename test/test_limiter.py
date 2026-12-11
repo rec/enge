@@ -80,9 +80,10 @@ def test_linked_limiter_matches_analytical_pulse_recovery_and_replays_lookahead(
 ) -> None:
     frames = np.arange(48000)
     source = np.tile([0.25, 0.125], (48000, 1))
-    pulses = [10003, 23903, 31007]
+    pulses = [1003, 3903, 6007]
     source[pulses] = [[4, 1], [1, 4], [-2, -4]]
-    source[36003:] = 0
+    split, input_end = 3928, 10503
+    source[input_end:] = 0
     latency = 240
     ceiling = 10 ** (-1 / 20)
     deficit = np.zeros(48000)
@@ -97,7 +98,7 @@ def test_linked_limiter_matches_analytical_pulse_recovery_and_replays_lookahead(
     prepared = effects.prepare(limiter_graph(release), 48000)
     assert prepared.latency_frames == latency
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     pairs: list[tuple[Literal["numpy", "native"], Literal["numpy", "native"]]] = [
         ("numpy", "native"),
@@ -105,22 +106,24 @@ def test_linked_limiter_matches_analytical_pulse_recovery_and_replays_lookahead(
     ]
     for origin, target in pairs:
         first = effects.OfflineEffects(prepared, origin)
-        head = first.advance({"main": source[:23928]}, [], 0, 23928)
+        head = first.advance({"main": source[:split]}, [], 0, split)
         snapshot = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
         )
         second = effects.OfflineEffects(prepared, target)
         second.restore(snapshot)
-        tail = second.advance({"main": source[23928:]}, actions, 23928, 48000)
+        tail = second.advance({"main": source[split:]}, actions, split, 48000)
         actual = np.vstack([head, tail])
         assert np.max(np.abs(actual)) <= ceiling
         assert second.drained
-        assert second.stopped_at == 36003 + latency
+        assert second.stopped_at == input_end + latency
         check_audio(tmp_path / f"{origin}-{target}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_limiter_ceiling_ramp_aligns_with_its_own_and_upstream_audio_latency(

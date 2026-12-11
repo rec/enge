@@ -174,16 +174,22 @@ def test_reverb_zero_mix_preserves_the_declared_dry_mapping(
     prepared = effects.prepare(reverb_graph(channels, mix=0), 48000)
     inputs = graph_audio(prepared.definition)
     expected = (
-        inputs["main"]
+        inputs["main"].copy()
         if channels == 2
         else np.repeat(inputs["main"] / sqrt(2), 2, axis=1)
     )
+    stop = 4803
+    expected[stop:] = 0
+    actions = [audio_effects.StopAction(tick=stop, ordinal=0)]
     for backend in ("numpy", "native"):
-        actual = effects.OfflineEffects(prepared, backend).advance(inputs, [], 0, 48000)
+        actual = effects.OfflineEffects(prepared, backend).advance(
+            inputs, actions, 0, 48000
+        )
         check_audio(tmp_path / f"dry-{backend}.wav", actual, expected)
-    callback, replay, _ = callback_audio(prepared, inputs, [])
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=2403)
+    assert drained
     check_audio(tmp_path / "dry-callback.wav", callback, expected)
-    check_audio(tmp_path / "dry-replay.wav", replay, expected)
+    np.testing.assert_array_equal(replay, callback)
 
 
 @pytest.mark.parametrize(
@@ -196,6 +202,7 @@ def test_reverb_retimes_and_replays_portable_state(
 ) -> None:
     prepared = effects.prepare(reverb_graph(), 48000)
     inputs = graph_audio(prepared.definition)
+    split, stop = 4798, 9003
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
             tick=t,
@@ -204,34 +211,34 @@ def test_reverb_retimes_and_replays_portable_state(
             parameter="predelay_seconds",
             value=(t % 113) / 48000,
         )
-        for t in range(23920, 23940)
+        for t in range(split - 8, split + 12)
     ]
     actions.extend(
         [
             audio_effects.BypassAction(
-                tick=15000, ordinal=0, processor="room", bypassed=True
+                tick=2500, ordinal=0, processor="room", bypassed=True
             ),
             audio_effects.BypassAction(
-                tick=17000, ordinal=0, processor="room", bypassed=False
+                tick=2900, ordinal=0, processor="room", bypassed=False
             ),
             audio_effects.ParameterAction(
-                tick=20003,
+                tick=3803,
                 ordinal=0,
                 processor="room",
                 parameter="damping_hz",
                 value=1200,
-                duration_frames=5000,
+                duration_frames=1200,
             ),
             audio_effects.ParameterAction(
-                tick=30007,
+                tick=6007,
                 ordinal=0,
                 processor="room",
                 parameter="decay_seconds",
                 value=0.2,
-                duration_frames=2000,
+                duration_frames=400,
             ),
-            audio_effects.InputEndAction(tick=36000, ordinal=0, input="main"),
-            audio_effects.StopAction(tick=45000, ordinal=0),
+            audio_effects.InputEndAction(tick=7200, ordinal=0, input="main"),
+            audio_effects.StopAction(tick=stop, ordinal=0),
         ]
     )
     actions.sort(key=lambda a: (a.tick, a.ordinal))
@@ -240,10 +247,10 @@ def test_reverb_retimes_and_replays_portable_state(
     )
     first = effects.OfflineEffects(prepared, origin)
     head = first.advance(
-        {n: a[:23928] for n, a in inputs.items()},
-        [a for a in actions if a.tick < 23928],
+        {n: a[:split] for n, a in inputs.items()},
+        [a for a in actions if a.tick < split],
         0,
-        23928,
+        split,
     )
     saved = effects.EffectSnapshot.model_validate_json(
         first.snapshot().model_dump_json()
@@ -260,20 +267,21 @@ def test_reverb_retimes_and_replays_portable_state(
         assert second.snapshot() == before
     second.restore(saved)
     tail = second.advance(
-        {n: a[23928:] for n, a in inputs.items()},
-        [a for a in actions if a.tick >= 23928],
-        23928,
+        {n: a[split:] for n, a in inputs.items()},
+        [a for a in actions if a.tick >= split],
+        split,
         48000,
     )
     actual = np.concatenate((head, tail))
-    assert not np.any(actual[45000:])
+    assert np.any(actual[7200:stop])
+    assert not np.any(actual[stop:])
     check_audio(tmp_path / "network-portable.wav", actual, expected)
     if origin == target:
         np.testing.assert_array_equal(actual, expected)
-    callback, replay, drained = callback_audio(prepared, inputs, actions)
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=split)
     assert drained
     check_audio(tmp_path / "retime-callback.wav", callback, expected)
-    check_audio(tmp_path / "retime-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
 
 
 def test_reverb_shared_envelfo_modulates_the_network(tmp_path: Path) -> None:
@@ -348,6 +356,8 @@ def test_reverb_callback_coefficient_failure_recovers_without_output(
     check_audio(tmp_path / "coefficient-failure.wav", actual, np.zeros_like(actual))
     runtime.restore(saved)
     assert not runtime.failed()
+    stop = [audio_effects.StopAction(tick=4903, ordinal=0)]
+    runtime.submit_effects(effects.native_live_actions(prepared, stop, 0, 48000))
     runtime.process_into(actual, [inputs["main"]])
-    expected = effects.OfflineEffects(prepared).advance(inputs, [], 0, 48000)
+    expected = effects.OfflineEffects(prepared).advance(inputs, stop, 0, 48000)
     check_audio(tmp_path / "coefficient-recovery.wav", actual, expected)

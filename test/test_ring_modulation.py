@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import numpy as np
+from test_modulated_multitap import replay_audio
 from test_persistent_effects import callback_audio
-from test_resonant_delay import replay_resonance
 from test_synth import check_audio
 from ufor import audio_effects
 
@@ -29,18 +29,19 @@ def test_generated_ring_uses_continuous_bipolar_audio_rate_gain(tmp_path: Path) 
     source = 0.15 * np.column_stack(
         [np.sin(2 * np.pi * 1000 * cycles), np.cos(2 * np.pi * 1500 * cycles)]
     )
-    end = 33011
+    end = 3011
     source[end:] = 0
     gain = 1 - depth + depth * np.sin(2 * np.pi * (motion * cycles + phase))
     expected = source * gain[:, None]
     assert gain.min() < 0
-    replay_resonance(
+    replay_audio(
         tmp_path,
         graph,
         source,
         [audio_effects.InputEndAction(tick=end, ordinal=0, input="main")],
         expected,
         True,
+        split=1928,
     )
 
 
@@ -66,7 +67,7 @@ def test_ring_depth_and_dc_removal_preserve_independent_input_end(
     )
     prepared = effects.prepare(graph, rate)
     frames = np.arange(rate)
-    main_end, key_end = 39007, 26011
+    main_end, key_end = 6007, 1803
     main = 0.15 * np.column_stack(
         [
             np.cos(2 * np.pi * 330 * frames / rate),
@@ -91,7 +92,7 @@ def test_ring_depth_and_dc_removal_preserve_independent_input_end(
         assert renderer.drained
         check_audio(tmp_path / f"ring-dc-{backend}.wav", actual, expected)
     live, resumed, drained = callback_audio(
-        prepared, {"main": main, "key": key}, actions
+        prepared, {"main": main, "key": key}, actions, split=key_end + 1
     )
     assert drained
     check_audio(tmp_path / "ring-dc-live.wav", live, expected)
