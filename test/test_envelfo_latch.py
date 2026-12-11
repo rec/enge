@@ -209,37 +209,48 @@ def test_latch_activation_and_same_frame_captures(
 def test_latch_discards_pending_captures_and_initializes_reused_voice_slot(
     tmp_path: Path,
 ) -> None:
-    raw = latch_score("lfo", 1).model_dump(mode="json")
+    raw = latch_score("lfo", 1, rate_scale=10).model_dump(mode="json")
     patch = raw["body"]["voices"][0]["envelfos"]["gesture"]
     patch["envelfos"]["wave"]["phase"] = "1/4"
     for connection in patch["events"]:
-        connection.update(every=1, offset=0, delay="1/8")
+        connection.update(every=1, offset=0, delay="1/80")
     document = SynthInstrumentScore.model_validate(raw)
+    reuse_at, stop_at = 1600, 3600
     events = [
         onset(t, trigger_id=n, pitch=0.1).model_copy(update={"controls": {}})
-        for t, n in ((0, "first"), (16000, "second"))
+        for t, n in ((0, "first"), (reuse_at, "second"))
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
-    first = next(a for a in actions if isinstance(a, instrument_trace.VoiceStart))
+    first, second = [a for a in actions if isinstance(a, instrument_trace.VoiceStart)]
     stop = instrument_trace.VoiceRetirement(
-        tick=16000,
+        tick=reuse_at,
         ordinal=0,
         voice_id=first.voice_id,
         action="stop",
         cause="transport_stop",
     )
-    actions.insert(next(i for i, a in enumerate(actions) if a.tick >= 16000), stop)
+    actions.insert(next(i for i, a in enumerate(actions) if a.tick >= reuse_at), stop)
+    actions.append(
+        instrument_trace.VoiceRetirement(
+            tick=stop_at,
+            ordinal=0,
+            voice_id=second.voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+    )
     definition = synth.prepare(document)
     reference = synth.OfflineSynth(definition).advance(actions, 0, 48000)
-    assert reference[16000, 0] == pytest.approx(0.75)
-    assert reference[19500, 0] == pytest.approx(0.75)
+    assert reference[reuse_at, 0] == pytest.approx(0.75)
+    assert reference[1950, 0] == pytest.approx(0.75)
+    assert reference[2350, 0] != pytest.approx(0.75)
     native = synth.PersistentSynth(definition, voices=1)
-    before = native.advance([a for a in actions if a.tick < 16000], 0, 16000)
+    before = native.advance([a for a in actions if a.tick < reuse_at], 0, reuse_at)
     snapshot = native.snapshot()
-    tail_actions = [a for a in actions if a.tick >= 16000]
-    tail = native.advance(tail_actions, 16000, 48000)
+    tail_actions = [a for a in actions if a.tick >= reuse_at]
+    tail = native.advance(tail_actions, reuse_at, 48000)
     native.restore(snapshot)
-    np.testing.assert_array_equal(native.advance(tail_actions, 16000, 48000), tail)
+    np.testing.assert_array_equal(native.advance(tail_actions, reuse_at, 48000), tail)
     check_audio(
         tmp_path / "latch-voice-reuse.wav", np.vstack((before, tail)), reference
     )

@@ -351,14 +351,19 @@ def test_tap_snapshot_rejects_damping_mode_and_memory_mismatches(
     with pytest.raises(ValueError, match="different live effect graph"):
         runtime.restore(wrong.snapshot())
     source = np.zeros((48000, 2))
-    source[[0, 23840]] = [0.2, -0.1]
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    source[[0, 1840]] = [0.2, -0.1]
+    actions = [audio_effects.InputEndAction(tick=1900, ordinal=0, input="main")]
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     actual = np.empty_like(source)
+    runtime.submit_effects(effects.native_live_actions(prepared, actions, 0, 48000))
     runtime.process_into(actual, [source])
     check_audio(tmp_path / "preserved.wav", actual, expected)
+    split = 1928
     for backend in ["numpy", "native"]:
         renderer = effects.OfflineEffects(prepared, backend)
-        before = renderer.advance({"main": source[:23928]}, [], 0, 23928)
+        before = renderer.advance({"main": source[:split]}, actions, 0, split)
         saved = renderer.snapshot()
         broken = saved.model_copy(deep=True)
         delay_state = broken.processors["echo"].tap_delay
@@ -371,7 +376,7 @@ def test_tap_snapshot_rejects_damping_mode_and_memory_mismatches(
         with pytest.raises(ValueError, match="damping"):
             renderer.restore(broken)
         assert renderer.snapshot() == saved
-        after = renderer.advance({"main": source[23928:]}, [], 23928, 48000)
+        after = renderer.advance({"main": source[split:]}, [], split, 48000)
         check_audio(
             tmp_path / f"preserved-{backend}.wav", np.vstack([before, after]), expected
         )

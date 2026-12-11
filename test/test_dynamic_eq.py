@@ -30,14 +30,16 @@ def graph(ratio: float = 4) -> audio_effects.EffectGraph:
     )
 
 
-def source_audio() -> np.ndarray:
+def source_audio(
+    burst_start: int = 12003, burst_end: int = 30007, input_end: int = 36003
+) -> np.ndarray:
     frames = np.arange(48000)
     time = frames / 48000
     low = 0.1 * np.sin(2 * np.pi * 100 * time)
-    peak = np.where((frames >= 12003) & (frames < 30007), 0.6, 0.02)
+    peak = np.where((frames >= burst_start) & (frames < burst_end), 0.6, 0.02)
     band = peak * np.sin(2 * np.pi * 1000 * time)
     source = np.column_stack([low + band, low * 0.5 + band * 0.1])
-    source[36003:] = 0
+    source[input_end:] = 0
     return source
 
 
@@ -83,6 +85,7 @@ def test_dynamic_eq_sweeps_q_and_scoped_frequency_through_warm_bypass(
     raw["processors"][0]["q"] = 0.5
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
+    raw["envelfos"]["motion"]["rate"] = "8"
     target = {"name": "bell", "parameter": "center_hz"}
     raw["modulation"]["parameters"][0].update(
         target=target, unit="hz", minimum=500, maximum=6000, default=1000
@@ -93,51 +96,59 @@ def test_dynamic_eq_sweeps_q_and_scoped_frequency_through_warm_bypass(
         points=[{"input": -1, "amount": -250}, {"input": 1, "amount": 250}],
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = source_audio()
+    q_at, center_at, cut_at, resume_at = 1501, 3751, 6002, 6752
+    ramp, split, input_end = 4500, 5979, 9003
+    source = source_audio(burst_start=3003, burst_end=7507, input_end=input_end)
     frames = np.arange(48000)
     center = (
         1000
-        + 3000 * np.clip((frames - 15003) / 18000, 0, 1)
-        + 250 * np.where((frames // 12000) % 2 == 0, 1, -1)
+        + 3000 * np.clip((frames - center_at) / ramp, 0, 1)
+        + 250 * np.where((frames // 3000) % 2 == 0, 1, -1)
     )
-    q = 0.5 + 1.5 * np.clip((frames - 6001) / 18000, 0, 1)
-    maximum = np.where(frames < 24007, 12, 3)
+    q = 0.5 + 1.5 * np.clip((frames - q_at) / ramp, 0, 1)
+    maximum = np.where(frames < cut_at, 12, 3)
     wet = bell_audio(source, moving_band(source, center, q), maximum=maximum)
     mix = (
-        1 - np.clip((frames - 15003) / 64, 0, 1) + np.clip((frames - 27007) / 64, 0, 1)
+        1
+        - np.clip((frames - center_at) / 64, 0, 1)
+        + np.clip((frames - resume_at) / 64, 0, 1)
     )
     expected = source + mix[:, None] * (wet - source)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=6001,
+            tick=q_at,
             ordinal=0,
             processor="bell",
             parameter="q",
             value=2,
-            duration_frames=18000,
+            duration_frames=ramp,
         ),
         audio_effects.ParameterAction(
-            tick=15003,
+            tick=center_at,
             ordinal=0,
             processor="bell",
             parameter="center_hz",
             value=4000,
-            duration_frames=18000,
+            duration_frames=ramp,
         ),
         audio_effects.BypassAction(
-            tick=15003, ordinal=1, processor="bell", bypassed=True
+            tick=center_at, ordinal=1, processor="bell", bypassed=True
         ),
         audio_effects.ParameterAction(
-            tick=24007, ordinal=0, processor="bell", parameter="maximum_cut_db", value=3
+            tick=cut_at,
+            ordinal=0,
+            processor="bell",
+            parameter="maximum_cut_db",
+            value=3,
         ),
         audio_effects.BypassAction(
-            tick=27007, ordinal=0, processor="bell", bypassed=False
+            tick=resume_at, ordinal=0, processor="bell", bypassed=False
         ),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     for backend in BACKENDS:
         renderer = effects.OfflineEffects(prepared, backend)
-        head = renderer.advance({"main": source[:23928]}, actions[:3], 0, 23928)
+        head = renderer.advance({"main": source[:split]}, actions[:3], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
@@ -146,11 +157,13 @@ def test_dynamic_eq_sweeps_q_and_scoped_frequency_through_warm_bypass(
         )
         other.restore(saved)
         actual = np.vstack(
-            [head, other.advance({"main": source[23928:]}, actions[3:], 23928, 48000)]
+            [head, other.advance({"main": source[split:]}, actions[3:], split, 48000)]
         )
         assert other.drained
         check_audio(tmp_path / f"{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

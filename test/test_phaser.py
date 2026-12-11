@@ -108,12 +108,18 @@ def test_phaser_fast_shared_sweeps_preserve_the_impulse_energy_bound(
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     source = np.zeros((48000, 2))
     source[0] = [1, 0.5]
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    actions = [audio_effects.InputEndAction(tick=1, ordinal=0, input="main")]
+    reference = effects.OfflineEffects(prepared)
+    expected = reference.advance({"main": source}, actions, 0, 48000)
+    assert reference.drained
     assert np.sum(expected**2) <= (1.25 / (1 - 0.95**2)) * (1 + 1e-10)
     actual = effects.OfflineEffects(prepared, "native").advance(
-        {"main": source}, [], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
-    callback, replay, _ = callback_audio(prepared, {"main": source}, [])
+    callback, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=173
+    )
+    assert drained
     check_audio(tmp_path / "fast-sweep-native.wav", actual, expected)
     check_audio(tmp_path / "fast-sweep-callback.wav", callback, expected)
     check_audio(tmp_path / "fast-sweep-replay.wav", replay, callback)

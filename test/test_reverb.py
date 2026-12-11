@@ -279,7 +279,7 @@ def test_reverb_retimes_and_replays_portable_state(
 def test_reverb_shared_envelfo_modulates_the_network(tmp_path: Path) -> None:
     raw = reverb_graph(predelay=0.001).model_dump(mode="json")
     raw.update(
-        envelfos={"motion": {"kind": "lfo", "shape": "sine", "rate": 3}},
+        envelfos={"motion": {"kind": "lfo", "shape": "sine", "rate": 24}},
         bindings=[{"kind": "envelfo", "name": "motion", "reference": "motion"}],
         modulation={
             "sources": [
@@ -312,9 +312,13 @@ def test_reverb_shared_envelfo_modulates_the_network(tmp_path: Path) -> None:
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     inputs = graph_audio(prepared.definition)
-    expected = effects.OfflineEffects(prepared).advance(inputs, [], 0, 48000)
-    actual = effects.OfflineEffects(prepared, "native").advance(inputs, [], 0, 48000)
-    callback, replay, _ = callback_audio(prepared, inputs, [])
+    actions = [audio_effects.StopAction(tick=9603, ordinal=0)]
+    expected = effects.OfflineEffects(prepared).advance(inputs, actions, 0, 48000)
+    actual = effects.OfflineEffects(prepared, "native").advance(
+        inputs, actions, 0, 48000
+    )
+    callback, replay, drained = callback_audio(prepared, inputs, actions, split=5003)
+    assert drained
     check_audio(tmp_path / "modulated-offline.wav", actual, expected)
     check_audio(tmp_path / "modulated-callback.wav", callback, expected)
     check_audio(tmp_path / "modulated-replay.wav", replay, callback)
