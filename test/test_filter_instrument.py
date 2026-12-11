@@ -105,9 +105,12 @@ def test_controls_lfos_independent_voices_and_snapshots_drive_filters(
     tmp_path: Path,
 ) -> None:
     raw = filter_score(kind).model_dump()
-    raw["body"]["voices" if kind == "synth" else "slots"][0]["processing"][
-        "filter_order"
-    ] = order
+    voice = raw["body"]["voices" if kind == "synth" else "slots"][0]
+    voice["processing"]["filter_order"] = order
+    voice["envelope"]["segments"][0]["duration"] = "1/400 s"
+    voice["envelope"]["release"][0]["duration"] = "1/32 s"
+    voice["bindings"][0]["smoothing"] = "1/800"
+    voice["envelfos"]["envelfo"]["rate"] = "16"
     if kind == "sampler":
         raw["body"]["settings"]["processing"]["filter_order"] = order
     document = (
@@ -115,11 +118,11 @@ def test_controls_lfos_independent_voices_and_snapshots_drive_filters(
     ).model_validate(raw)
     events = [
         onset(pitch=220).model_copy(update={"controls": {"tone": 0}}),
-        change(1001, 1, control="tone"),
-        onset(6001, "second", pitch=330).model_copy(update={"controls": {"tone": 0.3}}),
-        Release(tick=12001, ordinal=0, part="main", trigger_id="note"),
-        change(13001, 0, control="tone"),
-        Release(tick=18001, ordinal=0, part="main", trigger_id="second"),
+        change(251, 1, control="tone"),
+        onset(1501, "second", pitch=330).model_copy(update={"controls": {"tone": 0.3}}),
+        Release(tick=3001, ordinal=0, part="main", trigger_id="note"),
+        change(3251, 0, control="tone"),
+        Release(tick=4501, ordinal=0, part="main", trigger_id="second"),
     ]
     source = np.column_stack(
         [
@@ -141,14 +144,12 @@ def test_controls_lfos_independent_voices_and_snapshots_drive_filters(
             *document.body.settings.processing.filters,
         ]
     chunks: list[np.ndarray] = []
-    boundaries = sorted(
-        {0, 1001, 1002, 6123, 13002, 24001, 48000, *range(0, 48000, 997)}
-    )
+    boundaries = sorted({0, 251, 252, 1531, 3252, 6001, 48000, *range(0, 6001, 257)})
     for start, end in pairwise(boundaries):
         chunks.append(
             renderer.advance([a for a in actions if start <= a.tick < end], start, end)
         )
-        if end in (1002, 6123, 13002):
+        if end in (252, 1531, 3252):
             saved = renderer.snapshot().model_dump_json()
             if isinstance(prepared, synth.PreparedSynth):
                 restored = synth.OfflineSynth(prepared, backend)
@@ -162,23 +163,21 @@ def test_controls_lfos_independent_voices_and_snapshots_drive_filters(
             assert restored.snapshot().model_dump_json() == saved
             renderer = restored
     expected = np.zeros((48000, 2))
-    for start, pitch, held, initial in ((0, 220, 12001, 0), (6001, 330, 12000, 0.3)):
-        age = np.arange(held + 6000)
+    for start, pitch, held, initial in ((0, 220, 3001, 0), (1501, 330, 3000, 0.3)):
+        age = np.arange(held + 1500)
         tone = np.full(len(age), initial, dtype=np.float64)
         if start == 0:
-            tone = np.clip((age - 1001) / 240, 0, 1) - np.clip(
-                (age - 13001) / 240, 0, 1
-            )
+            tone = np.clip((age - 251) / 60, 0, 1) - np.clip((age - 3251) / 60, 0, 1)
         values = filters.parameters(definitions, 48000, len(age))
         values[:, 0, 0] = 500 + 3500 * tone
-        values[:, 0, 1] = 1 + 0.5 * np.sin(2 * np.pi * age / 12000)
+        values[:, 0, 1] = 1 + 0.5 * np.sin(2 * np.pi * age / 3000)
         audio = (
             np.sin(2 * np.pi * age * pitch / 48000)[:, None]
             if kind == "synth"
             else source[: len(age)].copy()
         )
         envelope = (
-            0.2 * np.minimum(age / 480, 1) * np.clip(1 - (age - held) / 6000, 0, 1)
+            0.2 * np.minimum(age / 120, 1) * np.clip(1 - (age - held) / 1500, 0, 1)
         )
         if order == processing.FilterOrder.after_amplitude:
             audio *= envelope[:, None]
@@ -205,14 +204,14 @@ def test_controls_lfos_independent_voices_and_snapshots_drive_filters(
                     [a for a in actions if start <= a.tick < end], start, end
                 )
             )
-            if end == 6123:
+            if end == 1531:
                 saved_runtime = persistent.snapshot()
                 persistent = synth.PersistentSynth(prepared, voices=4)
                 persistent.restore(saved_runtime)
         check_audio(
             tmp_path / "persistent-filter-order.wav", np.concatenate(blocks), expected
         )
-    assert not np.any(actual[24001:])
+    assert not np.any(actual[6001:])
     assert renderer.snapshot().voices == []
 
 
