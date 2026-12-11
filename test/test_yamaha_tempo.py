@@ -8,6 +8,7 @@ from test_yamaha_instrument import instrument
 from ufor import synth_trace
 from ufor.control import TempoMap
 from ufor.events import Trigger
+from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.synth import SynthInstrumentScore
 
 from enge import yamaha_instrument
@@ -48,10 +49,10 @@ def test_yamaha_beat_sources_follow_host_tempo_and_restore(
     clock = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": "0", "beat": "0", "bpm": "120"},
-                {"at_seconds": "1/4", "beat": "1/2", "bpm": "60"},
-                {"at_seconds": "1/2", "beat": "3/4", "bpm": "60", "running": False},
-                {"at_seconds": "3/4", "beat": "8", "bpm": "120"},
+                {"at_seconds": "0", "beat": "0", "bpm": "1200"},
+                {"at_seconds": "1/40", "beat": "1/2", "bpm": "600"},
+                {"at_seconds": "1/20", "beat": "3/4", "bpm": "600", "running": False},
+                {"at_seconds": "3/40", "beat": "8", "bpm": "1200"},
             ]
         }
     )
@@ -62,18 +63,21 @@ def test_yamaha_beat_sources_follow_host_tempo_and_restore(
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
     engine = yamaha_instrument.OfflineYamaha(definition, tempo_map=clock)
-    first = engine.advance(actions, 0, 24000)
+    split, stop = 2400, 4800
+    first = engine.advance(actions, 0, split)
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
     )
-    tail = engine.advance([], 24000, 48000)
+    tail = engine.advance([], split, stop)
     replay = yamaha_instrument.OfflineYamaha(definition, tempo_map=clock)
     replay.restore(saved)
-    check_audio(
-        tmp_path / "beat-replay.wav",
-        np.concatenate([first, replay.advance([], 24000, 48000)]),
-        np.concatenate([first, tail]),
+    restored_tail = np.concatenate(
+        [
+            replay.advance([], split, 3601),
+            replay.advance([], 3601, stop),
+        ]
     )
+    np.testing.assert_allclose(restored_tail, tail, rtol=0, atol=1e-15)
     foreign = yamaha_instrument.OfflineYamaha(
         definition,
         tempo_map=TempoMap.model_validate(
@@ -87,22 +91,33 @@ def test_yamaha_beat_sources_follow_host_tempo_and_restore(
     plain = document.model_dump(mode="json")
     plain["body"]["voices"][0].update(envelfos={}, bindings=[], modulation={})
     baseline = SynthInstrumentScore.model_validate(plain)
-    expected = yamaha_instrument.OfflineYamaha(
+    expected = np.zeros((48000, 2))
+    expected[:stop] = yamaha_instrument.OfflineYamaha(
         yamaha_instrument.prepare(baseline)
-    ).advance(synth_trace.prepare(baseline.body, events, seed=0).actions, 0, 48000)
-    seconds = np.arange(48000) / 48000
+    ).advance(synth_trace.prepare(baseline.body, events, seed=0).actions, 0, stop)
+    seconds = np.arange(stop) / 48000
     beats = (
-        2 * np.minimum(seconds, 0.25)
-        + np.clip(seconds - 0.25, 0, 0.25)
-        + 2 * np.maximum(seconds - 0.75, 0)
+        20 * np.minimum(seconds, 0.025)
+        + 10 * np.clip(seconds - 0.025, 0, 0.025)
+        + 20 * np.maximum(seconds - 0.075, 0)
     )
     if generator == "lfo":
-        beats[36000:] += 7.25
+        beats[3600:] += 7.25
         signal = 0.5 + 0.5 * np.sin(2 * np.pi * beats)
     else:
         signal = beats / 2
+    expected[:stop] *= signal[:, None]
+    retirement = VoiceRetirement(
+        tick=stop,
+        ordinal=0,
+        voice_id=saved.voices[0].voice_id,
+        cause=RetirementCause.transport_stop,
+        action="stop",
+    )
     check_audio(
         tmp_path / "beat-source.wav",
-        np.concatenate([first, tail]),
-        expected * signal[:, None],
+        np.concatenate(
+            [first, restored_tail, replay.advance([retirement], stop, 48000)]
+        ),
+        expected,
     )
