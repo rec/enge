@@ -86,13 +86,16 @@ def test_fractional_delay_retains_the_oldest_interpolation_sample(
     source = source_audio()
     positions = np.column_stack([np.arange(48000) - 3.25] * 2)
     expected = delayed(source, positions)
+    stop = 2403
+    expected[stop:] = 0
+    actions = [audio_effects.StopAction(tick=stop, ordinal=0)]
     reference = effects.OfflineEffects(definition).advance(
-        {"main": source}, [], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
-    actual, replay = callback_audio(definition, [], 24001)
+    actual, replay = callback_audio(definition, actions, 1201)
     check_audio(tmp_path / "fractional-reference.wav", reference, expected)
     check_audio(tmp_path / "fractional-callback.wav", actual, expected)
-    check_audio(tmp_path / "fractional-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_chorus_moves_continuously_between_samples_with_stereo_phase(
@@ -103,7 +106,7 @@ def test_chorus_moves_continuously_between_samples_with_stereo_phase(
         base_delay_seconds=200.25 / 48000,
         depth_seconds=40.5 / 48000,
         maximum_delay_seconds=250.75 / 48000,
-        rate_hz=5,
+        rate_hz=20,
         channel_phase_offsets=[0, 0.25],
     )
     definition = effects.prepare(
@@ -114,16 +117,19 @@ def test_chorus_moves_continuously_between_samples_with_stereo_phase(
     )
     source = source_audio()
     frames = np.arange(48000)
-    phases = frames[:, None] * 5 / 48000 + [0, 0.25]
+    phases = frames[:, None] * 20 / 48000 + [0, 0.25]
     positions = frames[:, None] - 200.25 - 40.5 * np.sin(2 * np.pi * phases)
     expected = delayed(source, positions)
+    stop = 6003
+    expected[stop:] = 0
+    actions = [audio_effects.StopAction(tick=stop, ordinal=0)]
     reference = effects.OfflineEffects(definition).advance(
-        {"main": source}, [], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
-    actual, replay = callback_audio(definition, [], 17003)
+    actual, replay = callback_audio(definition, actions, 3001)
     check_audio(tmp_path / "chorus-reference.wav", reference, expected)
     check_audio(tmp_path / "chorus-callback.wav", actual, expected)
-    check_audio(tmp_path / "chorus-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize("overlap", [False, True])
@@ -139,9 +145,10 @@ def test_tap_retimes_from_the_current_read_head_mixture(
         ),
         48000,
     )
-    actions = [
+    retime_at, overlap_at, split, stop = 1200, 1223, 1231, 3603
+    actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12000,
+            tick=retime_at,
             ordinal=0,
             processor="delay",
             parameter="delay_seconds",
@@ -151,37 +158,51 @@ def test_tap_retimes_from_the_current_read_head_mixture(
     if overlap:
         actions.append(
             audio_effects.ParameterAction(
-                tick=12023,
+                tick=overlap_at,
                 ordinal=0,
                 processor="delay",
                 parameter="delay_seconds",
                 value=41.5 / 48000,
             )
         )
+    actions.append(audio_effects.StopAction(tick=stop, ordinal=0))
     source = source_audio()
     frames = np.arange(48000)
-    old = np.clip(1 - (frames - 12000) / 64, 0, 1)
+    old = np.clip(1 - (frames - retime_at) / 64, 0, 1)
     middle = 1 - old
     if overlap:
-        middle[12023:] = 23 / 64 * np.clip(1 - (frames[12023:] - 12023) / 64, 0, 1)
+        middle[overlap_at:] = (
+            23 / 64 * np.clip(1 - (frames[overlap_at:] - overlap_at) / 64, 0, 1)
+        )
     newest = 1 - old - middle
     expected = sum(
         w[:, None] * delayed(source, np.column_stack([frames - d] * 2))
         for w, d in [(old, 31.25), (middle, 83.75), (newest, 41.5)]
     )
+    expected[stop:] = 0
     renderer = effects.OfflineEffects(definition)
-    head = renderer.advance({"main": source[:12031]}, actions, 0, 12031)
+    head = renderer.advance(
+        {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
+    )
     saved = effects.EffectSnapshot.model_validate_json(
         renderer.snapshot().model_dump_json()
     )
     renderer.restore(saved)
     reference = np.concatenate(
-        [head, renderer.advance({"main": source[12031:]}, [], 12031, 48000)]
+        [
+            head,
+            renderer.advance(
+                {"main": source[split:]},
+                [a for a in actions if a.tick >= split],
+                split,
+                48000,
+            ),
+        ]
     )
-    actual, replay = callback_audio(definition, actions, 12031)
+    actual, replay = callback_audio(definition, actions, split)
     check_audio(tmp_path / "retime-reference.wav", reference, expected)
     check_audio(tmp_path / "retime-callback.wav", actual, expected)
-    check_audio(tmp_path / "retime-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 def test_samplewise_retiming_reuses_its_prepared_read_heads(tmp_path: Path) -> None:
@@ -197,9 +218,10 @@ def test_samplewise_retiming_reuses_its_prepared_read_heads(tmp_path: Path) -> N
         ),
         48000,
     )
-    actions = [
+    split = 2465
+    actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=24000 + i,
+            tick=2400 + i,
             ordinal=0,
             processor="delay",
             parameter="delay_seconds",
@@ -207,10 +229,11 @@ def test_samplewise_retiming_reuses_its_prepared_read_heads(tmp_path: Path) -> N
         )
         for i in range(130)
     ]
+    actions.append(audio_effects.StopAction(tick=4803, ordinal=0))
     source = source_audio()
     renderer = effects.OfflineEffects(definition)
     head = renderer.advance(
-        {"main": source[:24065]}, [a for a in actions if a.tick < 24065], 0, 24065
+        {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
     )
     saved = effects.EffectSnapshot.model_validate_json(
         renderer.snapshot().model_dump_json()
@@ -220,14 +243,14 @@ def test_samplewise_retiming_reuses_its_prepared_read_heads(tmp_path: Path) -> N
         [
             head,
             renderer.advance(
-                {"main": source[24065:]},
-                [a for a in actions if a.tick >= 24065],
-                24065,
+                {"main": source[split:]},
+                [a for a in actions if a.tick >= split],
+                split,
                 48000,
             ),
         ]
     )
     # Keep blocks short enough that each complete action batch fits the native queue.
-    actual, replay = callback_audio(definition, actions, 24065)
+    actual, replay = callback_audio(definition, actions, split)
     check_audio(tmp_path / "dense-retime.wav", actual, reference)
-    check_audio(tmp_path / "dense-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
