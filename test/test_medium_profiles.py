@@ -4,8 +4,8 @@ from typing import Literal
 import numpy as np
 import pytest
 from test_convolution import convolution_graph, direct_convolution
+from test_modulated_multitap import replay_audio
 from test_persistent_effects import callback_audio
-from test_resonant_delay import replay_resonance
 from test_synth import check_audio
 from ufor import audio_effects
 from ufor.samples.processing import (
@@ -53,7 +53,7 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
     phases = 2 * np.pi * frames[:, None] * np.array([60, 1000, 8000]) / rate
     signal = np.sin(phases).sum(axis=1)
     source = np.column_stack([0.06 * signal, 0.1 * signal])
-    end = 32001
+    end = 7201
     source[end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=end, ordinal=0, input="main")
@@ -63,11 +63,12 @@ def test_voice_channel_coloration_reduces_rumble_and_treble(
     expected = effects.OfflineEffects(prepared).advance(
         {"main": source}, actions, 0, rate
     )
-    window = slice(9600, 19200)
+    # This window contains an integer number of periods of all three tones.
+    window = slice(2400, 4800)
     energy = np.abs(expected[window, 0] @ np.exp(-1j * phases[window]))
     assert energy[0] < 0.2 * energy[1]
     assert energy[2] < 0.4 * energy[1]
-    replay_resonance(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=4801)
 
 
 def test_vinyl_surface_input_keeps_its_own_level_and_end(tmp_path: Path) -> None:
@@ -138,12 +139,12 @@ def test_vinyl_surface_input_keeps_its_own_level_and_end(tmp_path: Path) -> None
     )
     phase = 2 * np.pi * np.arange(rate) / rate
     source = 0.2 * np.column_stack([np.sin(300 * phase), np.sin(5600 * phase)])
-    source[27001:] = 0
+    source[4001:] = 0
     surface = np.random.default_rng(42).uniform(-0.2, 0.2, (rate, 2))
-    surface[35001:] = 0
+    surface[7001:] = 0
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=27001, ordinal=0, input="main"),
-        audio_effects.InputEndAction(tick=35001, ordinal=0, input="surface"),
+        audio_effects.InputEndAction(tick=4001, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=7001, ordinal=0, input="surface"),
     ]
     expected = (
         effects.OfflineEffects(effects.prepare(program, rate)).advance(
@@ -158,7 +159,7 @@ def test_vinyl_surface_input_keeps_its_own_level_and_end(tmp_path: Path) -> None
         actual = renderer.advance(inputs, actions, 0, rate)
         assert renderer.drained
         check_audio(tmp_path / f"vinyl-{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    actual, replay, drained = callback_audio(prepared, inputs, actions, split=4801)
     assert drained
     check_audio(tmp_path / "vinyl-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)
