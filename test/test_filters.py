@@ -252,6 +252,28 @@ def test_extreme_positive_q_remains_finite(
     expected = np.zeros_like(source)
     expected[0] = 1 if q < 1 else 0
     check_audio(tmp_path / "extreme-q.wav", actual, expected)
+    split = 97
+    replay_end = 257
+    first, checkpoint = filters.filter_samples(
+        [definition],
+        filters.initial_states([definition], 1),
+        source[:split],
+        filters.parameters([definition], 48000, split),
+        48000,
+        backend,
+    )
+    restored = [
+        filters.FilterState.model_validate_json(s.model_dump_json()) for s in checkpoint
+    ]
+    second, _ = filters.filter_samples(
+        [definition],
+        restored,
+        source[split:replay_end],
+        filters.parameters([definition], 48000, replay_end - split),
+        48000,
+        backend,
+    )
+    np.testing.assert_array_equal(np.concatenate([first, second]), actual[:replay_end])
 
 
 @pytest.mark.parametrize("invalid", ["response", "state", "parameters", "cutoff", "q"])

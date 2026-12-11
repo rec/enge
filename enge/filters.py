@@ -171,8 +171,8 @@ def filter_samples(
         raise ValueError(f"Unknown filter backend: {backend}")
     audio = np.array(samples, dtype=np.float64, copy=True)
     for j, response in enumerate(responses):
-        s1, s2 = memory[j, :, 0].copy(), memory[j, :, 1].copy()
         if response == 4:
+            s1, s2 = memory[j, :, 0].copy(), memory[j, :, 1].copy()
             for i, (b0, b1, b2, a1, a2) in enumerate(values[:, j]):
                 current = audio[i]
                 result = b0 * current + s1
@@ -180,29 +180,39 @@ def filter_samples(
                 audio[i] = result
             memory[j, :, 0], memory[j, :, 1] = s1, s2
             continue
-        for i, (cutoff, q) in enumerate(values[:, j, :2]):
-            g = tan(pi * float(cutoff) / rate)
+        # Coefficients change per frame and are shared by all channel states.
+        coefficients: list[tuple[float, float, float, float, float, float]] = []
+        for cutoff, q in values[:, j, :2].tolist():
+            g = tan(pi * cutoff / rate)
             if q < 1:
-                d = float(q) * (1 + g * g) + g
-                a1 = float(q) / d
+                d = q * (1 + g * g) + g
+                a1 = q / d
             else:
-                a1 = 1 / (1 + g * (g + 1 / float(q)))
+                d = 1.0
+                a1 = 1 / (1 + g * (g + 1 / q))
             a2 = g * a1
-            a3 = g * a2
-            v3 = audio[i] - s2
-            v1 = a1 * s1 + a2 * v3
-            v2 = s2 + a2 * s1 + a3 * v3
-            band = s1 / d + (g / d) * v3 if q < 1 else v1 / q
-            if response == 0:
-                audio[i] = v2
-            elif response == 1:
-                audio[i] = audio[i] - band - v2
-            elif response == 2:
-                audio[i] = band
-            else:
-                audio[i] -= band
-            s1, s2 = 2 * v1 - s1, 2 * v2 - s2
-        memory[j, :, 0], memory[j, :, 1] = s1, s2
+            coefficients.append((q, a1, a2, g * a2, d, g / d))
+        for channel, (s1, s2) in zip(
+            range(audio.shape[1]), memory[j].tolist(), strict=True
+        ):
+            column = audio[:, channel]
+            for i, (sample, (q, a1, a2, a3, d, scaled_g)) in enumerate(
+                zip(column.tolist(), coefficients, strict=True)
+            ):
+                v3 = sample - s2
+                v1 = a1 * s1 + a2 * v3
+                v2 = s2 + a2 * s1 + a3 * v3
+                band = s1 / d + scaled_g * v3 if q < 1 else v1 / q
+                if response == 0:
+                    column[i] = v2
+                elif response == 1:
+                    column[i] = sample - band - v2
+                elif response == 2:
+                    column[i] = band
+                else:
+                    column[i] = sample - band
+                s1, s2 = 2 * v1 - s1, 2 * v2 - s2
+            memory[j, channel] = s1, s2
     if not np.all(np.isfinite(audio)) or not np.all(np.isfinite(memory)):
         raise ValueError("Non-finite filter output or state")
     return audio, restored_states(memory)
