@@ -77,6 +77,43 @@ The local reports are `target/faster-tests-combined-current.xml`,
 `target/faster-tests-combined-six-workers.xml`, and
 `target/faster-tests-combined-retained.xml`, with corresponding `.time` files.
 
+## Broader timing at `e72a739`
+
+The six-worker run passed 1,088 routine cases across 104 changed groups in
+39.82 seconds elapsed and 225.41 aggregate CPU seconds. These groups account
+for about 76% of the historical report's summed testcase time.
+
+A separate seven-case serial comparison used the allocation-audit builds at
+`12af5f6` and `e72a739`. It covered TX81Z release, effect automation, slew,
+named envelopes, sampler Patch state, reflections, and instrument filters.
+Both runs passed. Elapsed time fell from 39.57 to 3.61 seconds and aggregate
+CPU fell from 39.11 to 3.57 seconds. This comparison measures the selected
+cases, including their updated fixture durations and rate parameters.
+
+The local reports are `target/faster-tests-broad-current.xml`,
+`target/faster-tests-matched-sample-baseline.xml`, and
+`target/faster-tests-matched-sample-current.xml`, with corresponding
+`.time` files.
+
+The first full routine run at this revision took 152.23 seconds elapsed and
+847.53 aggregate CPU seconds with six workers and allocation auditing.
+It recorded 3,621 passed, 29 skipped, and one failure. The multiband
+callback recovery test still called a fixture without its required input-end
+frame. Commit `126dd0b` corrected the call and the focused retest passed.
+
+The full run took about one sixth of the historical 975.89 seconds elapsed.
+The historical worker count and aggregate CPU are unverified. The seven-case
+comparison underestimated the work still in the routine selection. Continue
+with changed-case runs and use the full run's report to prioritize changes
+before timing the entire suite again.
+
+The largest remaining groups by summed testcase time were overlapping
+microtuned Yamaha notes (19.8 s), the WT11 stored bias domain (19.8 s),
+automated waveshaping (11.3 s), phaser after waveshaping (11.3 s), and
+audio detector hold (10.6 s). The full timing and results are in
+`target/faster-tests-routine-full-6w.time` and
+`target/faster-tests-routine-full-6w.xml`.
+
 ## Additional work beyond the prompt
 
 None.
