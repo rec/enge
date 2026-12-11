@@ -168,14 +168,14 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     if kind == "grain":
         raw["processors"][0].update(lookback_seconds=0.005, density_hz=90)
     if kind == "octave":
-        raw["processors"][0]["release_seconds"] = 0.003
+        raw["processors"][0]["release_seconds"] = 0.0015
     if kind in ("damped-tap", "matrix-delay"):
         raw["processors"][0]["delay_seconds"] = 0.001
     raw["envelfos"]["motion"] = {
         "kind": "envelope",
         "initial": 0,
-        "segments": [{"duration": "1/40 s", "to": 1}, {"duration": None}],
-        "release": [{"duration": "1/40 s", "to": 0}],
+        "segments": [{"duration": "1/100 s", "to": 1}, {"duration": None}],
+        "release": [{"duration": "1/100 s", "to": 0}],
     }
     raw["modulation"]["sources"][0]["minimum"] = 0
     raw["modulation"]["routes"][0]["points"] = [
@@ -185,7 +185,7 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
-    input_end = 2403 if kind == "grain" else 1203
+    input_end = 2403 if kind == "grain" else 603
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
@@ -267,9 +267,9 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
     )
     raw = graph.model_dump(mode="json")
     raw["maximum_block_frames"] = 48000
-    split, stop = 1193, 3600
+    split, stop, speed = 593, 1800, 2
     if kind == "grain":
-        split, stop = 2393, 6000
+        split, stop, speed = 2393, 6000, 1
         raw["processors"][0].update(
             density_hz=150,
             lookback_seconds=0.005,
@@ -279,27 +279,27 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
         )
         raw["modulation"]["parameters"][0]["maximum"] = 0.08
     elif "motion" in raw.get("envelfos", {}):
-        raw["envelfos"]["motion"]["rate"] = "40"
+        raw["envelfos"]["motion"]["rate"] = "80"
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
     name = graph.processors[0].name
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=split - 690,
+            tick=split - 690 // speed,
             ordinal=0,
             processor=name,
             parameter="mix",
             value=0.35,
-            duration_frames=1200,
+            duration_frames=1200 // speed,
         ),
         audio_effects.ParameterAction(
-            tick=split + 714,
+            tick=split + 714 // speed,
             ordinal=0,
             processor=name,
             parameter="mix",
             value=0.8,
-            duration_frames=230,
+            duration_frames=230 // speed,
         ),
         audio_effects.StopAction(tick=stop, ordinal=0),
     ]
