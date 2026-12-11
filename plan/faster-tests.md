@@ -295,6 +295,7 @@ they compare audio.
 | `5c6a3db` | 198 | 3.42 s | 3.32 s | The same pinned and dynamic cases after reusing held DX7 operator attenuation |
 | `aadae75` | 167 | 3.01 s | 2.91 s | Pinned OPZ output, both phase observation orders, large increments, and feedback after restore |
 | `626b9e0` | 4 | 3.35 s | 2.35 s | Delayed and same-frame event capacity limits in all three renderers, plus both native clock range errors |
+| `81add85` | 188 | 4.13 s | 3.80 s | Exact pinned and dynamic TX81Z output, controller attenuation and saturation, and WT11 restore |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -451,6 +452,25 @@ history indexing passed all 19 affected cases. The matched selection used
 11.16 CPU seconds before and 11.17 after, so the prototype was discarded.
 Reports are `target/faster-tests-native-wave-taps-{before,after}.xml`
 with corresponding `.time` files.
+
+## Closeout
+
+The final slice keeps TX81Z note attenuation in integer units through
+gain staging and into the Rust operator kernel. The generic gain-based
+operator entry points retain their input conversion. The 188-case
+comparison passed with callback allocation auditing on the same build
+profile. Elapsed time fell from 4.49 to 4.29 seconds. Reports are
+`target/faster-tests-tx81z-level-{before,after}.xml` with corresponding
+`.time` files.
+
+Work closed after this slice at the user's request. The last full routine
+run passed 3,609 tests with 29 skips in 81.89 seconds elapsed and 471.49 CPU
+seconds. The separate 162-case qualification run passed in 4.43 seconds
+elapsed and 4.36 CPU seconds. The elapsed target was met, with about a 12×
+speedup against the original full report. The later 206-group comparison
+and subsequent focused checks cover changed tests. The original full
+aggregate CPU baseline and a final matched whole-suite CPU speedup remain
+unmeasured.
 
 ## Additional work beyond the prompt
 
