@@ -29,6 +29,7 @@ def test_phaser_matches_the_allpass_and_feedback_transfer_function(
 ) -> None:
     prepared = effects.prepare(phaser_graph(feedback, mix), 48000)
     assert prepared.latency_frames == 0
+    settled, input_end = 4800, 9600
     time = np.arange(48000) / 48000
     source = np.column_stack(
         [
@@ -36,7 +37,13 @@ def test_phaser_matches_the_allpass_and_feedback_transfer_function(
             for a, f in [(0.3, frequency), (0.2, 2 * frequency)]
         ]
     )
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    source[input_end:] = 0
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
+    ]
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, actions, 0, 48000
+    )
     g = tan(pi * 800 / 48000)
     a = (g - 1) / (g + 1)
     for c, (amplitude, f) in enumerate([(0.3, frequency), (0.2, 2 * frequency)]):
@@ -45,14 +52,17 @@ def test_phaser_matches_the_allpass_and_feedback_transfer_function(
         transfer /= 1 - feedback * z * transfer
         response = amplitude * (1 - mix + mix * transfer)
         measured = 2 * np.mean(
-            expected[24000:, c] * np.exp(-2j * pi * f * time[24000:])
+            expected[settled:input_end, c]
+            * np.exp(-2j * pi * f * time[settled:input_end])
         )
         assert abs(measured - response) < 1e-10
     actual = effects.OfflineEffects(prepared, "native").advance(
-        {"main": source}, [], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
-    callback, replay, drained = callback_audio(prepared, {"main": source}, [])
-    assert not drained
+    callback, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=settled
+    )
+    assert drained
     check_audio(tmp_path / "response-native.wav", actual, expected)
     check_audio(tmp_path / "response-callback.wav", callback, expected)
     check_audio(tmp_path / "response-replay.wav", replay, callback)
@@ -254,14 +264,15 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
     reference = effects.prepare(phaser_graph(0.5), 48000)
     prepared = effects.prepare(graph, 48000)
     assert prepared.latency_frames == 48
+    split, input_end = 4203, 7800
     source = np.column_stack(
         [0.3 * np.cos(np.arange(48000) * f / 48000) for f in (631, 997)]
     )
-    source[36000:] = 0
+    source[input_end:] = 0
     delayed = np.concatenate((np.zeros((48, 2)), source[:-48]))
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12003,
+            tick=1403,
             ordinal=0,
             processor="phase",
             parameter="center_hz",
@@ -269,10 +280,10 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
             duration_frames=512,
         ),
         audio_effects.BypassAction(
-            tick=18000, ordinal=0, processor="phase", bypassed=True
+            tick=2400, ordinal=0, processor="phase", bypassed=True
         ),
         audio_effects.ParameterAction(
-            tick=20003,
+            tick=2803,
             ordinal=0,
             processor="phase",
             parameter="depth_cents",
@@ -280,10 +291,10 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
             duration_frames=256,
         ),
         audio_effects.BypassAction(
-            tick=22000, ordinal=0, processor="phase", bypassed=False
+            tick=3300, ordinal=0, processor="phase", bypassed=False
         ),
         audio_effects.ParameterAction(
-            tick=23920,
+            tick=split - 8,
             ordinal=0,
             processor="phase",
             parameter="center_hz",
@@ -291,14 +302,14 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
             duration_frames=512,
         ),
         audio_effects.ParameterAction(
-            tick=25000,
+            tick=5400,
             ordinal=0,
             processor="phase",
             parameter="sweep",
             value=0.5,
             duration_frames=512,
         ),
-        audio_effects.InputEndAction(tick=36000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     expected = effects.OfflineEffects(reference).advance(
         {"main": delayed},
@@ -317,7 +328,7 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         first = effects.OfflineEffects(prepared, origin)
         head = first.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
+            {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
@@ -325,16 +336,18 @@ def test_phaser_after_waveshaping_aligns_controls_and_portable_state(
         second = effects.OfflineEffects(prepared, target)
         second.restore(saved)
         tail = second.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {"main": source[split:]},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         assert second.drained
         check_audio(
             tmp_path / f"latent-{origin}.wav", np.concatenate((head, tail)), expected
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "latent-callback.wav", actual, expected)
     check_audio(tmp_path / "latent-replay.wav", replay, actual)

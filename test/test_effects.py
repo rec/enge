@@ -41,20 +41,25 @@ def waveshaper_graph(maximum_block_frames: int = 48000) -> audio_effects.EffectG
 
 def test_waveshaper_matches_native_and_automates_drive(tmp_path: Path) -> None:
     prepared = effects.prepare(waveshaper_graph(), 48000)
-    source = np.column_stack([np.linspace(-2, 2, 48000)] * 2)
-    action = audio_effects.ParameterAction(
-        tick=24000,
-        ordinal=0,
-        processor="clip",
-        parameter="drive",
-        value=4,
-        duration_frames=64,
-    )
+    input_end = 6000
+    source = np.zeros((48000, 2))
+    source[:input_end] = np.linspace(-2, 2, input_end)[:, None]
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.ParameterAction(
+            tick=3000,
+            ordinal=0,
+            processor="clip",
+            parameter="drive",
+            value=4,
+            duration_frames=64,
+        ),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
+    ]
     reference = effects.OfflineEffects(prepared).advance(
-        {"main": source}, [action], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
     native = effects.OfflineEffects(prepared, "native").advance(
-        {"main": source}, [action], 0, 48000
+        {"main": source}, actions, 0, 48000
     )
 
     check_audio(tmp_path / "soft-clip.wav", native, reference)
