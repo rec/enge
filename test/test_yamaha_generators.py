@@ -95,12 +95,12 @@ def test_yamaha_envelope_release_obeys_minimum_hold_and_restores(
 ) -> None:
     raw = instrument(kind).model_dump(mode="json")
     template = raw["body"]["voices"][0]
-    template["minimum_hold_seconds"] = "3/4"
+    template["minimum_hold_seconds"] = "3/40"
     template["envelfos"] = {
         "level": {
             "kind": "envelope",
-            "segments": [{"duration": "1/4 s", "to": 1}],
-            "release": [{"duration": "1/4 s", "to": 0}],
+            "segments": [{"duration": "1/40 s", "to": 1}],
+            "release": [{"duration": "1/40 s", "to": 0}],
         }
     }
     template["bindings"] = [
@@ -115,44 +115,65 @@ def test_yamaha_envelope_release_obeys_minimum_hold_and_restores(
     document = SynthInstrumentScore.model_validate(raw)
     events = [
         Trigger(tick=0, ordinal=0, part="main", trigger_id="note", key=69, velocity=1),
-        Release(tick=12000, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=1200, ordinal=0, part="main", trigger_id="note"),
     ]
     changes = [
         EnvelfoChange(
             tick=t, ordinal=0, part="main", trigger_id="note", name="level", action=a
         )
-        for t, a in [(6000, "pause"), (9000, "resume")]
+        for t, a in [(600, "pause"), (900, "resume")]
     ]
     plain = document.model_dump(mode="json")
     plain["body"]["voices"][0].update(envelfos={}, bindings=[], modulation={})
-    expected = render(SynthInstrumentScore.model_validate(plain), events)
-    release_at = 12000 if timing == "event" else 36000
-    elapsed = np.arange(48000) - np.clip(np.arange(48000) - 6000, 0, 3000)
-    signal = np.minimum(elapsed / 12000, 1)
+    split, stop = 751, 4801
+    expected = np.zeros((48000, 2))
+    expected[:stop] = render(SynthInstrumentScore.model_validate(plain), events, stop)
+    release_at = 1200 if timing == "event" else 3600
+    frames = np.arange(stop)
+    elapsed = frames - np.clip(frames - 600, 0, 300)
+    signal = np.minimum(elapsed / 1200, 1)
     at_release = signal[release_at]
     signal[release_at:] = at_release * np.maximum(
-        0, 1 - np.arange(48000 - release_at) / 12000
+        0, 1 - (frames[release_at:] - release_at) / 1200
     )
+    expected[:stop] *= signal[:, None]
     engine = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
     actions = synth_trace.prepare(
         document.body, sorted([*events, *changes], key=lambda e: e.tick), seed=0
     ).actions
-    first = engine.advance([a for a in actions if a.tick < 7500], 0, 7500)
+    first = engine.advance([a for a in actions if a.tick < split], 0, split)
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
     )
-    later = [a for a in actions if a.tick >= 7500]
-    tail = engine.advance(later, 7500, 48000)
+    later = [a for a in actions if a.tick >= split]
+    tail = engine.advance(later, split, stop)
     engine.restore(saved)
-    check_audio(
-        tmp_path / "release-replay.wav",
-        np.concatenate([first, engine.advance(later, 7500, 48000)]),
-        np.concatenate([first, tail]),
+    replay_split = 2101
+    replay = np.concatenate(
+        [
+            engine.advance(
+                [a for a in later if a.tick < replay_split], split, replay_split
+            ),
+            engine.advance(
+                [a for a in later if a.tick >= replay_split], replay_split, stop
+            ),
+        ]
     )
+    np.testing.assert_allclose(replay, tail, rtol=0, atol=1e-15)
+    retirements = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, v in enumerate(engine.snapshot().voices)
+    ]
     check_audio(
         tmp_path / "release-level.wav",
-        np.concatenate([first, tail]),
-        expected * signal[:, None],
+        np.concatenate([first, replay, engine.advance(retirements, stop, 48000)]),
+        expected,
     )
 
 
