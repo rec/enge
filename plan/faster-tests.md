@@ -286,10 +286,18 @@ they compare audio.
 | `2d63ff1` | 1 | 4.15 s | 2.56 s | Independent highpass and notch transfer functions, passband, drain, and both snapshot directions |
 | `173fc3b` | 2 | 3.19 s | 2.17 s | Independent telephone and radio transfer functions, radio oversampling, passband, and portable restore |
 | `c7cc7b2` | 3 | 4.43 s | 2.66 s | Reverb and delay sidechain attack and release, portable retiming in both directions, callback replay, and invalid snapshot rejection |
+| `a62abd6` | 6 | 4.89 s | 3.05 s | Independent sampler bus reference across both offline restore paths and native live, with the full-length identity scenario |
+| `05a5c44` | 4 | 5.81 s | 3.83 s | Synth, FM, fractional Envelfo delivery, and sampler asset traversal from unit-authored scores across three backends |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
 renderers and their restore paths.
+
+The sampler bus change combines twelve backend cases into six scenarios.
+Both offline snapshot paths compare directly to the independent signal,
+and native live still renders the same six scenarios. The unit-authored
+score checks combine twelve cases into four scenarios with a canonical
+reference shared across all three playback paths.
 
 All 116 TX81Z envelope profiles still verify every attenuation and
 compare release continuation after a JSON round trip. The eight original
@@ -353,6 +361,13 @@ whole-suite cost at that setting remains unknown. Reports are
 `target/faster-tests-runner-changed-{3w,6w}.xml` with corresponding
 `.time` files.
 
+At `05a5c44` the same 206 groups passed again with six workers. The combined
+scenarios reduced the case count from 1,438 to 1,428 while retaining the
+backend comparisons. The run took 38.19 seconds elapsed and 215.43 CPU
+seconds, down from 43.08 and 243.12 seconds, respectively. This is an 11%
+CPU saving on the changed groups. The report is
+`target/faster-tests-runner-changed-latest-6w.xml` with its `.time` file.
+
 ## Patch scheduling profile
 
 The profile at `828e1ac` covered 17 changed cases involving effect envelope
@@ -367,6 +382,12 @@ instrumentation overhead. Evidence is in
 `target/faster-tests-envelope-after.prof`,
 `target/faster-tests-patch-cached.prof`, and the corresponding
 `target/faster-tests-{envelope,patch-cached}-profile.xml` reports.
+
+The 28-case effects and LFO profile at `05a5c44` recorded 42,010 calls to
+`lfo_samples`. Eight called the native LFO sampler, accounting for 0.008
+profiled seconds. Native LFO definition caching is a low priority for this
+selection. Reports are `target/faster-tests-native-generator-preparation.prof`
+and `target/faster-tests-native-generator-preparation.xml`.
 
 ## Prototype timings
 
