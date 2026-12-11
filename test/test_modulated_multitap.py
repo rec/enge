@@ -17,7 +17,7 @@ def profile_taps(profile: str, stereo: bool) -> list[audio_effects.ModulatedTap]
                 base_delay_seconds=b,
                 depth_seconds=d,
                 maximum_delay_seconds=0.05,
-                rate_hz=r,
+                rate_hz=5 * r,
                 channel_phase_offsets=[p, (p + 0.37) % 1] if stereo else [p],
             ),
             gain_db=g,
@@ -50,33 +50,36 @@ def replay_audio(
     source: np.ndarray,
     actions: list[audio_effects.EffectAction],
     expected: np.ndarray,
-    drained: bool,
 ) -> None:
     prepared = effects.prepare(graph, 48000)
+    split = 4813
     for origin, target in [("numpy", "native"), ("native", "numpy")]:
         renderer = effects.OfflineEffects(prepared, origin)
         before = renderer.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
+            {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
+        assert not renderer.drained
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
         restored = effects.OfflineEffects(prepared, target)
         restored.restore(saved)
         after = restored.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {"main": source[split:]},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
-        assert restored.drained == drained
+        assert restored.drained
         check_audio(
             tmp_path / f"{origin}-{target}.wav", np.vstack([before, after]), expected
         )
-    actual, replay, ended = callback_audio(prepared, {"main": source}, actions)
-    assert ended == drained
+    actual, replay, ended = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
+    assert ended
     check_audio(tmp_path / "callback.wav", actual, expected)
-    check_audio(tmp_path / "replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize("profile", ["doubling", "ensemble", "adt"])
@@ -94,14 +97,14 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
             for f in ([220, 330] if stereo else [220])
         ]
     )
-    source[30000:] = 0
+    source[6000:] = 0
     expected = (
         source.copy() if stereo else np.repeat(source / np.sqrt(2), 2, axis=1)
     ) * 10 ** ((0 if profile == "doubling" else -3) / 20)
     for index, tap in enumerate(taps):
         delay = tap.delay
         base = delay.base_delay_seconds + (
-            0.001 * np.clip((frames - 18000) / 1200, 0, 1) if index == 0 else 0
+            0.001 * np.clip((frames - 3600) / 240, 0, 1) if index == 0 else 0
         )
         wet = np.column_stack(
             [
@@ -127,31 +130,31 @@ def test_modulated_voices_match_moving_reads_placement_automation_and_endings(
             else [np.cos((tap.pan + 1) * np.pi / 4), np.sin((tap.pan + 1) * np.pi / 4)]
         )
         gain = tap.gain_db + (
-            (-15 - tap.gain_db) * np.clip((frames - 24000) / 1000, 0, 1)
+            (-15 - tap.gain_db) * np.clip((frames - 4800) / 200, 0, 1)
             if index == 0
             else 0
         )
         expected += wet * placement * np.asarray(10 ** (gain / 20)).reshape(-1, 1)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=18000,
+            tick=3600,
             ordinal=0,
             processor=f"{profile}-tap-one",
             parameter="base_delay_seconds",
             value=taps[0].delay.base_delay_seconds + 0.001,
-            duration_frames=1200,
+            duration_frames=240,
         ),
         audio_effects.ParameterAction(
-            tick=24000,
+            tick=4800,
             ordinal=0,
             processor=profile,
             parameter="tap-one-gain_db",
             value=-15,
-            duration_frames=1000,
+            duration_frames=200,
         ),
-        audio_effects.InputEndAction(tick=30000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=6000, ordinal=0, input="main"),
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected)
 
 
 def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
@@ -166,7 +169,7 @@ def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
     graph = profile_graph("doubling", True, taps)
     raw = graph.model_dump()
     raw.update(
-        envelfos={"motion": {"kind": "lfo", "shape": "square", "rate": 2}},
+        envelfos={"motion": {"kind": "lfo", "shape": "square", "rate": 10}},
         bindings=[{"kind": "envelfo", "name": "motion", "reference": "motion"}],
         modulation={
             "sources": [
@@ -208,7 +211,7 @@ def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
         [0.1 * np.sin(2 * np.pi * f * frames / 48000) for f in [220, 330]]
     )
     expected = source.copy()
-    square = np.where(frames % 24000 < 12000, 1, -1)
+    square = np.where(frames % 4800 < 2400, 1, -1)
     for tap, depth in zip(taps, [0.001, -0.001], strict=True):
         position = frames - 48000 * (tap.delay.base_delay_seconds + depth * square)
         wet = np.column_stack(
@@ -225,7 +228,9 @@ def test_independent_shared_envelfo_routes_replace_periodic_voice_motion(
         expected += (
             wet * [1 - max(0, tap.pan), 1 + min(0, tap.pan)] * 10 ** (tap.gain_db / 20)
         )
-    replay_audio(tmp_path, graph, source, [], expected, False)
+    stop = audio_effects.StopAction(tick=6000, ordinal=0)
+    expected[stop.tick :] = 0
+    replay_audio(tmp_path, graph, source, [stop], expected)
 
 
 PROFILES = {
