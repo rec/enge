@@ -219,7 +219,7 @@ struct SampleRuntime {
     crossfades: Vec<(bool, bool)>,
     filter_routes: Vec<SampleFilter>,
     equalizer_routes: Vec<SampleEqualizer>,
-    // Common and slot amplitude/tuning, EQ, spatial, LFO and filter parameters,
+    // Common and slot amplitude/tuning, EQ, spatial, oscillator pair, LFO and filter parameters,
     // followed by crossfades.
     parameters: Vec<f64>,
     parameter_partials: Vec<f64>,
@@ -229,6 +229,7 @@ struct SampleRuntime {
     rate: f64,
     routes: Array2<f64>,
     spatial: Option<SampleSpatial>,
+    oscillator_pair: Option<(usize, usize)>,
     amplitude: SampleAmplitude,
     minimum_hold_frames: f64,
     // Onset ratios for generated slots, scaled by the asset rate for file slots.
@@ -703,7 +704,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, lfo_parameter_count=0, named_stage_controls=0, callback_controls=None))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, oscillator_pair=None, lfo_parameter_count=0, named_stage_controls=0, callback_controls=None))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -717,6 +718,7 @@ impl LiveRuntime {
         equalizer: Option<Vec<SampleEqualizerInput>>,
         spatial: Option<(&str, Vec<(usize, usize)>)>,
         spatial_pair_start: usize,
+        oscillator_pair: Option<(usize, usize)>,
         lfo_parameter_count: usize,
         named_stage_controls: usize,
         callback_controls: Option<Vec<CallbackControlInput>>,
@@ -736,6 +738,7 @@ impl LiveRuntime {
                 4 + 2 * filters.len()
                     + 3 * eq.len()
                     + spatial.as_ref().map_or(0, |(_, indices)| 2 * indices.len())
+                    + 2 * usize::from(oscillator_pair.is_some())
                     + crossfades.len(),
             ) != Some(lfo_parameter_count)
             || parameters.iter().any(|v| !v.is_finite())
@@ -745,6 +748,22 @@ impl LiveRuntime {
         {
             return Err(PyValueError::new_err(
                 "Invalid live sample parameters or state",
+            ));
+        }
+        if oscillator_pair.is_some_and(|(detune, depth)| {
+            detune == depth
+                || detune >= parameters.len() / 3
+                || depth >= parameters.len() / 3
+                || !matches!(
+                    &runtime.signal,
+                    SampleSignal::Oscillator {
+                        layout: OscillatorLayout::Pair { .. },
+                        ..
+                    }
+                )
+        }) {
+            return Err(PyValueError::new_err(
+                "Invalid live oscillator pair targets",
             ));
         }
         let spatial = spatial
@@ -888,6 +907,7 @@ impl LiveRuntime {
         )?;
         runtime.parameters = parameters;
         runtime.spatial = spatial;
+        runtime.oscillator_pair = oscillator_pair;
         runtime.crossfades = crossfades;
         runtime.equalizer_routes = equalizer_routes;
         runtime.filter_routes = filters
@@ -1302,6 +1322,7 @@ impl LiveRuntime {
             rate,
             routes: routes.as_array().to_owned(),
             spatial: None,
+            oscillator_pair: None,
             amplitude,
             minimum_hold_frames,
             steps: vec![1.0; voices],
@@ -1552,6 +1573,7 @@ impl SourceRuntime {
                 if runtime.routes != state.routes
                     || runtime.direct_gain != state.direct_gain
                     || runtime.spatial != state.spatial
+                    || runtime.oscillator_pair != state.oscillator_pair
                     || runtime.rate != state.rate
                     || runtime.active.len() != state.active.len()
                     || !runtime.signal.same_definition(&state.signal)
@@ -1819,6 +1841,13 @@ impl SampleRuntime {
                     self.parameter(voice, 3, frame)?,
                 )
                 .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
+                let (detune_ratio, depth_scale) = match self.oscillator_pair {
+                    Some((detune, depth)) => (
+                        (self.parameter(voice, detune, frame)? / 1200.0).exp2(),
+                        self.parameter(voice, depth, frame)?,
+                    ),
+                    None => (1.0, 1.0),
+                };
                 let end_gain = match &mut self.signal {
                     SampleSignal::File(file) => {
                         let cursor = &mut file.cursors[voice];
@@ -1892,10 +1921,10 @@ impl SampleRuntime {
                                 let modulator = periodic_sample(
                                     *bank,
                                     &mut phases[carrier + 1],
-                                    frequency * *frequency_ratio,
+                                    frequency * *frequency_ratio * detune_ratio,
                                     self.rate,
                                     false,
-                                )? * *depth;
+                                )? * (*depth * depth_scale);
                                 let fm = *mode == OscillatorPairMode::Frequency;
                                 let carrier_frequency = if fm {
                                     frequency * (1.0 + modulator)

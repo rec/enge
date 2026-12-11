@@ -1171,15 +1171,17 @@ def test_stereo_unison_matches_independent_oscillators_through_restore(
 
 
 @pytest.mark.parametrize(
-    ("waveform", "mode", "stereo"),
+    ("waveform", "mode", "stereo", "controlled"),
     [
-        ("sine", "ring", False),
-        ("sine", "frequency", True),
-        ("triangle", "frequency", False),
+        ("sine", "ring", False, False),
+        ("sine", "frequency", True, False),
+        ("triangle", "frequency", False, False),
+        ("sine", "ring", False, True),
+        ("sine", "frequency", True, True),
     ],
 )
 def test_oscillator_pair_preserves_phases_through_restore(
-    waveform: str, mode: str, stereo: bool, tmp_path: Path
+    waveform: str, mode: str, stereo: bool, controlled: bool, tmp_path: Path
 ) -> None:
     rate = 48000
     phase = 0.1875
@@ -1221,15 +1223,62 @@ def test_oscillator_pair_preserves_phases_through_restore(
             },
         }
     ]
-    prepared = sample_instrument.prepare(
-        instrument.SampleInstrumentScore.model_validate(raw), {}
-    )
     events: list[PerformanceEvent] = [
         Trigger(tick=first, ordinal=0, part="main", trigger_id="note", key=69),
         Release(tick=last, ordinal=0, part="main", trigger_id="note"),
     ]
+    if controlled:
+        controls = [
+            ("detune", "detune_cents", "cents", "add", 0.0, 1200.0),
+            ("depth-a", "depth_scale", "ratio", "multiply", 1.0, 0.5),
+            ("depth-b", "depth_scale", "ratio", "multiply", 1.0, -0.5),
+        ]
+        raw["body"]["settings"]["controls"] = {c[0]: {} for c in controls}
+        slot = raw["body"]["slots"][0]
+        slot["bindings"] = [
+            {"kind": "control", "name": c[0], "control": c[0], "smoothing": "1/200"}
+            for c in controls
+        ]
+        slot["modulation"] = {
+            "sources": [
+                {"name": c[0], "scope": "part", "minimum": 0, "maximum": 1}
+                for c in controls
+            ],
+            "parameters": [
+                {
+                    "target": {"name": "oscillator-pair", "parameter": field},
+                    "unit": unit,
+                    "scope": "voice",
+                    "minimum": low,
+                    "maximum": high,
+                    "default": default,
+                }
+                for field, unit, low, high, default in (
+                    ("detune_cents", "cents", 0, 1200, 0),
+                    ("depth_scale", "ratio", -0.5, 1, 1),
+                )
+            ],
+            "routes": [
+                {
+                    "name": name,
+                    "source": name,
+                    "target": {"name": "oscillator-pair", "parameter": field},
+                    "unit": unit,
+                    "operation": operation,
+                    "points": [{"input": 0, "amount": a}, {"input": 1, "amount": b}],
+                }
+                for name, field, unit, operation, a, b in controls
+            ],
+        }
+        events[1:1] = [
+            change(tick, 1, control=name, scope="part")
+            for tick, (name, *_) in zip((1800, 3100, 4200), controls, strict=True)
+        ]
+    prepared = sample_instrument.prepare(
+        instrument.SampleInstrumentScore.model_validate(raw), {}
+    )
     actions = sample_instrument.prepare_trace(prepared, events, seed=527).actions
-    bounds = (0, 127, 2700, 8197, rate)
+    bounds = (0, 127, 1901, 2700, 4207, 8197, rate)
     engine = live.NativeLiveEngine(
         {"pair": sample_instrument.PersistentSampler(prepared, voices=1)}, rate
     )
@@ -1245,7 +1294,18 @@ def test_oscillator_pair_preserves_phases_through_restore(
 
     frames = np.arange(last - first)
     if waveform == "sine":
-        modulator = 1.25 * np.sin(2 * pi * (phase + frames * (2 * base / rate)))
+        frequency = np.full(frames.shape, 2 * base / rate)
+        depth = np.full(frames.shape, 1.25)
+        if controlled:
+            detune, depth_a, depth_b = [
+                np.clip((frames + first - tick) / 240, 0, 1)
+                for tick in (1800, 3100, 4200)
+            ]
+            frequency *= np.exp2(detune)
+            depth *= (1 - 0.5 * depth_a) * (1 - 1.5 * depth_b)
+        modulator = depth * np.sin(
+            2 * pi * (phase + np.r_[0, np.cumsum(frequency[:-1])])
+        )
         if mode == "ring":
             samples = modulator * np.sin(2 * pi * (phase + frames * (base / rate)))
         else:

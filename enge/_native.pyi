@@ -256,6 +256,7 @@ class LiveRuntime:
         *,
         spatial: tuple[str, list[tuple[int, int]]] | None = None,
         spatial_pair_start: int = 0,
+        oscillator_pair: tuple[int, int] | None = None,
         lfo_parameter_count: int = 0,
         named_stage_controls: int = 0,
         callback_controls: list[

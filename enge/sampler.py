@@ -920,6 +920,9 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         gains: np.ndarray,
         filter_parameters: np.ndarray,
         equalizer_coefficients: np.ndarray | None,
+        *,
+        pair_detune: np.ndarray | None = None,
+        pair_depth_scale: np.ndarray | None = None,
     ) -> np.ndarray:
         count = self.active_frames(frames)
         output = np.zeros((frames, len(self.definition.routes[0])))
@@ -952,7 +955,15 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                         states.append(state)
                     self.oscillator, *self.unison_oscillators = states
                 elif isinstance(generator, OscillatorPairSource):
-                    audio = self._oscillator_pair(generator, frequencies, rate)
+                    audio = self._oscillator_pair(
+                        generator,
+                        frequencies,
+                        rate,
+                        pair_detune[:count] if pair_detune is not None else 0.0,
+                        pair_depth_scale[:count]
+                        if pair_depth_scale is not None
+                        else 1.0,
+                    )
                 else:
                     samples, self.oscillator = _periodic_samples(
                         waveform, self.oscillator, frequencies, rate, self.backend
@@ -988,15 +999,24 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         return output
 
     def _oscillator_pair(
-        self, source: OscillatorPairSource, frequencies: np.ndarray, rate: int
+        self,
+        source: OscillatorPairSource,
+        frequencies: np.ndarray,
+        rate: int,
+        detune: np.ndarray | float,
+        depth_scale: np.ndarray | float,
     ) -> np.ndarray:
         assert self.modulator is not None
         with np.errstate(over="ignore", under="ignore"):
-            tuned = frequencies * 2 ** (source.modulator_detune_cents / 1200)
+            tuned = (
+                frequencies
+                * 2 ** (source.modulator_detune_cents / 1200)
+                * np.exp2(detune / 1200)
+            )
         values, modulator = _periodic_samples(
             source.waveform, self.modulator, tuned, rate, self.backend
         )
-        values *= source.depth
+        values *= source.depth * depth_scale
         fm = source.mode == "frequency"
         with np.errstate(over="ignore", under="ignore"):
             carrier = frequencies * (1 + values) if fm else frequencies

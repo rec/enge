@@ -1565,7 +1565,17 @@ class OfflineSampler:
                     )
                 else:
                     rendered = renderer.render(
-                        size, ratios, voice_gains, filter_values, equalizer
+                        size,
+                        ratios,
+                        voice_gains,
+                        filter_values,
+                        equalizer,
+                        pair_detune=slot_values.get(
+                            ("oscillator-pair", "detune_cents")
+                        ),
+                        pair_depth_scale=slot_values.get(
+                            ("oscillator-pair", "depth_scale")
+                        ),
                     )
                 if spatial is not None:
                     pair = rendered[:, spatial.pair_start : spatial.pair_start + 2]
@@ -2174,6 +2184,7 @@ class PersistentSampler(OfflineSampler):
             equalizer_routes: list[tuple[int, int, int, int, str]] = []
             spatial = self.definition.spatial_targets.get(slot.name)
             spatial_indices: list[range] = []
+            oscillator_pair_indices = None
             maps = []
             names = []
             scopes = []
@@ -2235,6 +2246,17 @@ class PersistentSampler(OfflineSampler):
                     additional_targets.extend(
                         ("processing", n) for n in spatial.targets
                     )
+                pair_targets = []
+                if any(
+                    p.target.name == "oscillator-pair"
+                    for p in template.modulation.parameters
+                ):
+                    start = len(parameters) // 3 + len(additional_targets)
+                    oscillator_pair_indices = (start, start + 1)
+                    pair_targets = [
+                        ("oscillator-pair", "detune_cents", 0.0),
+                        ("oscillator-pair", "depth_scale", 1.0),
+                    ]
                 authored = (
                     self.definition.authored_settings
                     if group == 0
@@ -2260,13 +2282,14 @@ class PersistentSampler(OfflineSampler):
                     else None,
                     additional_targets=[
                         *((name, field, None) for name, field in additional_targets),
+                        *pair_targets,
                         *lfo_targets,
                         *depth_targets,
                     ],
                 )
                 controls = prepared[0]
                 filter_offset = len(parameters) // 3
-                first_lfo = filter_offset + len(additional_targets)
+                first_lfo = filter_offset + len(additional_targets) + len(pair_targets)
                 first_filter = first_lfo + len(lfo_targets) + len(depth_targets)
                 if template.envelfos:
                     generator_groups.append(
@@ -2462,6 +2485,7 @@ class PersistentSampler(OfflineSampler):
                     else None
                 ),
                 spatial_pair_start=spatial.pair_start if spatial is not None else 0,
+                oscillator_pair=oscillator_pair_indices,
                 lfo_parameter_count=lfo_parameter_count,
                 named_stage_controls=len(named_stage_names),
                 callback_controls=callback_controls,
@@ -3258,6 +3282,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             (p.target.name, p.target.parameter)
             for p in settings.modulation.parameters
             if p.target.name.startswith("eq-")
+            or p.target.name == "oscillator-pair"
             or p.target.name == "processing"
             and p.target.parameter in ("pan", *STEREO_TARGETS)
             or p.target.is_lfo_parameter()
