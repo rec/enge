@@ -169,11 +169,15 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     raw = graph.model_dump(mode="json")
     if kind == "grain":
         raw["processors"][0].update(lookback_seconds=0.005, density_hz=90)
+    if kind == "octave":
+        raw["processors"][0]["release_seconds"] = 0.003
+    if kind in ("damped-tap", "matrix-delay"):
+        raw["processors"][0]["delay_seconds"] = 0.001
     raw["envelfos"]["motion"] = {
         "kind": "envelope",
         "initial": 0,
-        "segments": [{"duration": "1/20 s", "to": 1}, {"duration": None}],
-        "release": [{"duration": "1/20 s", "to": 0}],
+        "segments": [{"duration": "1/40 s", "to": 1}, {"duration": None}],
+        "release": [{"duration": "1/40 s", "to": 0}],
     }
     raw["modulation"]["sources"][0]["minimum"] = 0
     raw["modulation"]["routes"][0]["points"] = [
@@ -183,13 +187,15 @@ def test_native_input_end_releases_generators_and_drains_the_graph(
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
-    input_end = 2403
+    input_end = 2403 if kind == "grain" else 1203
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     reference = effects.OfflineEffects(prepared)
     expected = reference.advance(inputs, actions, 0, 48000)
     assert np.max(np.abs(expected[:input_end])) > 0.01
+    if kind in ("octave", "grain", "damped-tap", "matrix-delay"):
+        assert np.max(np.abs(expected[input_end:])) > 1e-5
     assert reference.drained
     native = effects.OfflineEffects(prepared, "native")
     offline = native.advance(inputs, actions, 0, 48000)
