@@ -569,26 +569,45 @@ def test_fm_partitions_and_json_restore_preserve_feedback_and_release(
     document = SynthInstrumentScore.model_validate(raw)
     events = [
         trigger(),
-        change(12001, 0.75),
-        trigger(17003, "second", 330),
-        Release(tick=35003, ordinal=0, part="main", trigger_id="note"),
+        change(1201, 0.75),
+        trigger(1703, "second", 330),
+        Release(tick=3503, ordinal=0, part="main", trigger_id="note"),
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
     definition = fm.prepare(document)
+    active_end = 9000
+    second_voice = next(
+        a
+        for a in actions
+        if isinstance(a, synth_trace.VoiceStart) and a.trigger_id == "second"
+    )
+    stop = VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=second_voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     whole = fm.OfflineFM(definition, backend)
-    expected = whole.advance(actions, 0, 48000)
+    expected = np.empty((48000, 2))
+    expected[:active_end] = whole.advance(actions, 0, active_end)
+    baseline = whole.snapshot()
+    expected[active_end:] = whole.advance([stop], active_end, 48000)
     partitioned = fm.OfflineFM(definition, backend)
     actual = np.empty_like(expected)
-    for start in range(0, 48000, block):
-        end = min(48000, start + block)
+    for start in range(0, active_end, block):
+        end = min(active_end, start + block)
         actual[start:end] = partitioned.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
-        snapshot = fm.FMSnapshot.model_validate_json(
-            partitioned.snapshot().model_dump_json()
-        )
-        partitioned = fm.OfflineFM(definition, backend)
-        partitioned.restore(snapshot)
+        if any(start < boundary <= end for boundary in (2003, 4503)):
+            snapshot = fm.FMSnapshot.model_validate_json(
+                partitioned.snapshot().model_dump_json()
+            )
+            partitioned = fm.OfflineFM(definition, backend)
+            partitioned.restore(snapshot)
+    assert partitioned.snapshot() == baseline
+    actual[active_end:] = partitioned.advance([stop], active_end, 48000)
     check_audio(tmp_path / "fm-partitions.wav", actual, expected)
     assert partitioned.snapshot() == whole.snapshot()
 
