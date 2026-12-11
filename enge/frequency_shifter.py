@@ -41,9 +41,10 @@ def process(
     if not -2000 <= shift_hz <= 2000 or not np.all(np.isfinite(source)):
         raise ValueError("Invalid frequency shifter input or shift")
     state.history[state.write] = source.tolist()
-    history = np.asarray(state.history)
-    dry = history[(state.write - 512) % 1025].copy()
-    quadrature = taps @ history[(state.write - np.arange(1025)) % 1025]
+    write = state.write
+    history = np.asarray(state.history[write::-1] + state.history[:write:-1])
+    dry = history[512].copy()
+    quadrature = taps @ history
     angle = 2 * pi * state.phase
     wet = dry * cos(angle) - quadrature * sin(angle)
     if not np.all(np.isfinite(wet)):

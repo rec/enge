@@ -95,8 +95,10 @@ def test_waveshaper_matches_independent_oversampling_and_drains(
     )
     input_end = 2000
     source[input_end:] = 0
-    dry = np.concatenate((np.zeros((48, 2)), source[:-48]))
-    expected = 0.4 * dry + 0.6 * waveshaper_audio(source, 3, bias, -3, curve)
+    drain_at = input_end + 96
+    expected = np.zeros_like(source)
+    expected[48 : input_end + 48] = 0.4 * source[:input_end]
+    expected[:drain_at] += 0.6 * waveshaper_audio(source[:drain_at], 3, bias, -3, curve)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
@@ -104,7 +106,7 @@ def test_waveshaper_matches_independent_oversampling_and_drains(
         renderer = effects.OfflineEffects(prepared, backend)
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         assert renderer.drained
-        assert renderer.stopped_at == input_end + 96
+        assert renderer.stopped_at == drain_at
         check_audio(tmp_path / f"oversampled-{backend}.wav", actual, expected)
     actual, replay, drained = callback_audio(
         prepared, {"main": source}, actions, split=1237

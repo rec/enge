@@ -98,9 +98,9 @@ def _filter(
     if not np.all(np.isfinite(source)):
         raise ValueError("Non-finite waveshaper input")
     history[write] = source.tolist()
-    values = np.asarray(history)
     # Dot products provide an independent vector realization of the Rust FIR.
-    result = coefficients @ values[(write - np.arange(65)) % 65]
+    values = np.asarray(history[write::-1] + history[:write:-1])
+    result = coefficients @ values
     if not np.all(np.isfinite(result)):
         raise ValueError("Non-finite waveshaper FIR output")
     state.writes[stage] = (write + 1) % 65

@@ -24,9 +24,7 @@ def graph(shift: float = 250) -> audio_effects.EffectGraph:
     )
 
 
-def translated_audio(
-    source: np.ndarray, shifts: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def hilbert_audio(source: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     # Direct whole-signal convolution is independent of the streaming paired-tap FIR.
     positions = np.arange(1025) - 512
     taps = np.zeros(1025)
@@ -36,6 +34,13 @@ def translated_audio(
         [np.convolve(source[:, c], taps)[:48000] for c in range(2)]
     )
     real = np.vstack([np.zeros((512, 2)), source])[:48000]
+    return real, quadrature
+
+
+def translated_audio(
+    source: np.ndarray, shifts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    real, quadrature = hilbert_audio(source)
     # Sum short blocks and their totals accurately instead of accumulating an
     # unbounded floating phase, which drifts beyond the audio comparison tolerance.
     phase = np.empty(48000)
@@ -62,14 +67,26 @@ def source_audio() -> np.ndarray:
     return source
 
 
+@pytest.fixture(scope="module")
+def static_translation_input() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    source = source_audio()
+    real, quadrature = hilbert_audio(source)
+    for array in (source, real, quadrature):
+        array.setflags(write=False)
+    return source, real, quadrature
+
+
 @pytest.mark.parametrize("shift", [-2000, -250, 0, 250, 2000])
 def test_frequency_translation_matches_fir_and_continuous_phase_across_replay(
-    tmp_path: Path, shift: float
+    tmp_path: Path,
+    shift: float,
+    static_translation_input: tuple[np.ndarray, np.ndarray, np.ndarray],
 ) -> None:
     definition = graph(shift)
     assert effects.prepare(definition, 48000).latency_frames == 512
-    source = source_audio()
-    real, expected = translated_audio(source, np.full(48000, shift))
+    source, real, quadrature = static_translation_input
+    angle = 2 * np.pi * (np.arange(48000) * shift / 48000)[:, None]
+    expected = real * np.cos(angle) - quadrature * np.sin(angle)
     if shift == 0:
         np.testing.assert_array_equal(expected, real)
     replay_audio(
