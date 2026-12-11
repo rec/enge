@@ -234,24 +234,25 @@ def test_native_live_runtime_owns_effect_graph_and_parameter_ramps(
         duration_frames=duration,
     )
     bypass_action = audio_effects.BypassAction(
-        tick=16000, ordinal=0, processor="low", bypassed=True
+        tick=4000, ordinal=0, processor="low", bypassed=True
     )
+    actions: list[audio_effects.EffectAction] = [
+        gain_action,
+        bypass_action,
+        audio_effects.StopAction(tick=7003, ordinal=0),
+    ]
     expected = effects.process_audio(
-        prepared, {"main": source}, [gain_action, bypass_action], backend="numpy"
+        prepared, {"main": source}, actions, backend="numpy"
     )
-    runtime.submit_effects(effects.native_live_actions(prepared, [gain_action], 0, 997))
     actual = np.empty_like(expected)
     for start in range(0, 48000, 997):
-        if start == 15952:
+        end = min(start + 997, 48000)
+        batch = [a for a in actions if start <= a.tick < end]
+        if batch:
             runtime.submit_effects(
-                effects.native_live_actions(
-                    prepared,
-                    [bypass_action],
-                    start,
-                    start + 997,
-                )
+                effects.native_live_actions(prepared, batch, start, end)
             )
-        runtime.process_into(actual[start : start + 997])
+        runtime.process_into(actual[start:end])
 
     check_audio(tmp_path / "native-live-effects.wav", actual, expected)
 

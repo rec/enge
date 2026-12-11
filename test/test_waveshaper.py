@@ -29,11 +29,12 @@ def test_allpass_effect_filters_both_channels_and_replays_its_tail(
         rate,
     )
     prepared = effects.prepare(graph, rate)
+    input_end = 4800
     source = np.empty((rate, 2))
-    source[:40000] = [0.25, -0.25] if kind == "rectifier" else [0.5, -0.5]
-    source[40000:] = 0
+    source[:input_end] = [0.25, -0.25] if kind == "rectifier" else [0.5, -0.5]
+    source[input_end:] = 0
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=40000, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     offline = effects.OfflineEffects(prepared, "numpy")
     expected = offline.advance({"main": source}, actions, 0, rate)
@@ -41,12 +42,12 @@ def test_allpass_effect_filters_both_channels_and_replays_its_tail(
     np.testing.assert_array_equal(expected[:2], np.zeros((2, 2)))
     levels = [0.25, 0.125] if kind == "rectifier" else [2 / 3, -2 / 3]
     np.testing.assert_allclose(
-        expected[10000:10128], np.broadcast_to(levels, (128, 2)), rtol=0, atol=3e-8
+        expected[3200:3328], np.broadcast_to(levels, (128, 2)), rtol=0, atol=3e-8
     )
-    assert np.any(expected[40001:40080])
+    assert np.any(expected[input_end + 1 : input_end + 80])
     assert not np.any(expected[-128:])
 
-    split = 40037
+    split = input_end + 37
     first = effects.OfflineEffects(prepared, "numpy")
     head = first.advance({"main": source[:split]}, actions, 0, split)
     saved = effects.EffectSnapshot.model_validate_json(
@@ -59,7 +60,9 @@ def test_allpass_effect_filters_both_channels_and_replays_its_tail(
     check_audio(
         tmp_path / f"{kind}-portable.wav", np.concatenate((head, tail)), expected
     )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / f"{kind}-native.wav", actual, expected)
     np.testing.assert_array_equal(replay, actual)

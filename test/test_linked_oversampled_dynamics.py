@@ -44,22 +44,29 @@ def test_linked_oversampled_detector_follows_callback_boundaries_and_replay(
         rate,
     )
     source = np.zeros((rate, 2))
-    source[:28000, 0] = 1 / 128
-    source[[996, 24924], 1] = 1.0
+    source[:4800, 0] = 1 / 128
+    source[[996, 3987], 1] = 1.0
+    stop: list[audio_effects.EffectAction] = [
+        audio_effects.StopAction(tick=6303, ordinal=0)
+    ]
     renderer = effects.OfflineEffects(prepared, "numpy")
     expected = np.empty_like(source)
     for first in range(0, rate, 997):
         last = min(first + 997, rate)
         expected[first:last] = renderer.advance(
-            {"main": source[first:last]}, [], first, last
+            {"main": source[first:last]},
+            [a for a in stop if first <= a.tick < last],
+            first,
+            last,
         )
     uninterrupted = effects.OfflineEffects(prepared, "native").advance(
-        {"main": source}, [], 0, rate
+        {"main": source}, stop, 0, rate
     )
     assert (
         direction * np.mean(expected[1200:1250, 0] - uninterrupted[1200:1250, 0])
         > 0.002
     )
-    live, replay, _ = callback_audio(prepared, {"main": source}, [])
+    live, replay, drained = callback_audio(prepared, {"main": source}, stop, split=2991)
+    assert drained
     check_audio(tmp_path / "linked.wav", live, expected, atol=1e-8)
     np.testing.assert_array_equal(live, replay)

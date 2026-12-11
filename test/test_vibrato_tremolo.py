@@ -126,30 +126,31 @@ def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
 def test_auto_pan_matches_equal_power_channel_gains_through_replay(
     tmp_path: Path,
 ) -> None:
+    rate_hz, input_end = 25, 3603
     graph = audio_effects.auto_pan_graph(
         "pan",
         audio_effects.AttachmentScope.master,
         input_stream(False),
         48000,
-        rate_hz=2.5,
+        rate_hz=rate_hz,
         depth=0.8,
         phase=0.125,
     )
-    source = source_audio(False)
+    source = source_audio(False, input_end)
     position = 0.5 + 0.4 * np.sin(
-        2 * np.pi * (2.5 * np.arange(48000) / 48000 + 0.125)
+        2 * np.pi * (rate_hz * np.arange(48000) / 48000 + 0.125)
     )
     angle = position * np.pi / 2
     expected = source * np.column_stack([np.cos(angle), np.sin(angle)])
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=1801)
 
 
 @pytest.mark.parametrize(
     "stereo,depth,rate,phase",
-    [(False, 0, 5, 0), (True, 0.0005, 5, 0), (False, 0.0005, 3.5, 0.125)],
+    [(False, 0, 10, 0), (True, 0.0005, 10, 0), (False, 0.0005, 7, 0.125)],
 )
 def test_vibrato_matches_fractional_delay_bias_and_shared_motion_across_replay(
     tmp_path: Path, stereo: bool, depth: float, rate: float, phase: float
@@ -163,13 +164,13 @@ def test_vibrato_matches_fractional_delay_bias_and_shared_motion_across_replay(
         rate_hz=rate,
         phase=phase,
     )
-    input_end = 14403
+    input_end = 7203
     source = source_audio(stereo, input_end)
     expected = delayed_audio(source, depth, rate, phase)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True, split=7003)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=3503)
 
 
 def test_vibrato_warm_bypass_keeps_shared_motion_and_history(tmp_path: Path) -> None:
