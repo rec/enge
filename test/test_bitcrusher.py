@@ -204,16 +204,17 @@ def test_crusher_integer_controls_follow_upstream_audio_latency(tmp_path: Path) 
         48000,
     )
     prepared = effects.prepare(graph, 48000)
+    bits_at, input_end = 1200, 3603
     source = np.full((48000, 2), 0.3)
-    source[23003:] = 0
+    source[input_end:] = 0
     expected = np.zeros_like(source)
-    expected[48:12048] = 38 / 128
-    expected[12048:23051] = 0.5
+    expected[48 : bits_at + 48] = 38 / 128
+    expected[bits_at + 48 : input_end + 48] = 0.5
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=12000, ordinal=0, processor="crush", parameter="bits", value=2
+            tick=bits_at, ordinal=0, processor="crush", parameter="bits", value=2
         ),
-        audio_effects.InputEndAction(tick=23003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     for backend in BACKENDS:
         check_audio(
@@ -221,7 +222,9 @@ def test_crusher_integer_controls_follow_upstream_audio_latency(tmp_path: Path) 
             effects.process_audio(prepared, {"main": source}, actions, backend, 997),
             expected,
         )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=bits_at + 19
+    )
     assert drained
     check_audio(tmp_path / "callback.wav", actual, expected)
     check_audio(tmp_path / "replay.wav", replay, actual)

@@ -94,25 +94,30 @@ def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
     tempo_map = TempoMap.model_validate(
         {
             "points": [
-                {"at_seconds": 0, "beat": 0, "bpm": 120},
-                {"at_seconds": "1/2", "beat": 1, "bpm": 240},
+                {"at_seconds": 0, "beat": 0, "bpm": 480},
+                {"at_seconds": "1/8", "beat": 1, "bpm": 960},
             ]
         }
     )
     prepared = effects.prepare(graph, 48000, tempo_map)
-    source = source_audio(True)
+    tempo_change, input_end = 6000, 9003
+    source = source_audio(True, input_end)
     frame = np.arange(48000)
-    step = np.where(frame < 24000, frame // 6000, 4 + (frame - 24000) // 3000)
+    step = np.where(
+        frame < tempo_change, frame // 1500, 4 + (frame - tempo_change) // 750
+    )
     expected = source * np.asarray(pattern)[step % len(pattern), None]
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         actual = renderer.advance({"main": source}, actions, 0, 48000)
         assert renderer.drained
         check_audio(tmp_path / f"rhythmic-gate-{backend}.wav", actual, expected)
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    actual, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=tempo_change - 23
+    )
     assert drained
     check_audio(tmp_path / "rhythmic-gate-live.wav", actual, expected)
     np.testing.assert_array_equal(actual, replay)

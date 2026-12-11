@@ -1,4 +1,5 @@
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -673,11 +674,12 @@ def test_envelope_playback_and_immediate_release_match_persistent_native(
 ) -> None:
     raw = lfo_score("synth", "voice").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
+    voice["envelope"]["release"][0]["duration"] = "1/40 s"
     voice["envelfos"]["envelfo"] = {
         "kind": "envelope",
         "playback": playback,
-        "segments": [{"duration": "1/2 s", "to": 1}],
-        "release": [{"duration": "1/4 s", "to": 0}],
+        "segments": [{"duration": "1/20 s", "to": 1}],
+        "release": [{"duration": "1/40 s", "to": 0}],
     }
     if named:
         voice["envelfos"]["envelfo"].update(
@@ -696,7 +698,7 @@ def test_envelope_playback_and_immediate_release_match_persistent_native(
     events = [
         onset(0, pitch=0.1).model_copy(update={"controls": {}}),
         EnvelfoChange(
-            tick=26000,
+            tick=2600,
             ordinal=0,
             name="envelfo",
             part="main",
@@ -705,14 +707,14 @@ def test_envelope_playback_and_immediate_release_match_persistent_native(
             offset=1.5,
         ),
         EnvelfoChange(
-            tick=28000,
+            tick=2800,
             ordinal=0,
             name="envelfo",
             part="main",
             trigger_id="note",
             action="reverse",
         ),
-        Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=3600, ordinal=0, part="main", trigger_id="note"),
     ]
     actions = prepare_trace(document.body, events, seed=0).actions
     definition = prepare(document)
@@ -723,20 +725,20 @@ def test_envelope_playback_and_immediate_release_match_persistent_native(
     )
     renderer = PersistentSynth(definition, voices=2)
     actual = np.empty_like(expected)
-    for start in range(0, 48000, 997):
-        end = min(48000, start + 997)
+    split = 2493
+    for start, end in pairwise((0, 997, 1994, split, 2991, 3988, 4985, 48000)):
         actual[start:end] = renderer.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
-        if end == 24925:
+        if end == split:
             snapshot = renderer.snapshot()
     check_audio(tmp_path / f"envelope-{playback}-{named}.wav", actual, expected)
     restored = PersistentSynth(definition, voices=2)
     restored.restore(snapshot)
     replay = restored.advance(
-        [a for a in actions if 24925 <= a.tick < 48000], 24925, 48000
+        [a for a in actions if split <= a.tick < 48000], split, 48000
     )
-    np.testing.assert_allclose(replay, actual[24925:], atol=0)
+    np.testing.assert_allclose(replay, actual[split:], atol=0)
 
 
 @pytest.mark.parametrize("playback", ["loop", "ping_pong"])

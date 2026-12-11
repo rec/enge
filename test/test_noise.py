@@ -204,21 +204,40 @@ def test_noise_backends_match_across_blocks_and_restore(
     color: str,
 ) -> None:
     raw = score().model_dump()
-    raw["body"]["voices"][0]["noise"] = color
-    raw["body"]["voices"][0]["processing"]["filter_order"] = order
-    raw["body"]["voices"][0]["minimum_hold_seconds"] = "72001/96000"
+    voice = raw["body"]["voices"][0]
+    voice["noise"] = color
+    voice["processing"]["filter_order"] = order
+    voice["minimum_hold_seconds"] = "9001/96000"
+    voice["envelope"]["segments"][0]["duration"] = "1/800 s"
+    voice["envelope"]["release"][0]["duration"] = "1/80 s"
+    voice["bindings"][0]["smoothing"] = "1/160"
     document = SynthInstrumentScore.model_validate(raw)
     events = [
         trigger(),
-        change(12001, 1),
-        trigger(17003, "second"),
-        Release(tick=35003, ordinal=0, part="main", trigger_id="note"),
-        trigger(44001, "third"),
+        change(1501, 1),
+        trigger(2127, "second"),
+        Release(tick=4377, ordinal=0, part="main", trigger_id="note"),
+        trigger(5501, "third"),
     ]
     actions = synth_trace.prepare(document.body, events, seed=19).actions
+    cursor, reuse_split, active_end = 3001, 5200, 6500
+    sustained_voices = [
+        a.voice_id
+        for a in actions
+        if isinstance(a, synth_trace.VoiceStart) and a.trigger_id in ("second", "third")
+    ]
+    actions.extend(
+        VoiceRetirement(
+            tick=active_end,
+            ordinal=i,
+            voice_id=voice_id,
+            action="stop",
+            cause="transport_stop",
+        )
+        for i, voice_id in enumerate(sustained_voices)
+    )
     prepared = noise.prepare(document)
     expected = noise.OfflineNoise(prepared, "numpy").advance(actions, 0, 48000)
-    cursor = 24001
     for backend in ("numpy", "native"):
         offline = noise.OfflineNoise(prepared, backend)
         head = offline.advance([a for a in actions if a.tick < cursor], 0, cursor)
@@ -235,12 +254,12 @@ def test_noise_backends_match_across_blocks_and_restore(
         )
     engine = noise.PersistentNoise(prepared, voices=2)
     chunks = []
-    boundaries = [0, 997, 12002, 17004, 24001, 35004, 42000, 48000]
+    boundaries = [0, 997, 1502, 2128, cursor, 4378, reuse_split, active_end, 48000]
     for start, end in pairwise(boundaries):
         chunks.append(
             engine.advance([a for a in actions if start <= a.tick < end], start, end)
         )
-        if end == 24001:
+        if end == cursor:
             snapshot = engine.snapshot()
     actual = np.concatenate(chunks)
     restored = noise.PersistentNoise(prepared, voices=2)
@@ -248,12 +267,12 @@ def test_noise_backends_match_across_blocks_and_restore(
     replay = np.concatenate(
         [
             restored.advance([a for a in actions if start <= a.tick < end], start, end)
-            for start, end in pairwise([cursor, 42000, 48000])
+            for start, end in pairwise([cursor, reuse_split, 48000])
         ]
     )
 
     check_audio(tmp_path / f"persistent-{color}.wav", actual, expected)
-    np.testing.assert_allclose(replay, actual[24001:], atol=0)
+    np.testing.assert_allclose(replay, actual[cursor:], atol=0)
 
 
 def test_white_noise_reads_snapshots_without_brown_state() -> None:
