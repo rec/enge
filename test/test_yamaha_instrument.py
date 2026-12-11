@@ -110,6 +110,8 @@ def test_yamaha_instrument_shares_clock_and_restores_overlapping_microtuned_note
 ) -> None:
     document = instrument(kind, transpose, delay)
     definition = yamaha_instrument.prepare(document)
+    first_release, second_release = 2001, 2243
+    split_frame, active_end = 2111, 2501
     actions = synth_trace.prepare(
         document.body,
         [
@@ -131,14 +133,14 @@ def test_yamaha_instrument_shares_clock_and_restores_overlapping_microtuned_note
                 pitch_hz=444,
                 velocity=1e-9,
             ),
-            Release(tick=2001, ordinal=0, part="main", trigger_id="first"),
-            Release(tick=4001, ordinal=0, part="main", trigger_id="second"),
+            Release(tick=first_release, ordinal=0, part="main", trigger_id="first"),
+            Release(tick=second_release, ordinal=0, part="main", trigger_id="second"),
         ],
         seed=0,
     ).actions
     actions.extend(
         VoiceRetirement(
-            tick=6001,
+            tick=active_end,
             ordinal=i,
             voice_id=f"voice-{i}",
             cause=RetirementCause.transport_stop,
@@ -188,34 +190,39 @@ def test_yamaha_instrument_shares_clock_and_restores_overlapping_microtuned_note
     clock.keydown()
     expected[:1001] = first.render(1001, observations(1001)) * [0.3, 0.15]
     clock.keydown()
-    rows = observations(1000)
-    expected[1001:2001] = (first.render(1000, rows) + second.render(1000, rows)) * [
+    held = first_release - 1001
+    rows = observations(held)
+    expected[1001:first_release] = (
+        first.render(held, rows) + second.render(held, rows)
+    ) * [
         0.3,
         0.15,
     ]
     first.release()
-    rows = observations(2000)
-    expected[2001:4001] = (first.render(2000, rows) + second.render(2000, rows)) * [
-        0.3,
-        0.15,
-    ]
+    overlap = second_release - first_release
+    rows = observations(overlap)
+    expected[first_release:second_release] = (
+        first.render(overlap, rows) + second.render(overlap, rows)
+    ) * [0.3, 0.15]
     second.release()
-    rows = observations(2000)
-    expected[4001:6001] = (first.render(2000, rows) + second.render(2000, rows)) * [
-        0.3,
-        0.15,
-    ]
+    released = active_end - second_release
+    rows = observations(released)
+    expected[second_release:active_end] = (
+        first.render(released, rows) + second.render(released, rows)
+    ) * [0.3, 0.15]
     renderer = yamaha_instrument.OfflineYamaha(definition)
     actual = renderer.advance(actions, 0, 48000)
     check_audio(tmp_path / "yamaha-instrument.wav", actual, expected)
     assert renderer.snapshot().voices == []
     split = yamaha_instrument.OfflineYamaha(definition)
-    head = split.advance([a for a in actions if a.tick < 3001], 0, 3001)
+    head = split.advance([a for a in actions if a.tick < split_frame], 0, split_frame)
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         split.snapshot().model_dump_json()
     )
     split.restore(saved)
-    tail = split.advance([a for a in actions if a.tick >= 3001], 3001, 48000)
+    tail = split.advance(
+        [a for a in actions if a.tick >= split_frame], split_frame, 48000
+    )
     np.testing.assert_array_equal(np.concatenate([head, tail]), actual)
 
 
@@ -427,16 +434,21 @@ def test_wt11_admits_full_stored_bias_domain_without_an_active_breath_route(
     tmp_path: Path,
 ) -> None:
     document = instrument("wt11")
-    actions = synth_trace.prepare(
-        document.body,
-        [
-            Trigger(tick=0, ordinal=0, part="main", trigger_id="note", key=69),
-            Release(tick=1001, ordinal=0, part="main", trigger_id="note"),
-        ],
-        seed=0,
-    ).actions
+    events = [
+        Trigger(tick=0, ordinal=0, part="main", trigger_id="note", key=69),
+        Release(tick=1001, ordinal=0, part="main", trigger_id="note"),
+    ]
+    stop = VoiceRetirement(
+        tick=1801,
+        ordinal=0,
+        voice_id="voice-0",
+        cause=RetirementCause.transport_stop,
+        action="stop",
+    )
+    actions = synth_trace.prepare(document.body, events, seed=0).actions
     baseline = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
-    expected = baseline.advance(actions, 0, 48000)
+    expected = baseline.advance([*actions, stop], 0, 48000)
+    assert np.any(expected[1001:1801])
     raw = document.model_dump(mode="json")
     patch = bytearray.fromhex(raw["body"]["voices"][0]["patch"])
     patch[75] = 100
@@ -444,15 +456,9 @@ def test_wt11_admits_full_stored_bias_domain_without_an_active_breath_route(
     other = SynthInstrumentScore.model_validate(raw)
     engine = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(other))
     # Prepared starts belong to their exact instrument definition.
-    actions = synth_trace.prepare(
-        other.body,
-        [
-            Trigger(tick=0, ordinal=0, part="main", trigger_id="note", key=69),
-            Release(tick=1001, ordinal=0, part="main", trigger_id="note"),
-        ],
-        seed=0,
-    ).actions
-    check_audio(tmp_path / "wt11-bias.wav", engine.advance(actions, 0, 48000), expected)
+    actions = synth_trace.prepare(other.body, events, seed=0).actions
+    actual = engine.advance([*actions, stop], 0, 48000)
+    check_audio(tmp_path / "wt11-bias.wav", actual, expected)
 
 
 @pytest.mark.parametrize("index,value", [(2, 0)])
