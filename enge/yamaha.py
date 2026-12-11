@@ -20,6 +20,7 @@ from ._native import (
     prepare_tx81z_globals,
     prepare_tx81z_operators,
     prepare_wt11_patch,
+    render_dx7_operators,
     render_tx81z_operators,
 )
 from .synth import EngineError
@@ -1048,12 +1049,9 @@ class DX7Renderer:
             else np.zeros(6, dtype=np.int64)
         )
         self.feedback = [0, 0]
-        self.order, self._modulation_sources, self._carriers, self._feedback_route = (
-            prepare_dx7_algorithm(algorithm)
-        )
-        self._feedback_active = feedback != 0
-        # Provisional Dexed Mk I scaling for the two long loops and algorithm 32.
-        self._feedback_shift = 9 - feedback + (2 if algorithm in (4, 6, 32) else 0)
+        self.order, _, _, _ = prepare_dx7_algorithm(algorithm)
+        self._algorithm = algorithm
+        self._feedback = feedback
         self.phase_steps = np.array(
             [
                 round(float(f) * 2**24 / self.sample_rate) % 2**24
@@ -1130,61 +1128,73 @@ class DX7Renderer:
             or np.any((modulation < 0) | (modulation > 1))
         ):
             raise EngineError("DX7 shared LFO rows must have shape (frames, 2) in 0..1")
-        output = np.empty((frames, 1))
-        feedback_source, feedback_destination = self._feedback_route
-        for frame in range(frames):
-            pitch_ratio = self.pitch_envelope.sample()
-            amplitude_reduction = (
-                0.0 if controllers is None else 52.75 / 8 * controllers[frame, 2]
+        if not frames:
+            return np.empty((0, 1))
+        pitch_ratio = np.fromiter(
+            (self.pitch_envelope.sample() for _ in range(frames)),
+            dtype=np.float64,
+            count=frames,
+        )
+        amplitude_reduction = (
+            np.zeros(frames) if controllers is None else 52.75 / 8 * controllers[:, 2]
+        )
+        if modulation is not None:
+            value, delay = modulation.T
+            amplitude_reduction = np.maximum(
+                amplitude_reduction, self.amplitude_modulation_level * value * delay / 8
             )
-            if modulation is not None:
-                value, delay = modulation[frame]
-                amplitude_reduction = max(
-                    amplitude_reduction,
-                    self.amplitude_modulation_level * value * delay / 8,
+            pitch_depth = self.pitch_modulation_depth * delay / 32768
+            if controllers is not None:
+                pitch, amplitude, _ = controllers.T
+                amplitude_reduction = np.maximum(
+                    amplitude_reduction, 52.75 / 8 * amplitude * value
                 )
-                pitch_depth = self.pitch_modulation_depth * delay / 32768
-                if controllers is not None:
-                    pitch, amplitude, _ = controllers[frame]
-                    amplitude_reduction = max(
-                        amplitude_reduction, 52.75 / 8 * amplitude * value
-                    )
-                    pitch_depth = max(pitch_depth, pitch / 128)
-                pitch_ratio *= 2 ** (
-                    pitch_depth * self.pitch_modulation_sensitivity * (value - 0.5)
-                )
-            values = [0] * 6
-            for operator in self.order:
-                phase_modulation = sum(
-                    values[i] for i in self._modulation_sources[operator]
-                )
-                if operator == feedback_destination and self._feedback_active:
-                    phase_modulation += sum(self.feedback) >> self._feedback_shift
-                envelope = self.envelopes[operator]
+                pitch_depth = np.maximum(pitch_depth, pitch / 128)
+            pitch_ratio *= 2 ** (
+                pitch_depth * self.pitch_modulation_sensitivity * (value - 0.5)
+            )
+        attenuation = np.empty((frames, 6), dtype=np.int64)
+        for i, envelope in enumerate(self.envelopes):
+            position = 0
+            while position < frames and (
+                envelope.stage < 3 or (envelope.stage == 3 and not envelope.held)
+            ):
                 envelope.sample()
-                attenuation = 16384 - (envelope.level >> 14)
-                if amplitude_reduction and (
-                    sensitivity := self.amplitude_modulation_sensitivities[operator]
-                ):
-                    attenuation += int(amplitude_reduction * sensitivity * 1024)
-                values[operator] = dx7_operator_sample(
-                    int(self.phases[operator]) + phase_modulation, attenuation
-                )
-            output[frame, 0] = sum(values[i] for i in self._carriers) / 2**24
-            self.feedback[0] = self.feedback[1]
-            self.feedback[1] = values[feedback_source]
-            steps = self.frequencies * pitch_ratio / self.sample_rate
-            for i, fixed in enumerate(self._fixed_frequency):
-                if fixed:
-                    steps[i] = self.frequencies[i] / self.sample_rate
-                elif tuning is not None:
-                    steps[i] *= tuning[frame]
-            if bend is not None:
-                steps *= bend[frame]
-            self.phase_steps = np.array(
-                [round(float(s) * 2**24) % 2**24 for s in steps], dtype=np.int64
-            )
-            self.phases = (self.phases + self.phase_steps) % 2**24
+                attenuation[position, i] = 16384 - (envelope.level >> 14)
+                position += 1
+            attenuation[position:, i] = 16384 - (envelope.level >> 14)
+        attenuation += (
+            amplitude_reduction[:, None]
+            * self.amplitude_modulation_sensitivities
+            * 1024
+        ).astype(np.int64)
+        steps = self.frequencies * pitch_ratio[:, None] / self.sample_rate
+        for i, fixed in enumerate(self._fixed_frequency):
+            if fixed:
+                steps[:, i] = self.frequencies[i] / self.sample_rate
+            elif tuning is not None:
+                steps[:, i] *= tuning
+        if bend is not None:
+            steps *= bend[:, None]
+        quantized = np.rint(steps * 2**24)
+        if not np.all(np.isfinite(quantized)):
+            raise EngineError("DX7 phase increments must be finite")
+        phase_steps = (quantized % 2**24).astype(np.int64)
+        output, phases, history = render_dx7_operators(
+            self._algorithm,
+            phase_steps,
+            attenuation,
+            _DX7_LOG_SINE,
+            _DX7_EXP,
+            [p % 2**24 for p in self.phases.tolist()],
+            [v % 2**34 for v in self.feedback],
+            self._feedback,
+        )
+        if frames == 1:
+            history[0] = self.feedback[1]
+        self.phases = np.array(phases, dtype=np.int64)
+        self.phase_steps = phase_steps[-1].copy()
+        self.feedback = history
         return output
 
 
@@ -1201,8 +1211,8 @@ def dx7_operator_sample(phase: int, attenuation: int) -> int:
     index = position & 1023
     if position & 1024:
         index = 1023 - index
-    level = _DX7_LOG_SINE[index] + max(0, attenuation)
-    magnitude = (4096 + _DX7_EXP[1023 - (level & 1023)]) >> (level >> 10)
+    level = int(_DX7_LOG_SINE[index]) + max(0, attenuation)
+    magnitude = (4096 + int(_DX7_EXP[1023 - (level & 1023)])) >> (level >> 10)
     return (-magnitude - 1 if position & 2048 else magnitude) * 8192
 
 
@@ -2843,13 +2853,17 @@ _TX_BREATH_ATTENUATION = np.load(
 
 # Mathematical tables for the approved provisional Mk I model. Round the
 # intermediate values to float32, matching the reference table precision.
-_DX7_LOG_SINE = [
-    int(-1024 * log2(float(np.float32(sin((i + 0.5) * pi / 2048)))) + 0.5)
-    for i in range(1024)
-]
-_DX7_EXP = [
-    int(float(np.float32((2 ** (i / 1024) - 1) * 4096)) + 0.5) for i in range(1024)
-]
+_DX7_LOG_SINE = np.array(
+    [
+        int(-1024 * log2(float(np.float32(sin((i + 0.5) * pi / 2048)))) + 0.5)
+        for i in range(1024)
+    ],
+    dtype=np.uint16,
+)
+_DX7_EXP = np.array(
+    [int(float(np.float32((2 ** (i / 1024) - 1) * 4096)) + 0.5) for i in range(1024)],
+    dtype=np.uint16,
+)
 
 # Provisional equal-level durations measured in 44.1 kHz samples in Dexed's
 # env.cc. Interpret these as durations, independent of the output sample rate.

@@ -48,12 +48,15 @@ def test_dx7_integer_core_matches_pinned_mki_and_restores(
     note.restore(snapshot)
     first = note.render(17003)
     saved = DX7Snapshot.model_validate_json(note.snapshot().model_dump_json())
+    note = DX7Renderer(
+        DX7Voice(data=bytes(raw)), 69, 100, pitch_hz=153791 * 48000 / 2**24
+    )
+    note.restore(saved)
     tail = note.render(30997)
     actual = np.concatenate([first, tail])
     check_audio(tmp_path / "mki-core.wav", actual, expected)
     np.testing.assert_array_equal(actual, expected)
-    note.restore(saved)
-    np.testing.assert_array_equal(note.render(30997), tail)
+    assert note.snapshot().phases == [48000 * 153791 % 2**24] * 6
 
 
 @pytest.mark.parametrize("case", range(9))
@@ -75,6 +78,10 @@ def test_dynamic_core_matches_reference_with_captured_envelope_trajectories(
     check_audio(tmp_path / "mki-dynamic.wav", actual, expected)
     np.testing.assert_array_equal(actual, expected)
     note.restore(saved)
-    np.testing.assert_array_equal(note.render(6997), middle)
+    assert note.render(0).shape == (0, 1)
+    assert note.snapshot() == saved
+    first = note.render(1)
+    assert note.snapshot().feedback[0] == saved.feedback[1]
+    np.testing.assert_array_equal(np.concatenate([first, note.render(6996)]), middle)
     note.release()
     np.testing.assert_array_equal(note.render(24000), tail)

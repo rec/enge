@@ -733,6 +733,16 @@ def prepare_dx7_algorithm(
 ) -> tuple[list[int], list[list[int]], list[int], tuple[int, int]]: ...
 def prepare_dx7_operators(patch: bytes) -> tuple[int, int, list[dict[str, object]]]: ...
 def prepare_dx7_pitch_envelope(patch: bytes) -> tuple[list[int], list[int]]: ...
+def render_dx7_operators(
+    algorithm: int,
+    steps: np.ndarray,
+    attenuation: np.ndarray,
+    log_sine: np.ndarray,
+    power: np.ndarray,
+    phases: list[int],
+    history: list[int],
+    feedback: int,
+) -> tuple[np.ndarray, list[int], list[int]]: ...
 
 class MidiFileClock:
     def __init__(self, ticks_per_quarter: int, sample_rate: int) -> None: ...

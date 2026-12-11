@@ -242,6 +242,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(yamaha::render_tx81z_operators, module)?)?;
+    module.add_function(wrap_pyfunction!(yamaha::render_dx7_operators, module)?)?;
     module.add_function(wrap_pyfunction!(
         performance::prepare_dx7_operators,
         module
