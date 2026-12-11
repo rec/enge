@@ -6,6 +6,7 @@ from test_synth import check_audio
 from test_yamaha_instrument import instrument
 from ufor import synth_trace
 from ufor.events import EnvelfoChange, Release, Trigger
+from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.synth import SynthInstrumentScore
 
 from enge import yamaha_instrument
@@ -27,7 +28,7 @@ def test_yamaha_patch_sources_follow_shared_time_and_restore(
             "kind": "patch",
             "scope": scope,
             "envelfos": {
-                "lfo": {"kind": "lfo", "rate": "4", "phase": "1/4"},
+                "lfo": {"kind": "lfo", "rate": "40", "phase": "1/4"},
                 "output": {
                     "kind": "affine",
                     "input": "lfo",
@@ -47,31 +48,43 @@ def test_yamaha_patch_sources_follow_shared_time_and_restore(
         Trigger(
             tick=t, ordinal=0, part="main", trigger_id=f"note-{t}", key=69, velocity=1
         )
-        for t in (6000, 13001)
+        for t in (600, 1301)
     ]
-    events.append(Release(tick=16001, ordinal=0, part="main", trigger_id="note-13001"))
+    events.append(Release(tick=1601, ordinal=0, part="main", trigger_id="note-1301"))
     plain = document.model_dump(mode="json")
     plain["body"]["voices"][0].update(envelfos={}, bindings=[], modulation={})
-    expected = render(SynthInstrumentScore.model_validate(plain), events)
-    signal = 0.75 + 0.25 * np.sin(2 * np.pi * (0.25 + 4 * np.arange(48000) / 48000))
+    split, stop = 1703, 4000
+    expected = np.zeros((48000, 2))
+    signal = 0.75 + 0.25 * np.sin(2 * np.pi * (0.25 + 40 * np.arange(stop) / 48000))
+    expected[:stop] = (
+        render(SynthInstrumentScore.model_validate(plain), events, stop)
+        * signal[:, None]
+    )
     engine = yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document))
     first = engine.advance(
-        synth_trace.prepare(document.body, events, seed=0).actions, 0, 17003
+        synth_trace.prepare(document.body, events, seed=0).actions, 0, split
     )
     saved = yamaha_instrument.YamahaSnapshot.model_validate_json(
         engine.snapshot().model_dump_json()
     )
-    tail = engine.advance([], 17003, 48000)
+    tail = engine.advance([], split, stop)
     engine.restore(saved)
-    check_audio(
-        tmp_path / "patch-replay.wav",
-        np.concatenate([first, engine.advance([], 17003, 48000)]),
-        np.concatenate([first, tail]),
-    )
+    replay = engine.advance([], split, stop)
+    np.testing.assert_array_equal(replay, tail)
+    retirements = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=i,
+            voice_id=v.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, v in enumerate(engine.snapshot().voices)
+    ]
     check_audio(
         tmp_path / "patch-level.wav",
-        np.concatenate([first, tail]),
-        expected * signal[:, None],
+        np.concatenate([first, replay, engine.advance(retirements, stop, 48000)]),
+        expected,
     )
 
 
@@ -170,10 +183,10 @@ def modulation(scope: str) -> dict[str, object]:
 
 
 def render(
-    document: SynthInstrumentScore, events: list[Trigger | Release]
+    document: SynthInstrumentScore, events: list[Trigger | Release], frames: int = 48000
 ) -> np.ndarray:
     return yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(document)).advance(
-        synth_trace.prepare(document.body, events, seed=0).actions, 0, 48000
+        synth_trace.prepare(document.body, events, seed=0).actions, 0, frames
     )
 
 
