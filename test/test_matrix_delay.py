@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_persistent_effects import callback_audio
+from test_modulated_multitap import replay_audio
 from test_synth import check_audio
 from ufor import audio_effects
 
@@ -45,10 +45,12 @@ def matrix_graph(
 def test_matrix_echoes_match_transfer_and_portable_callback_replay(
     tmp_path: Path, matrix: list[list[float]], damping: float | None
 ) -> None:
-    prepared = effects.prepare(matrix_graph(matrix, damping), 48000)
+    graph = matrix_graph(matrix, damping)
+    split = 2428
     source = np.zeros((48000, len(matrix)))
-    source[[0, 23840], 0] = 0.2
-    size = 131072
+    source[[0, split - 88], 0] = 0.2
+    # More than 140 echoes fit after the later impulse before FFT wraparound.
+    size = 8192
     z = np.exp(-2j * np.pi * np.arange(size // 2 + 1) / size)
     read = z**37 * (0.75 + 0.25 * z)
     lowpass = np.ones_like(z)
@@ -63,43 +65,28 @@ def test_matrix_echoes_match_transfer_and_portable_callback_replay(
     spectrum = np.linalg.solve(
         denominator, (read[:, None] * np.fft.rfft(source, n=size, axis=0))[:, :, None]
     )[:, :, 0]
-    expected = np.fft.irfft(spectrum, n=size, axis=0)[:48000]
+    expected = np.zeros_like(source)
+    expected[:size] = np.fft.irfft(spectrum, n=size, axis=0)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=23900, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=split - 28, ordinal=0, input="main")
     ]
-    for origin, target in [("numpy", "native"), ("native", "numpy")]:
-        renderer = effects.OfflineEffects(prepared, origin)
-        before = renderer.advance({"main": source[:23928]}, actions, 0, 23928)
-        saved = effects.EffectSnapshot.model_validate_json(
-            renderer.snapshot().model_dump_json()
-        )
-        restored = effects.OfflineEffects(prepared, target)
-        restored.restore(saved)
-        after = restored.advance({"main": source[23928:]}, [], 23928, 48000)
-        assert restored.drained
-        check_audio(
-            tmp_path / f"matrix-{origin}-{target}.wav",
-            np.vstack([before, after]),
-            expected,
-        )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
-    assert drained
-    check_audio(tmp_path / "matrix-callback.wav", actual, expected)
-    check_audio(tmp_path / "matrix-replay.wav", replay, actual)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=split)
 
 
 def test_matrix_delay_retimes_and_automates_with_shared_snapshot_state(
     tmp_path: Path,
 ) -> None:
-    prepared = effects.prepare(matrix_graph([[0, 1], [1, 0]], 1200), 48000)
+    graph = matrix_graph([[0, 1], [1, 0]], 1200)
+    prepared = effects.prepare(graph, 48000)
+    split, input_end = 2428, 4803
     frames = np.arange(48000)
     source = np.column_stack(
         [0.1 * np.sin(2 * np.pi * f * frames / 48000) for f in [220, 330]]
     )
-    source[30000:] = 0
+    source[input_end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=23880,
+            tick=split - 48,
             ordinal=0,
             processor="echo",
             parameter="damping_hz",
@@ -107,51 +94,26 @@ def test_matrix_delay_retimes_and_automates_with_shared_snapshot_state(
             duration_frames=64,
         ),
         audio_effects.ParameterAction(
-            tick=23900,
+            tick=split - 28,
             ordinal=0,
             processor="echo",
             parameter="delay_seconds",
             value=81.5 / 48000,
         ),
         audio_effects.ParameterAction(
-            tick=24500,
+            tick=split + 572,
             ordinal=0,
             processor="echo",
             parameter="feedback",
             value=0.6,
             duration_frames=64,
         ),
-        audio_effects.InputEndAction(tick=30000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     expected = effects.OfflineEffects(prepared).advance(
         {"main": source}, actions, 0, 48000
     )
-    for origin, target in [("numpy", "native"), ("native", "numpy")]:
-        renderer = effects.OfflineEffects(prepared, origin)
-        before = renderer.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
-        )
-        saved = effects.EffectSnapshot.model_validate_json(
-            renderer.snapshot().model_dump_json()
-        )
-        restored = effects.OfflineEffects(prepared, target)
-        restored.restore(saved)
-        after = restored.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
-            48000,
-        )
-        assert restored.drained
-        check_audio(
-            tmp_path / f"automated-{origin}-{target}.wav",
-            np.vstack([before, after]),
-            expected,
-        )
-    actual, replay, drained = callback_audio(prepared, {"main": source}, actions)
-    assert drained
-    check_audio(tmp_path / "automated-callback.wav", actual, expected)
-    check_audio(tmp_path / "automated-replay.wav", replay, actual)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=split)
 
 
 def test_matrix_snapshot_rejects_different_feedback_without_mutating_voice(
