@@ -3,11 +3,11 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-12-03T23:16:12.575726Z"
+exclude-newer = "2026-12-04T09:37:58.918772Z"
 exclude-newer-span = "P1W"
 
 [manifest]
-overrides = [{ name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=74aa9ec5097afdbad566f44e36513865cbc71018" }]
+overrides = [{ name = "ufor", git = "ssh://git@github.com/rec/ufor.git?rev=dcb5348fae63c6b3b23334dfeb7362b430c6bb79" }]
 
 [[package]]
 name = "annotated-types"
@@ -539,7 +539,7 @@ wheels = [
 [[package]]
 name = "ufor"
 version = "0.3.0"
-source = { git = "ssh://git@github.com/rec/ufor.git?rev=74aa9ec5097afdbad566f44e36513865cbc71018#74aa9ec5097afdbad566f44e36513865cbc71018" }
+source = { git = "ssh://git@github.com/rec/ufor.git?rev=dcb5348fae63c6b3b23334dfeb7362b430c6bb79#dcb5348fae63c6b3b23334dfeb7362b430c6bb79" }
 dependencies = [
     { name = "pydantic" },
     { name = "reccy" },
