@@ -280,6 +280,9 @@ they compare audio.
 | `d743c31` | 30 | 10.62 s | 7.53 s | Effect input endings, audible tails, ramps in flight, and portable snapshot conversion |
 | `c251ffe` | 232 | 5.01 s | 3.95 s | Exact attenuation and release snapshots on both clock paths for all 116 pinned profiles |
 | `56151fc` | 8 | 8.45 s | 2.77 s | Full tremolo cycles, fractional vibrato reads, tempo-driven gate edges, and backend restore |
+| `ca762d4` | 63 | 11.68 s | 11.32 s | Scalar route mapping and validation, native input endings, and effect and Latch snapshots |
+| `828e1ac` | 31 | 7.64 s | 6.61 s | Curved envelope attack and release at fractional boundaries, input endings, and cross-backend snapshot continuation |
+| `5d88d39` | 94 | 15.32 s | 13.24 s | Latch, Slew, Threshold and division, including delivery order, restored state, and voice-slot reuse |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -346,6 +349,21 @@ three-worker experiment measured changed test groups only, and the
 whole-suite cost at that setting remains unknown. Reports are
 `target/faster-tests-runner-changed-{3w,6w}.xml` with corresponding
 `.time` files.
+
+## Patch scheduling profile
+
+The profile at `828e1ac` covered 17 changed cases involving effect envelope
+release, grain drain, and retained Latch state. `advance_patch` accounted
+for 5.69 of 12.72 profiled seconds. Inside those calls, enveLFO rebuilt
+the graph's topological signal order 20,808 times, for 1.10 cumulative
+seconds. Enge now caches that order on each renderer-owned prepared graph.
+The same profiled cases rebuilt the order 12 times after the change,
+and `advance_patch` fell to 4.48 cumulative seconds. Its 20,808
+observations still run on the existing schedule. The profiles include
+instrumentation overhead. Evidence is in
+`target/faster-tests-envelope-after.prof`,
+`target/faster-tests-patch-cached.prof`, and the corresponding
+`target/faster-tests-{envelope,patch-cached}-profile.xml` reports.
 
 ## Additional work beyond the prompt
 
