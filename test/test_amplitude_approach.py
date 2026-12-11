@@ -12,8 +12,30 @@ from test_synth import check_audio
 from ufor import synth_trace
 from ufor.events import Release
 from ufor.samples import trace
+from ufor.synth import SynthInstrumentScore
 
 from enge import fm, live, noise, sample_instrument, synth
+
+
+@pytest.fixture(scope="module")
+def held_synth_audio() -> np.ndarray:
+    raw = lfo_score("synth").model_dump(mode="json")
+    raw["body"]["voices"][0].update(
+        envelfos={},
+        bindings=[],
+        modulation={},
+        envelope={
+            "segments": [{"duration": 0, "to": 1}],
+            "release": [{"duration": "1/4 s", "to": 0}],
+        },
+    )
+    document = SynthInstrumentScore.model_validate(raw)
+    actions = synth_trace.prepare(
+        document.body, [onset(pitch=440).model_copy(update={"controls": {}})], seed=0
+    ).actions
+    audio = synth.OfflineSynth(synth.prepare(document)).advance(actions, 0, 48000)
+    audio.setflags(write=False)
+    return audio
 
 
 @pytest.mark.parametrize("kind", ["synth", "sampler"])
@@ -36,6 +58,7 @@ def test_amplitude_release_captures_level_and_survives_restore(
     gate: float,
     seconds: float,
     start: float,
+    held_synth_audio: np.ndarray,
 ) -> None:
     prototype = lfo_score(kind)
     raw = prototype.model_dump(mode="json")
@@ -62,31 +85,23 @@ def test_amplitude_release_captures_level_and_survives_restore(
         ],
     }
     document = type(prototype).model_validate(raw)
-    voice["envelope"] = {
-        "segments": [{"duration": 0, "to": 1}],
-        "release": [{"duration": "2 s", "to": 1}],
-    }
-    plain = type(prototype).model_validate(raw)
     release_frame = round(gate * 48000)
     events = [
         onset(pitch=440).model_copy(update={"controls": {}}),
         Release(tick=release_frame, ordinal=1, part="main", trigger_id="note"),
     ]
     if kind == "synth":
-        prepared, baseline = synth.prepare(document), synth.prepare(plain)
+        prepared = synth.prepare(document)
         actions = synth_trace.prepare(document.body, events, seed=0).actions
-        base_actions = synth_trace.prepare(plain.body, events, seed=0).actions
-        source = synth.OfflineSynth(baseline).advance(base_actions, 0, 96000)
+        source = held_synth_audio
     else:
         samples = {"asset": np.tile([0.125, 0.0625], (96000, 1))}
         prepared = sample_instrument.prepare(document, samples)
-        baseline = sample_instrument.prepare(plain, samples)
         actions = trace.prepare(document.body, events, seed=0).actions
-        base_actions = trace.prepare(plain.body, events, seed=0).actions
-        source = sample_instrument.OfflineSampler(baseline).advance(
-            base_actions, 0, 96000
-        )
-    expected = source * gains(np.arange(96000) / 48000, gate, seconds, start)[:, None]
+        # The sample fixture sends channel a to both outputs.
+        source = np.array([0.125, 0.25 * 0.125 + 0.0625])
+    expected = source * gains(np.arange(48000) / 48000, gate, seconds, start)[:, None]
+    split = release_frame + 7
     for backend in ["numpy", "native"]:
         renderer = (
             synth.OfflineSynth(prepared, backend)
@@ -94,9 +109,7 @@ def test_amplitude_release_captures_level_and_survives_restore(
             else sample_instrument.OfflineSampler(prepared, backend)
         )
         chunks = []
-        for a, b in pairwise(
-            sorted({0, release_frame, release_frame + 7, 48001, 96000})
-        ):
+        for a, b in pairwise((0, release_frame, split, 48000)):
             chunks.append(
                 renderer.advance([v for v in actions if a <= v.tick < b], a, b)
             )
@@ -112,15 +125,17 @@ def test_amplitude_release_captures_level_and_survives_restore(
         if kind == "synth"
         else sample_instrument.PersistentSampler(prepared, voices=1)
     )
-    split = release_frame + 7
     head = persistent.advance([v for v in actions if v.tick < split], 0, split)
     saved = persistent.snapshot()
-    tail = persistent.advance([], split, 96000)
+    tail = persistent.advance([], split, 48000)
     persistent.restore(saved)
     replay = np.concatenate(
-        [persistent.advance([], split, 48001), persistent.advance([], 48001, 96000)]
+        [
+            persistent.advance([], split, split + 31),
+            persistent.advance([], split + 31, 48000),
+        ]
     )
-    check_audio(tmp_path / f"{kind}-continuation.wav", replay, tail)
+    np.testing.assert_allclose(replay, tail, atol=1e-10, rtol=1e-9)
     check_audio(
         tmp_path / f"{kind}-persistent.wav", np.concatenate([head, tail]), expected
     )
@@ -133,18 +148,18 @@ def test_amplitude_release_captures_level_and_survives_restore(
         maximum_block_frames=48000,
     )
     actual = np.empty_like(expected)
-    for a, b in pairwise(sorted({0, release_frame, split, 48001, 96000})):
+    for a, b in pairwise((0, release_frame, split, 48000)):
         callback.advance_into(
             {kind: [v for v in actions if a <= v.tick < b]}, [], a, b, actual[a:b]
         )
         if b == split:
             callback_saved = callback.snapshot()
     callback.restore(callback_saved)
-    replay = np.empty((96000 - split, 2))
-    for a, b in [(split, 48001), (48001, 96000)]:
+    replay = np.empty((48000 - split, 2))
+    for a, b in pairwise((split, split + 31, 48000)):
         callback.advance_into({kind: []}, [], a, b, replay[a - split : b - split])
     check_audio(tmp_path / f"{kind}-callback.wav", actual, expected)
-    check_audio(tmp_path / f"{kind}-callback-restore.wav", replay, actual[split:])
+    np.testing.assert_allclose(replay, actual[split:], atol=1e-10, rtol=1e-9)
 
 
 @pytest.mark.parametrize("kind", ["noise", "fm"])

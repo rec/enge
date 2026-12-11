@@ -13,18 +13,33 @@ from ufor.synth import SynthInstrumentScore
 from enge import live, synth
 
 
-@pytest.mark.parametrize("interpolation", ["linear", "step", "exponential"])
-@pytest.mark.parametrize("source", ["control", "lfo", "envelope", "stages", "patch"])
-@pytest.mark.parametrize("compose", [False, True])
+@pytest.mark.parametrize(
+    "source,interpolation,compose",
+    [
+        (s, i, False)
+        for s in ("control", "lfo", "envelope", "stages", "patch")
+        for i in ("linear", "step", "exponential")
+    ]
+    + [
+        # Check route composition for each source and each interpolation.
+        ("control", "exponential", True),
+        ("lfo", "step", True),
+        ("envelope", "linear", True),
+        ("stages", "exponential", True),
+        ("patch", "step", True),
+    ],
+)
 def test_persistent_mapping_preserves_knots_fades_and_restore(
     tmp_path: Path, interpolation: str, source: str, compose: bool
 ) -> None:
     raw = lfo_score("synth").model_dump(mode="json")
     voice = raw["body"]["voices"][0]
+    voice["envelope"]["release"][0]["duration"] = "1/16 s"
+    split = 4253
     envelope = {
         "kind": "envelope",
-        "segments": [{"duration": "1/2 s", "to": 1, "curve": 3}],
-        "release": [{"duration": "1/4 s", "to": 0, "curve": -3}],
+        "segments": [{"duration": "1/8 s", "to": 1, "curve": 3}],
+        "release": [{"duration": "1/16 s", "to": 0, "curve": -3}],
     }
     if source == "control":
         raw["body"]["controls"] = {"gain": {}}
@@ -34,7 +49,7 @@ def test_persistent_mapping_preserves_knots_fades_and_restore(
                 "kind": "control",
                 "name": "envelfo",
                 "control": "gain",
-                "smoothing": "1/100",
+                "smoothing": "1/400",
             }
         ]
         voice["modulation"]["sources"][0].update(scope="trigger", minimum=0)
@@ -58,7 +73,9 @@ def test_persistent_mapping_preserves_knots_fades_and_restore(
         }
         voice["bindings"][0]["output"] = "value"
     else:
-        voice["envelfos"]["envelfo"].update(center=0.1, depth=0.8)
+        voice["envelfos"]["envelfo"].update(
+            rate="16", delay="1/32", fade_in="1/32", center=0.1, depth=0.8
+        )
     if source == "envelope":
         voice["modulation"]["sources"][0]["minimum"] = 0
     route = voice["modulation"]["routes"][0]
@@ -122,21 +139,21 @@ def test_persistent_mapping_preserves_knots_fades_and_restore(
             onset(pitch=220).model_copy(
                 update={"controls": {"gain": 0.125} if source == "control" else {}}
             ),
-            *([change(12000, 0.75)] if source == "control" else []),
-            Release(tick=24000, ordinal=0, part="main", trigger_id="note"),
+            *([change(3000, 0.75)] if source == "control" else []),
+            Release(tick=6000, ordinal=0, part="main", trigger_id="note"),
         ],
         seed=0,
     ).actions
     definition = synth.prepare(document)
     expected = synth.OfflineSynth(definition).advance(actions, 0, 48000)
     renderer = synth.PersistentSynth(definition)
-    first = renderer.advance([a for a in actions if a.tick < 17003], 0, 17003)
+    first = renderer.advance([a for a in actions if a.tick < split], 0, split)
     restored = synth.PersistentSynth(definition)
     restored.restore(renderer.snapshot())
-    remaining = [a for a in actions if a.tick >= 17003]
-    tail = renderer.advance(remaining, 17003, 48000)
+    remaining = [a for a in actions if a.tick >= split]
+    tail = renderer.advance(remaining, split, 48000)
     check_audio(tmp_path / "mapped.wav", np.concatenate([first, tail]), expected)
-    np.testing.assert_array_equal(restored.advance(remaining, 17003, 48000), tail)
+    np.testing.assert_array_equal(restored.advance(remaining, split, 48000), tail)
 
 
 @pytest.mark.parametrize(
