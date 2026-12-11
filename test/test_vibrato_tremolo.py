@@ -20,7 +20,7 @@ def input_stream(stereo: bool) -> audio_effects.GraphInput:
     )
 
 
-def source_audio(stereo: bool) -> np.ndarray:
+def source_audio(stereo: bool, active_frames: int = 36003) -> np.ndarray:
     time = np.arange(48000) / 48000
     source = np.column_stack(
         [
@@ -28,7 +28,7 @@ def source_audio(stereo: bool) -> np.ndarray:
             for f in ([220, 330] if stereo else [220])
         ]
     )
-    source[36003:] = 0
+    source[active_frames:] = 0
     return source
 
 
@@ -68,14 +68,15 @@ def test_tremolo_matches_linear_amplitude_and_shared_phase_across_replay(
         depth=depth,
         phase=phase,
     )
-    source = source_audio(stereo)
+    input_end = 12003
+    source = source_audio(stereo, input_end)
     time = np.arange(48000) / 48000
     gain = 1 - depth / 2 + depth / 2 * np.sin(2 * np.pi * (5 * time + phase))
     expected = source * gain[:, None]
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=5003)
 
 
 def test_rhythmic_gate_observes_step_edges_when_host_tempo_changes(
@@ -157,35 +158,40 @@ def test_vibrato_matches_fractional_delay_bias_and_shared_motion_across_replay(
         rate_hz=rate,
         phase=phase,
     )
-    source = source_audio(stereo)
+    input_end = 14403
+    source = source_audio(stereo, input_end)
     expected = delayed_audio(source, depth, rate, phase)
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main")
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=7003)
 
 
 def test_vibrato_warm_bypass_keeps_shared_motion_and_history(tmp_path: Path) -> None:
     graph = audio_effects.vibrato_graph(
         "pitch", audio_effects.AttachmentScope.master, input_stream(True), 48000
     )
-    source = source_audio(True)
+    input_end = 12003
+    bypass_at, resume_at = 3003, 7007
+    source = source_audio(True, input_end)
     wet = delayed_audio(source, 0.0005, 5, 0)
     frames = np.arange(48000)
     mix = (
-        1 - np.clip((frames - 15003) / 64, 0, 1) + np.clip((frames - 27007) / 64, 0, 1)
+        1
+        - np.clip((frames - bypass_at) / 64, 0, 1)
+        + np.clip((frames - resume_at) / 64, 0, 1)
     )
     expected = source + mix[:, None] * (wet - source)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.BypassAction(
-            tick=15003, ordinal=0, processor="pitch", bypassed=True
+            tick=bypass_at, ordinal=0, processor="pitch", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=27007, ordinal=0, processor="pitch", bypassed=False
+            tick=resume_at, ordinal=0, processor="pitch", bypassed=False
         ),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
-    replay_audio(tmp_path, graph, source, actions, expected, True)
+    replay_audio(tmp_path, graph, source, actions, expected, True, split=5003)
 
 
 def test_tremolo_stop_ends_immediately(tmp_path: Path) -> None:
