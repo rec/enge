@@ -28,7 +28,6 @@ from enge.synth import EngineError
     ids=["identity", "gain", "generated-shaped", "matrix", "filter", "equalizer"],
 )
 def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
-    backend: Literal["numpy", "native"],
     tmp_path: Path,
     gain_db: float,
     generated: bool,
@@ -153,11 +152,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     # Keep a full-length run for each backend. The remaining cases need only
     # the first 64 repeats of the same feedback delay.
     render_end = rate if processor_kind == "gain" and gain_db == 0 else 64 * 48
-    whole = np.zeros((rate, len(prepared.channels)))
-    whole[:render_end] = sample_instrument.OfflineSampler(prepared, backend).advance(
-        trace.actions, 0, render_end
-    )
-    expected = np.zeros_like(whole)
+    expected = np.zeros((rate, len(prepared.channels)))
     file_frames = 45 if generated else 8
     expected[:file_frames, 2] = 0.125
     second = np.full(8, 0.25)
@@ -187,34 +182,31 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
         length = min(len(second), rate - frame - 4)
         expected[frame + 4 : frame + 4 + length, 0] += second[:length] * decay * 0.5
     np.testing.assert_allclose(expected[render_end:], 0, rtol=0, atol=2e-12)
-    check_audio(tmp_path / "shared-sampler-bus.wav", whole, expected)
-
-    sampler = sample_instrument.OfflineSampler(prepared, backend)
-    first = sampler.advance([a for a in trace.actions if a.tick < 32], 0, 32)
-    snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
-        sampler.snapshot().model_dump_json()
-    )
-    assert len(snapshot.voices) == (2 if generated else 0)
-    assert set(snapshot.effect_buses) == {"trim", "echo"}
-    restored = sample_instrument.OfflineSampler(prepared, backend)
-    with pytest.raises(EngineError, match="incompatible effect bus state"):
-        restored.restore(snapshot.model_copy(update={"effect_buses": {}}))
-    assert restored.frame == 0
-    restored.restore(snapshot)
-    later = [
-        restored.advance([t for t in trace.actions if a <= t.tick < b], a, b)
-        for a, b in [(32, 57), (57, 269), (269, render_end)]
-    ]
-    np.testing.assert_allclose(
-        np.concatenate([first, *later]), whole[:render_end], rtol=0, atol=2e-12
-    )
-
-    if backend == "native":
-        dry = np.zeros_like(expected)
-        dry[:file_frames, 2] = 0.125
-        check_native_bus_returns(
-            prepared, trace.actions, expected, dry, tmp_path, render_end
+    for backend in ("numpy", "native"):
+        sampler = sample_instrument.OfflineSampler(prepared, backend)
+        actual = np.zeros_like(expected)
+        actual[:32] = sampler.advance([a for a in trace.actions if a.tick < 32], 0, 32)
+        snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
+            sampler.snapshot().model_dump_json()
         )
+        assert len(snapshot.voices) == (2 if generated else 0)
+        assert set(snapshot.effect_buses) == {"trim", "echo"}
+        restored = sample_instrument.OfflineSampler(prepared, backend)
+        with pytest.raises(EngineError, match="incompatible effect bus state"):
+            restored.restore(snapshot.model_copy(update={"effect_buses": {}}))
+        assert restored.frame == 0
+        restored.restore(snapshot)
+        for start, end in ((32, 57), (57, 269), (269, render_end)):
+            actual[start:end] = restored.advance(
+                [a for a in trace.actions if start <= a.tick < end], start, end
+            )
+        check_audio(tmp_path / f"shared-sampler-bus-{backend}.wav", actual, expected)
+
+    dry = np.zeros_like(expected)
+    dry[:file_frames, 2] = 0.125
+    check_native_bus_returns(
+        prepared, trace.actions, expected, dry, tmp_path, render_end
+    )
 
 
 def check_native_bus_returns(
