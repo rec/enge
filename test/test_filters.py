@@ -1,3 +1,4 @@
+from itertools import accumulate, cycle, pairwise, takewhile
 from pathlib import Path
 from typing import Literal
 
@@ -113,24 +114,26 @@ def changing_filters() -> tuple[
     return definitions, source, values, matrix_filter(definitions, source, values)
 
 
-@pytest.mark.parametrize("block", [64, 128, 256, 997, 1024])
 def test_audio_rate_changes_survive_partitions_and_serialized_restores(
     changing_filters: tuple[
         list[processing.ResonantFilter], np.ndarray, np.ndarray, np.ndarray
     ],
-    block: int,
     backend: Literal["numpy", "native"],
     tmp_path: Path,
 ) -> None:
     definitions, source, values, expected = changing_filters
     states = filters.initial_states(definitions, 2)
     chunks: list[np.ndarray] = []
-    for start in range(0, 48000, block):
+    block_ends = accumulate(cycle((64, 128, 256, 997, 1024)))
+    boundaries = sorted(
+        {0, 23999, 24001, 48000, *takewhile(lambda end: end < 48000, block_ends)}
+    )
+    for start, end in pairwise(boundaries):
         audio, states = filters.filter_samples(
             definitions,
             states,
-            source[start : start + block],
-            values[start : start + block],
+            source[start:end],
+            values[start:end],
             48000,
             backend,
         )
