@@ -1,6 +1,6 @@
 import json
 from fractions import Fraction
-from itertools import pairwise
+from itertools import accumulate, cycle, pairwise, takewhile
 from pathlib import Path
 from typing import Literal
 
@@ -147,9 +147,8 @@ def test_live_pitch_preserves_fractional_progress_across_blocks(
     assert state.index == 23250
 
 
-@pytest.mark.parametrize("block", [64, 128, 256, 1024, 997])
 @pytest.mark.parametrize(
-    "direction,overlap,intro,cycle",
+    "direction,overlap,intro,loop_values",
     [
         ("forward", 0, [0], [10, 20, 30]),
         ("backward", 0, [50, 40], [30, 20, 10]),
@@ -161,11 +160,10 @@ def test_live_pitch_preserves_fractional_progress_across_blocks(
 def test_loop_resampling_matches_authored_traversal_over_live_pitch_changes(
     backend: Literal["numpy", "native"],
     tmp_path: Path,
-    block: int,
     direction: Direction,
     overlap: int,
     intro: list[float],
-    cycle: list[float],
+    loop_values: list[float],
 ) -> None:
     length = 10 if overlap else 6
     definition = PreparedSample(
@@ -188,11 +186,14 @@ def test_loop_resampling_matches_authored_traversal_over_live_pitch_changes(
         + np.clip(frames - 24000, 0, 12000) * 22050
         + np.maximum(frames - 36000, 0) * 70560
     ) / 48000
-    knots = np.concatenate([intro, np.tile(cycle, 48000 // len(cycle))])
+    knots = np.concatenate([intro, np.tile(loop_values, 48000 // len(loop_values))])
     expected = np.interp(positions, np.arange(len(knots)), knots)[:, None]
     state = SampleState.start(definition)
     chunks: list[np.ndarray] = []
-    boundaries = sorted({0, 48000, 11999, 12000, 12001, *range(0, 48000, block)})
+    block_ends = accumulate(cycle((64, 128, 256, 1024, 997)))
+    boundaries = sorted(
+        {0, 48000, 11999, 12000, 12001, *takewhile(lambda end: end < 48000, block_ends)}
+    )
     for start, end in pairwise(boundaries):
         state = SampleState.model_validate_json(state.model_dump_json())
         audio, state = sample_frames(
