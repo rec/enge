@@ -2465,10 +2465,14 @@ def test_staged_lfo_fade_remains_exact_across_single_frame_partitions(
     )
     pieces = [partitioned.advance(actions, 0, 1), partitioned.advance([], 1, 2)]
     saved = partitioned.snapshot()
-    tail = partitioned.advance([], 2, 48000)
+    # Cross the end of the fade at frame 2402 in both continuations.
+    replay_end = 3001
+    tail = partitioned.advance([], 2, replay_end)
     partitioned.restore(saved)
-    np.testing.assert_array_equal(partitioned.advance([], 2, 48000), tail)
-    np.testing.assert_allclose(np.vstack((*pieces, tail)), whole, atol=1e-10, rtol=1e-9)
+    np.testing.assert_array_equal(partitioned.advance([], 2, replay_end), tail)
+    np.testing.assert_allclose(
+        np.vstack((*pieces, tail)), whole[:replay_end], atol=1e-10, rtol=1e-9
+    )
 
 
 def test_mixed_staged_cycle_and_looping_envelope_keep_scalar_boundary_semantics(
