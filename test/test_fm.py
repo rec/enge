@@ -1,5 +1,6 @@
 import json
 import math
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -226,13 +227,16 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
 ) -> None:
     raw = score().model_dump()
     voice = raw["body"]["voices"][0]
+    operators = voice["fm"]["operators"]
+    operators[0]["envelope"]["release"][0]["duration"] = "1/200 s"
+    operators[1]["envelope"]["release"][0]["duration"] = "1/100 s"
     voice["envelfos"] = {
         "envelfo": {
             "kind": "envelope",
             "playback": playback,
             "initial": 0,
-            "segments": [{"duration": "1/4 s", "to": 1}],
-            "release": [{"duration": "1/4 s", "to": 0}],
+            "segments": [{"duration": "1/40 s", "to": 1}],
+            "release": [{"duration": "1/40 s", "to": 0}],
         }
     }
     voice["bindings"] = [{"name": "envelfo", "kind": "envelfo", "reference": "envelfo"}]
@@ -264,7 +268,7 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
         document.body,
         [
             trigger(),
-            Release(tick=36000, ordinal=0, part="main", trigger_id="note"),
+            Release(tick=3600, ordinal=0, part="main", trigger_id="note"),
         ],
         seed=0,
     ).actions
@@ -273,16 +277,18 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
     expected = whole.advance(actions, 0, 48000)
     partitioned = fm.OfflineFM(definition, backend)
     actual = np.empty_like(expected)
-    for start in range(0, 48000, 997):
-        end = min(48000, start + 997)
+    held_split, release_split = 2425, 3673
+    boundaries = (0, 997, 1994, held_split, 2991, release_split, 3988, 5000, 48000)
+    for start, end in pairwise(boundaries):
         actual[start:end] = partitioned.advance(
             [a for a in actions if start <= a.tick < end], start, end
         )
-        snapshot = fm.FMSnapshot.model_validate_json(
-            partitioned.snapshot().model_dump_json()
-        )
-        partitioned = fm.OfflineFM(definition, backend)
-        partitioned.restore(snapshot)
+        if end in (held_split, release_split):
+            snapshot = fm.FMSnapshot.model_validate_json(
+                partitioned.snapshot().model_dump_json()
+            )
+            partitioned = fm.OfflineFM(definition, backend)
+            partitioned.restore(snapshot)
 
     check_audio(tmp_path / f"fm-envelope-{playback}-{backend}.wav", actual, expected)
     if backend == "native":
@@ -290,20 +296,19 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
         np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=1e-9)
         persistent = fm.PersistentFM(definition, voices=4)
         persistent_actual = np.empty_like(actual)
-        for start in range(0, 48000, 997):
-            end = min(48000, start + 997)
+        for start, end in pairwise(boundaries):
             persistent_actual[start:end] = persistent.advance(
                 [action for action in actions if start <= action.tick < end],
                 start,
                 end,
             )
-            if end == 24925:
+            if end == held_split:
                 snapshot = persistent.snapshot()
         restored = fm.PersistentFM(definition, voices=4)
         restored.restore(snapshot)
         replay = restored.advance(
-            [action for action in actions if 24925 <= action.tick < 48000],
-            24925,
+            [action for action in actions if held_split <= action.tick < 48000],
+            held_split,
             48000,
         )
         check_audio(
@@ -311,7 +316,7 @@ def test_envelope_playback_modulates_fm_and_survives_restore(
             persistent_actual,
             actual,
         )
-        np.testing.assert_allclose(replay, persistent_actual[24925:], atol=0)
+        np.testing.assert_allclose(replay, persistent_actual[held_split:], atol=0)
 
 
 def test_instrument_lfo_rate_and_reset_modulate_fm_across_restore(

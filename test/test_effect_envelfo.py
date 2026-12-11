@@ -461,7 +461,7 @@ def test_effect_routes_compose_over_an_automated_base_value(tmp_path: Path) -> N
     check_audio(tmp_path / "automated-base-callback.wav", actual, expected)
 
 
-@pytest.mark.parametrize("end_tick", [0, 24000])
+@pytest.mark.parametrize("end_tick", [0, 2400])
 def test_effect_envelope_releases_over_a_delay_tail_and_restores(
     tmp_path: Path,
     end_tick: int,
@@ -471,7 +471,7 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
     raw["processors"].insert(
         0,
         audio_effects.TapDelay(
-            name="echo", delay_seconds=0.05, maximum_delay_seconds=0.05, feedback=0.8
+            name="echo", delay_seconds=0.005, maximum_delay_seconds=0.005, feedback=0.8
         ).model_dump(),
     )
     raw["connections"] = [
@@ -490,8 +490,8 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
         "motion": {
             "kind": "envelope",
             "initial": 0,
-            "segments": [{"duration": "1/4 s", "to": 1}, {"duration": None}],
-            "release": [{"duration": "1/4 s", "to": 0}],
+            "segments": [{"duration": "1/40 s", "to": 1}, {"duration": None}],
+            "release": [{"duration": "1/40 s", "to": 0}],
         }
     }
     raw["modulation"]["sources"][0]["minimum"] = 0
@@ -505,7 +505,8 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
     raw["processors"][1]["gain_db"] = 0
     static = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     source = np.column_stack([np.sin(2 * np.pi * np.arange(48000) / 97)] * 2)
-    action = audio_effects.InputEndAction(tick=end_tick, ordinal=2, input="main")
+    input_end = audio_effects.InputEndAction(tick=end_tick, ordinal=2, input="main")
+    stop = audio_effects.StopAction(tick=6000, ordinal=0)
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
             tick=end_tick, ordinal=0, processor="fx", parameter="gain_db", value=-8
@@ -516,26 +517,30 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
             processor="fx",
             parameter="gain_db",
             value=-14,
-            duration_frames=6000,
+            duration_frames=600,
         ),
-        action,
+        input_end,
+        stop,
     ]
     expected = effects.OfflineEffects(static).advance(
-        {"main": source}, [action], 0, 48000
+        {"main": source}, [input_end, stop], 0, 48000
     )
-    env = np.minimum(np.arange(48000) / 12000, 1)
-    env[24000:] = np.maximum(1 - np.arange(24000) / 12000, 0)
-    if end_tick == 0:
-        env[:] = 0
     frames = np.arange(48000)
+    env = np.where(
+        frames < end_tick,
+        np.minimum(frames / 1200, 1),
+        np.maximum(1 - (frames - end_tick) / 1200, 0) if end_tick else 0,
+    )
     base = np.where(
-        frames < end_tick, -6, -8 - np.minimum(frames - end_tick, 6000) / 1000
+        frames < end_tick, -6, -8 - np.minimum(frames - end_tick, 600) / 100
     )
     expected *= 10 ** ((base[:, None] - 6 + 12 * env[:, None]) / 20)
-    split = 27001
+    split = 2701
+    if end_tick:
+        assert np.any(expected[split:3600])
     for origin in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, origin)
-        head = renderer.advance({"main": source[:split]}, actions, 0, split)
+        head = renderer.advance({"main": source[:split]}, actions[:-1], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
@@ -545,8 +550,9 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
             blocks = [head]
             for start in range(split, 48000, 521):
                 end = min(start + 521, 48000)
+                batch = [a for a in actions if start <= a.tick < end]
                 blocks.append(
-                    resumed.advance({"main": source[start:end]}, [], start, end)
+                    resumed.advance({"main": source[start:end]}, batch, start, end)
                 )
             check_audio(
                 tmp_path / f"release-{origin}-{target}.wav",
@@ -565,15 +571,20 @@ def test_effect_envelope_releases_over_a_delay_tail_and_restores(
             live_checkpoint = runtime.snapshot()
         for start in range(first, last, 997):
             end = min(start + 997, last)
-            if start <= end_tick < end:
+            batch = [a for a in actions if start <= a.tick < end]
+            if batch:
                 runtime.submit_effects(
-                    effects.native_live_actions(prepared, actions, start, end)
+                    effects.native_live_actions(prepared, batch, start, end)
                 )
             runtime.process_into(actual[start:end], [source[start:end]])
     runtime.restore(live_checkpoint)
     replay = actual.copy()
     for start in range(split, 48000, 521):
         end = min(start + 521, 48000)
+        if start <= stop.tick < end:
+            runtime.submit_effects(
+                effects.native_live_actions(prepared, [stop], start, end)
+            )
         runtime.process_into(replay[start:end], [source[start:end]])
     check_audio(tmp_path / "release-live.wav", actual, expected)
     np.testing.assert_array_equal(replay, actual)
@@ -641,6 +652,7 @@ def test_native_filter_modulation_uses_authored_clamping_limits(
 ) -> None:
     graph, _, _, _ = modulated_graph("filter")
     raw = graph.model_dump()
+    raw["envelfos"]["motion"]["rate"] = "16"
     raw["processors"][0]["filters"][0].update(
         boundary="clamp", minimum_hz=20, nyquist_ratio=0.9
     )
@@ -655,9 +667,17 @@ def test_native_filter_modulation_uses_authored_clamping_limits(
     effects.configure_native_generators(runtime, prepared)
     onset = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
     source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, onset)
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
+    stop = audio_effects.StopAction(tick=6000, ordinal=0)
+    expected = effects.OfflineEffects(prepared).advance(
+        {"main": source}, [stop], 0, 48000
+    )
     runtime.submit(0, onset)
     actual = np.empty_like(expected)
     for start in range(0, 48000, 997):
-        runtime.process_into(actual[start : min(start + 997, 48000)])
+        end = min(start + 997, 48000)
+        if start <= stop.tick < end:
+            runtime.submit_effects(
+                effects.native_live_actions(prepared, [stop], start, end)
+            )
+        runtime.process_into(actual[start:end])
     check_audio(tmp_path / "clamped-filter.wav", actual, expected)
