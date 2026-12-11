@@ -10,6 +10,8 @@ from ufor import audio_effects
 
 from enge import _native, effects
 
+INPUT_END = 6003
+
 
 def graph(shift: float = 250) -> audio_effects.EffectGraph:
     return effects.serial_graph(
@@ -56,7 +58,7 @@ def source_audio() -> np.ndarray:
             0.07 * np.sin(2 * np.pi * 3000 * frames / 48000),
         ]
     )
-    source[36003:] = 0
+    source[INPUT_END:] = 0
     return source
 
 
@@ -74,9 +76,10 @@ def test_frequency_translation_matches_fir_and_continuous_phase_across_replay(
         tmp_path,
         definition,
         source,
-        [audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")],
+        [audio_effects.InputEndAction(tick=INPUT_END, ordinal=0, input="main")],
         expected,
         True,
+        split=3001,
     )
 
 
@@ -86,6 +89,7 @@ def test_frequency_shift_tracks_scoped_motion_ramp_and_warm_bypass(
     raw = graph().model_dump()
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
+    raw["envelfos"]["motion"]["rate"] = "12"
     target = {"name": "shift", "parameter": "shift_hz"}
     raw["modulation"]["parameters"][0].update(
         target=target, unit="hz_offset", minimum=-2000, maximum=2000, default=250
@@ -99,36 +103,42 @@ def test_frequency_shift_tracks_scoped_motion_ramp_and_warm_bypass(
     frames = np.arange(48000)
     shifts = (
         250
-        - 500 * np.clip((frames - 6001) / 18000, 0, 1)
-        + 50 * np.where((frames // 12000) % 2 == 0, 1, -1)
+        - 500 * np.clip((frames - 1001) / 3000, 0, 1)
+        + 50 * np.where((frames // 2000) % 2 == 0, 1, -1)
     )
     source = source_audio()
     dry, wet = translated_audio(source, shifts)
     # Mix/bypass commands follow audio through the declared intrinsic latency.
     mix = (
         1
-        - np.clip((frames - 15003 - 512) / 64, 0, 1)
-        + np.clip((frames - 27007 - 512) / 64, 0, 1)
+        - np.clip((frames - 2503 - 512) / 64, 0, 1)
+        + np.clip((frames - 4507 - 512) / 64, 0, 1)
     )
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=6001,
+            tick=1001,
             ordinal=0,
             processor="shift",
             parameter="shift_hz",
             value=-250,
-            duration_frames=18000,
+            duration_frames=3000,
         ),
         audio_effects.BypassAction(
-            tick=15003, ordinal=0, processor="shift", bypassed=True
+            tick=2503, ordinal=0, processor="shift", bypassed=True
         ),
         audio_effects.BypassAction(
-            tick=27007, ordinal=0, processor="shift", bypassed=False
+            tick=4507, ordinal=0, processor="shift", bypassed=False
         ),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=INPUT_END, ordinal=0, input="main"),
     ]
     replay_audio(
-        tmp_path, definition, source, actions, dry + mix[:, None] * (wet - dry), True
+        tmp_path,
+        definition,
+        source,
+        actions,
+        dry + mix[:, None] * (wet - dry),
+        True,
+        split=3001,
     )
 
 
@@ -140,20 +150,21 @@ def test_frequency_shift_reflects_at_dc_aliases_at_nyquist_and_stops(
         [0.1 * np.cos(2 * np.pi * f * frames / 48000) for f in [500, 23500]]
     )
     _, expected = translated_audio(source, np.full(48000, 2000))
-    expected[36003:] = 0
+    expected[INPUT_END:] = 0
     replay_audio(
         tmp_path,
         graph(2000),
         source,
-        [audio_effects.StopAction(tick=36003, ordinal=0)],
+        [audio_effects.StopAction(tick=INPUT_END, ordinal=0)],
         expected,
         True,
+        split=3001,
     )
     # The 25.5 kHz translated right channel folds to 22.5 kHz at 48 kHz.
-    window = expected[2400:26400]
+    window = expected[1200:6000]
     spectrum = np.abs(np.fft.rfft(window, axis=0))
-    assert np.argmax(spectrum[:, 0]) * 2 == 2500
-    assert np.argmax(spectrum[:, 1]) * 2 == 22500
+    assert np.argmax(spectrum[:, 0]) * 10 == 2500
+    assert np.argmax(spectrum[:, 1]) * 10 == 22500
 
 
 def test_hilbert_profile_rejects_unwanted_sideband_in_declared_band(
@@ -165,12 +176,13 @@ def test_hilbert_profile_rejects_unwanted_sideband_in_declared_band(
         tmp_path,
         graph(),
         source,
-        [audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")],
+        [audio_effects.InputEndAction(tick=INPUT_END, ordinal=0, input="main")],
         expected,
         True,
+        split=3001,
     )
-    spectrum = np.abs(np.fft.rfft(expected[2400:26400], axis=0))
-    assert spectrum[750 // 2, 0] / spectrum[1250 // 2, 0] < 0.001
+    spectrum = np.abs(np.fft.rfft(expected[1200:6000], axis=0))
+    assert spectrum[750 // 10, 0] / spectrum[1250 // 10, 0] < 0.001
     # Check the specified FIR response across the usable band, including both edges.
     taps = np.zeros(1025)
     taps[1::2] = 2 / (np.pi * (np.arange(1, 1025, 2) - 512))
@@ -212,9 +224,10 @@ def test_frequency_shifter_aligns_internal_mix_and_parallel_dry_branch(
         tmp_path,
         audio_effects.EffectGraph.model_validate(raw),
         source,
-        [audio_effects.InputEndAction(tick=36003, ordinal=0, input="main")],
+        [audio_effects.InputEndAction(tick=INPUT_END, ordinal=0, input="main")],
         dry * 0.75 + wet * 0.25,
         True,
+        split=3001,
     )
 
 
