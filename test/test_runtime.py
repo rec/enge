@@ -12,7 +12,7 @@ from test_synth import check_audio, score
 from ufor import envelfo
 from ufor.control import TempoMap
 from ufor.events import EnvelfoChange, LFOChange, Release, Trigger
-from ufor.instrument_trace import VoiceRetirement
+from ufor.instrument_trace import VoiceRetirement, VoiceStart
 from ufor.samples.processing import FilterResponse, ResonantFilter
 from ufor.segments import Segment
 from ufor.synth import SynthInstrumentScore
@@ -1023,7 +1023,7 @@ def test_finite_envelope_repeats_match_persistent_native(
     envelope = {
         "kind": "envelope",
         "playback": playback,
-        "segments": [{"duration": "1/4 s", "to": 1}],
+        "segments": [{"duration": "1/40 s", "to": 1}],
         "repeat_count": 2,
     }
     if named:
@@ -1054,7 +1054,7 @@ def test_finite_envelope_repeats_match_persistent_native(
     if reverse:
         events.append(
             EnvelfoChange(
-                tick=14000,
+                tick=1400,
                 ordinal=0,
                 name="envelfo",
                 part="main",
@@ -1063,14 +1063,25 @@ def test_finite_envelope_repeats_match_persistent_native(
             )
         )
     actions = prepare_trace(document.body, events, seed=0).actions
+    split, active_end = 1337, 6000
+    voice = next(a for a in actions if isinstance(a, VoiceStart))
+    stop = VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = prepare(document)
-    expected = OfflineSynth(definition, "numpy").advance(actions, 0, 48000)
+    expected = OfflineSynth(definition, "numpy").advance([*actions, stop], 0, 48000)
     renderer = PersistentSynth(definition, voices=2)
-    first = renderer.advance([a for a in actions if a.tick < 13337], 0, 13337)
+    first = renderer.advance([a for a in actions if a.tick < split], 0, split)
     snapshot = renderer.snapshot()
-    later = [a for a in actions if a.tick >= 13337]
-    second = renderer.advance(later, 13337, 48000)
-    actual = np.concatenate([first, second])
+    later = [a for a in actions if a.tick >= split]
+    second = renderer.advance(later, split, active_end)
+    actual = np.concatenate(
+        [first, second, renderer.advance([stop], active_end, 48000)]
+    )
     check_audio(
         tmp_path / f"finite-envelope-{playback}-{named}-{staged}-{reverse}.wav",
         actual,
@@ -1078,7 +1089,13 @@ def test_finite_envelope_repeats_match_persistent_native(
     )
     replay = PersistentSynth(definition, voices=2)
     replay.restore(snapshot)
-    np.testing.assert_allclose(replay.advance(later, 13337, 48000), second, atol=0)
+    replay_audio = np.vstack(
+        [
+            replay.advance(later, split, 2603),
+            replay.advance([], 2603, active_end),
+        ]
+    )
+    np.testing.assert_allclose(replay_audio, second, rtol=0, atol=1e-15)
 
 
 def test_host_tempo_quantizes_envelfo_change_for_both_renderers(tmp_path: Path) -> None:
@@ -1221,13 +1238,13 @@ def test_reversed_stage_marker_cues_same_trigger_in_native_runtime(
 @pytest.mark.parametrize(
     ("playback", "port", "boundary", "named"),
     [
-        ("loop", "cycle", 12000, False),
-        ("ping_pong", "turned", 12000, False),
-        ("ping_pong", "cycle", 24000, False),
-        ("loop", "cycle", 9000, True),
-        ("ping_pong", "turned", 9000, True),
-        ("ping_pong", "cycle", 15000, True),
-        ("loop", "stage.done", 12000, False),
+        ("loop", "cycle", 1200, False),
+        ("ping_pong", "turned", 1200, False),
+        ("ping_pong", "cycle", 2400, False),
+        ("loop", "cycle", 900, True),
+        ("ping_pong", "turned", 900, True),
+        ("ping_pong", "cycle", 1500, True),
+        ("loop", "stage.done", 1200, False),
     ],
 )
 def test_staged_envelope_events_cue_another_envelfo_in_native_runtime(
@@ -1245,7 +1262,7 @@ def test_staged_envelope_events_cue_another_envelfo_in_native_runtime(
                     "envelfo": {
                         "kind": "envelope",
                         "playback": playback,
-                        "segments": [{"duration": "1/4 s", "to": 1}],
+                        "segments": [{"duration": "1/40 s", "to": 1}],
                     },
                 }
             ],
@@ -1295,7 +1312,7 @@ def test_staged_envelope_events_cue_another_envelfo_in_native_runtime(
                 "loop_end": "end",
             }
         )
-        if boundary == 9000:
+        if boundary == 900:
             level = voice["envelfos"]["level"]
             level["stages"].insert(
                 1,
@@ -1330,7 +1347,7 @@ def test_staged_envelope_events_cue_another_envelfo_in_native_runtime(
     voice["event_connections"] = [
         {"source": "clock", "port": port, "destination": "level", "cue": "brighten"}
     ]
-    if named and boundary == 9000:
+    if named and boundary == 900:
         voice["event_connections"].insert(
             0,
             {
@@ -1346,9 +1363,32 @@ def test_staged_envelope_events_cue_another_envelfo_in_native_runtime(
         [onset(0, pitch=0.1).model_copy(update={"controls": {}})],
         seed=0,
     ).actions
+    active_end = 4800
+    voice = next(a for a in actions if isinstance(a, VoiceStart))
+    stop = VoiceRetirement(
+        tick=active_end,
+        ordinal=0,
+        voice_id=voice.voice_id,
+        cause="transport_stop",
+        action="stop",
+    )
     definition = prepare(document)
-    expected = OfflineSynth(definition, "numpy").advance(actions, 0, 48000)
-    actual = PersistentSynth(definition, voices=2).advance(actions, 0, 48000)
+    expected = OfflineSynth(definition, "numpy").advance([*actions, stop], 0, 48000)
+    renderer = PersistentSynth(definition, voices=2)
+    first = renderer.advance(actions, 0, boundary)
+    snapshot = renderer.snapshot()
+    tail = renderer.advance([], boundary, active_end)
+    renderer.restore(snapshot)
+    replay = np.vstack(
+        [
+            renderer.advance([], boundary, boundary + 7),
+            renderer.advance([], boundary + 7, active_end),
+        ]
+    )
+    np.testing.assert_array_equal(replay, tail)
+    actual = np.concatenate(
+        [first, replay, renderer.advance([stop], active_end, 48000)]
+    )
     check_audio(
         tmp_path / f"staged-envelope-event-{playback}-{port}-{named}.wav",
         actual,
