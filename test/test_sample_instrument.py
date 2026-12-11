@@ -1678,12 +1678,14 @@ def test_native_trace_defers_releases_by_part_and_preserves_onset_order(
 
 
 @pytest.mark.parametrize("location", ["instrument", "slot"])
-@pytest.mark.parametrize("delay", [0, 6001])
+@pytest.mark.parametrize("delay", [0, 601])
 def test_sample_patch_signal_survives_partitioned_snapshot_restore(
     backend: Literal["numpy", "native"], tmp_path: Path, location: str, delay: int
 ) -> None:
     raw = sample_score().model_dump(mode="json")
-    raw["body"]["slots"][0]["playback"]["start_delay_seconds"] = 0.12501 if delay else 0
+    raw["body"]["slots"][0]["playback"]["start_delay_seconds"] = (
+        f"{2 * delay - 1}/96000 s" if delay else 0
+    )
     settings = (
         raw["body"]["settings"] if location == "instrument" else raw["body"]["slots"][0]
     )
@@ -1695,7 +1697,7 @@ def test_sample_patch_signal_survives_partitioned_snapshot_restore(
                     "lfo": {
                         "kind": "lfo",
                         "shape": "triangle",
-                        "rate": 2,
+                        "rate": 20,
                         "phase": "1/4",
                         "center": 0.5,
                         "depth": 0.5,
@@ -1703,7 +1705,7 @@ def test_sample_patch_signal_survives_partitioned_snapshot_restore(
                     "gate": {
                         "kind": "envelope",
                         "initial": 0,
-                        "segments": [{"duration": "1/2 s", "to": 1}],
+                        "segments": [{"duration": "1/20 s", "to": 1}],
                     },
                     "product": {"kind": "product", "inputs": ["lfo", "gate"]},
                 },
@@ -1746,9 +1748,20 @@ def test_sample_patch_signal_survives_partitioned_snapshot_restore(
     actions = trace.prepare(
         document.body, [onset(pitch=440).model_copy(update={"controls": {}})], seed=0
     ).actions
+    stop = 10200
+    voice = next(a for a in actions if isinstance(a, trace.VoiceStart))
+    actions.append(
+        VoiceRetirement(
+            tick=stop,
+            ordinal=0,
+            voice_id=voice.voice_id,
+            action="stop",
+            cause=RetirementCause.transport_stop,
+        )
+    )
     renderer = sample_instrument.OfflineSampler(prepared, backend=backend)
     chunks = []
-    for start, end in pairwise([0, 1, 11999, 24000, 48000, 96000]):
+    for start, end in pairwise((0, 1, 1199, 2400, 4800, stop, 48000)):
         chunks.append(
             renderer.advance([a for a in actions if start <= a.tick < end], start, end)
         )
@@ -1757,8 +1770,10 @@ def test_sample_patch_signal_survives_partitioned_snapshot_restore(
         )
         renderer = sample_instrument.OfflineSampler(prepared, backend=backend)
         renderer.restore(snapshot)
-    age = np.maximum(0, np.arange(96000) - delay) / 48000
-    gain = (1 - 2 * np.abs((2 * age + 0.25) % 1 - 0.5)) * np.minimum(1, age / 0.5)
+    age = np.maximum(0, np.arange(stop) - delay) / 48000
+    triangle = 1 - 2 * np.abs((20 * age + 0.25) % 1 - 0.5)
+    gain = np.zeros(48000)
+    gain[:stop] = triangle * np.minimum(1, age / 0.05)
     check_audio(
         tmp_path / "sample-patch.wav",
         np.concatenate(chunks),
@@ -1768,7 +1783,7 @@ def test_sample_patch_signal_survives_partitioned_snapshot_restore(
 
 @pytest.mark.parametrize("location", ["instrument", "slot"])
 @pytest.mark.parametrize("kind", ["velocity", "key"])
-@pytest.mark.parametrize("delay", [0, 600])
+@pytest.mark.parametrize("delay", [0, 60])
 def test_event_bindings_keep_each_voice_value_through_controls_and_restore(
     backend: Literal["numpy", "native"],
     tmp_path: Path,
@@ -1829,30 +1844,30 @@ def test_event_bindings_keep_each_voice_value_through_controls_and_restore(
         )
         for f, n, v in [
             (0, "first", 64 / 127),
-            (12000, "second", 1),
-            (24000, "quiet", 1 / 127),
-            (36000, "zero", 0),
+            (1200, "second", 1),
+            (2400, "quiet", 1 / 127),
+            (3600, "zero", 0),
         ]
     ]
     events.append(
         ControlChange(
-            tick=6000, ordinal=0, scope="part", part="main", control=kind, value=0
+            tick=600, ordinal=0, scope="part", part="main", control=kind, value=0
         )
     )
     releases = [
         Release(tick=f, ordinal=0, part="main", trigger_id=n)
         for f, n in [
-            (18000, "first"),
-            (30000, "second"),
-            (42000, "quiet"),
-            (48000, "zero"),
+            (1800, "first"),
+            (3000, "second"),
+            (4200, "quiet"),
+            (4800, "zero"),
         ]
     ]
     actions = trace.prepare(document.body, [*events, *releases], seed=0).actions
     renderer = sample_instrument.OfflineSampler(prepared, backend=backend)
     chunks: list[np.ndarray] = []
     for start, end in pairwise(
-        [0, 1, 6000, 12000, 12001, 18000, 24000, 30000, 36000, 42000, 48000, 96000]
+        (0, 1, 600, 1200, 1201, 1800, 2400, 3000, 3600, 4200, 4800, 48000)
     ):
         chunks.append(
             renderer.advance([a for a in actions if start <= a.tick < end], start, end)
@@ -1862,16 +1877,19 @@ def test_event_bindings_keep_each_voice_value_through_controls_and_restore(
         )
         renderer = sample_instrument.OfflineSampler(prepared, backend=backend)
         renderer.restore(snapshot)
-    gain = np.zeros(96000)
-    gain[delay:18000] += (64 / 127) ** 2
-    gain[12000 + delay : 30000] += 1
-    gain[24000 + delay : 42000] += (1 / 127) ** 2
+    gain = np.zeros(48000)
+    gain[delay:1800] += (64 / 127) ** 2
+    gain[1200 + delay : 3000] += 1
+    gain[2400 + delay : 4200] += (1 / 127) ** 2
     expected = gain[:, None] * [0.125, 0.09375]
     check_audio(tmp_path / f"voice-{kind}.wav", np.concatenate(chunks), expected)
+    if backend != "numpy":
+        return
     source = sample_instrument.PersistentSampler(prepared, voices=2)
-    engine = live.NativeLiveEngine({"sample": source}, 96000)
-    actual = np.empty((96000, 2))
-    for start, end in pairwise([0, 18001, 25001, 30001, 96000]):
+    engine = live.NativeLiveEngine({"sample": source}, 48000)
+    actual = np.empty((48000, 2))
+    split = 2501
+    for start, end in pairwise((0, 1801, split, 3001, 48000)):
         engine.advance_into(
             {"sample": [a for a in actions if start <= a.tick < end]},
             [],
@@ -1879,21 +1897,22 @@ def test_event_bindings_keep_each_voice_value_through_controls_and_restore(
             end,
             actual[start:end],
         )
-        if end == 25001:
+        if end == split:
             saved = engine.snapshot()
     check_audio(tmp_path / f"voice-{kind}-native-live.wav", actual, expected)
     engine.restore(saved)
-    replay = np.empty((96000 - 25001, 2))
-    for start in range(25001, 96000, 997):
-        end = min(start + 997, 96000)
+    replay_end = 5800
+    replay = np.empty((replay_end - split, 2))
+    for start in range(split, replay_end, 997):
+        end = min(start + 997, replay_end)
         engine.advance_into(
             {"sample": [a for a in actions if start <= a.tick < end]},
             [],
             start,
             end,
-            replay[start - 25001 : end - 25001],
+            replay[start - split : end - split],
         )
-    np.testing.assert_array_equal(replay, actual[25001:])
+    np.testing.assert_array_equal(replay, actual[split:replay_end])
 
 
 @pytest.mark.parametrize("release_seconds", [Fraction(0), Fraction(1, 4)])

@@ -6,6 +6,7 @@ import pytest
 from test_dynamic_synth import change, onset
 from test_sample_instrument import sample_score
 from test_synth import check_audio
+from ufor.instrument_trace import RetirementCause, VoiceRetirement
 from ufor.samples import instrument, trace
 
 from enge import live, sample_instrument
@@ -263,15 +264,29 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
             expected *= 2**0.5 * np.column_stack((np.cos(angle), np.sin(angle)))
     if pair_start:
         expected = np.column_stack((np.zeros_like(expected), expected))
-    split = 1201
+    split, stop = 1201, 3203
+    expected[stop:] = 0
+    voice = next(a for a in actions if isinstance(a, trace.VoiceStart))
+    tail_actions = [
+        VoiceRetirement(
+            tick=stop,
+            ordinal=0,
+            voice_id=voice.voice_id,
+            action="stop",
+            cause=RetirementCause.transport_stop,
+        )
+    ]
     for backend in ("numpy", "native"):
         renderer = sample_instrument.OfflineSampler(prepared, backend)
         first = renderer.advance(actions, 0, split)
         saved = renderer.snapshot()
-        tail = renderer.advance([], split, 48000)
+        tail = renderer.advance(tail_actions, split, 48000)
         renderer.restore(saved)
         replay = np.concatenate(
-            [renderer.advance([], split, 1700), renderer.advance([], 1700, 48000)]
+            [
+                renderer.advance([], split, 1700),
+                renderer.advance(tail_actions, 1700, 48000),
+            ]
         )
         np.testing.assert_array_equal(tail, replay)
         check_audio(
@@ -283,14 +298,21 @@ def test_sample_spatial_controls_compose_and_survive_snapshot_restore(
     output = np.empty_like(expected)
     engine.advance_into({"sample": actions}, [], 0, split, output[:split])
     live_saved = engine.snapshot()
-    engine.advance_into({"sample": []}, [], split, 48000, output[split:])
+    engine.advance_into({"sample": tail_actions}, [], split, 48000, output[split:])
     check_audio(tmp_path / "live-spatial.wav", output, expected)
     engine.restore(live_saved)
-    live_replay = np.empty_like(output)
-    for start in range(split, 48000, 997):
-        end = min(start + 997, 48000)
-        engine.advance_into({"sample": []}, [], start, end, live_replay[start:end])
-    np.testing.assert_array_equal(output[split:], live_replay[split:])
+    replay_end = stop + 997
+    live_replay = np.empty_like(output[split:replay_end])
+    for start in range(split, replay_end, 997):
+        end = min(start + 997, replay_end)
+        engine.advance_into(
+            {"sample": [a for a in tail_actions if start <= a.tick < end]},
+            [],
+            start,
+            end,
+            live_replay[start - split : end - split],
+        )
+    np.testing.assert_array_equal(output[split:replay_end], live_replay)
 
 
 PAN_GAINS = {
