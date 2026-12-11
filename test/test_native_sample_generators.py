@@ -11,6 +11,7 @@ from test_lfo_instrument import lfo_settings
 from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor.events import EnvelfoChange, LFOChange, PerformanceEvent, Release
+from ufor.instrument_trace import RetirementCause, VoiceRetirement, VoiceStart
 from ufor.samples import instrument, trace
 
 from enge import live, sample_instrument
@@ -63,8 +64,8 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
         if profile in ("envelope", "stages"):
             envelope = {
                 "kind": "envelope",
-                "segments": [{"duration": "1/4 s", "to": 1}],
-                "release": [{"duration": "1/4 s", "to": 0}],
+                "segments": [{"duration": "1/8 s", "to": 1}],
+                "release": [{"duration": "1/8 s", "to": 0}],
             }
             if profile == "stages":
                 envelope.pop("release")
@@ -120,20 +121,20 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
             )
     common["envelope"] = {
         "segments": [{"duration": 0, "to": 1}],
-        "release": [{"duration": "1/4 s", "to": 0}],
+        "release": [{"duration": "1/8 s", "to": 0}],
     }
     slot["playback"]["start_delay_seconds"] = 0.01001
     document = instrument.SampleInstrumentScore.model_validate(raw)
     audio = np.full((96000, 2), 0.125)
     if profile == "filters":
-        audio *= np.sin(2 * np.pi * np.arange(96000)[:, None] * [440, 880] / 48000)
+        audio *= np.sin(2 * np.pi * np.arange(len(audio))[:, None] * [440, 880] / 48000)
     definition = sample_instrument.prepare(document, {"asset": audio})
     events: list[PerformanceEvent] = [
         onset(0, pitch=440).model_copy(update={"controls": {}}),
-        onset(7000, "other", "other", pitch=440).model_copy(update={"controls": {}}),
-        Release(tick=18000, ordinal=0, part="main", trigger_id="note"),
-        Release(tick=26000, ordinal=0, part="other", trigger_id="other"),
-        onset(32000, pitch=440).model_copy(update={"controls": {}}),
+        onset(3500, "other", "other", pitch=440).model_copy(update={"controls": {}}),
+        Release(tick=9000, ordinal=0, part="main", trigger_id="note"),
+        Release(tick=13000, ordinal=0, part="other", trigger_id="other"),
+        onset(16000, pitch=440).model_copy(update={"controls": {}}),
     ]
     if profile in ("voice", "envelope", "stages"):
         events.extend(
@@ -145,21 +146,21 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
                 trigger_id="note",
                 action=a,
             )
-            for t, a in ((9000, "pause"), (11000, "resume"))
+            for t, a in ((4500, "pause"), (5500, "resume"))
         )
     elif profile == "instrument":
         events.extend(
             [
-                LFOChange(tick=9000, ordinal=0, name="envelfo", action="pause"),
-                LFOChange(tick=11000, ordinal=0, name="envelfo", action="resume"),
+                LFOChange(tick=4500, ordinal=0, name="envelfo", action="pause"),
+                LFOChange(tick=5500, ordinal=0, name="envelfo", action="resume"),
                 LFOChange(
-                    tick=14000, ordinal=0, name="envelfo", action="rate", rate=7.125
+                    tick=7000, ordinal=0, name="envelfo", action="rate", rate=7.125
                 ),
                 LFOChange(
-                    tick=16000, ordinal=0, name="envelfo", action="seek", position=0.3
+                    tick=8000, ordinal=0, name="envelfo", action="seek", position=0.3
                 ),
                 LFOChange(
-                    tick=17000, ordinal=0, name="envelfo", action="shift", offset=-0.125
+                    tick=8500, ordinal=0, name="envelfo", action="shift", offset=-0.125
                 ),
             ]
         )
@@ -167,7 +168,7 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
         events.extend(
             [
                 EnvelfoChange(
-                    tick=14000,
+                    tick=7000,
                     ordinal=0,
                     name="envelfo",
                     part="main",
@@ -176,7 +177,7 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
                     position=0.3,
                 ),
                 EnvelfoChange(
-                    tick=16000,
+                    tick=8000,
                     ordinal=0,
                     name="envelfo",
                     part="main",
@@ -187,6 +188,17 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
             ]
         )
     actions = trace.prepare(document.body, events, seed=81).actions
+    starts = [a for a in actions if isinstance(a, VoiceStart)]
+    actions.extend(
+        VoiceRetirement(
+            tick=20000,
+            ordinal=i,
+            voice_id=a.voice_id,
+            cause=RetirementCause.transport_stop,
+            action="stop",
+        )
+        for i, a in enumerate(starts)
+    )
     expected = sample_instrument.OfflineSampler(definition).advance(actions, 0, 48000)
     engine = live.NativeLiveEngine(
         {"sample": sample_instrument.PersistentSampler(definition, voices=2)}, 48000
@@ -195,10 +207,10 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
     snapshots = []
     for start, end in (
         (0, 200),
-        (200, 12000),
-        (12000, 24000),
-        (24000, 31000),
-        (31000, 48000),
+        (200, 6000),
+        (6000, 12000),
+        (12000, 15500),
+        (15500, 48000),
     ):
         engine.advance_into(
             {"sample": [a for a in actions if start <= a.tick < end]},
@@ -207,7 +219,7 @@ def test_common_and_slot_generators_preserve_commands_seeds_and_continuation(
             end,
             actual[start:end],
         )
-        if end in (200, 24000):
+        if end in (200, 12000):
             snapshots.append((end, engine.snapshot()))
     check_audio(tmp_path / "native-sample-generators.wav", actual, expected)
     for frame, snapshot in snapshots:
