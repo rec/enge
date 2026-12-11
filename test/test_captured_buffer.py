@@ -65,14 +65,17 @@ def release(at: int) -> audio_effects.CaptureReleaseAction:
 def test_captured_modes_follow_chronological_window_fades_endings_and_replay(
     tmp_path: Path, mode: Literal["reverse", "scrub", "stutter"]
 ) -> None:
-    source = source_audio(24007)
+    capture_at, input_end, release_at = 1601, 4807, 6003
+    source = source_audio(input_end)
     frames = np.arange(48000)
-    wet = region_audio(source, 6001, mode, np.full(48000, 0.25))
-    gain = capture_gain(6001, mode) * (1 - np.clip((frames - 30003) / 64, 0, 1))
+    wet = region_audio(source, capture_at, mode, np.full(48000, 0.25))
+    gain = capture_gain(capture_at, mode) * (
+        1 - np.clip((frames - release_at) / 64, 0, 1)
+    )
     actions: list[audio_effects.EffectAction] = [
-        capture(6001),
-        audio_effects.InputEndAction(tick=24007, ordinal=0, input="main"),
-        release(30003),
+        capture(capture_at),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
+        release(release_at),
     ]
     replay_audio(
         tmp_path,
@@ -81,6 +84,7 @@ def test_captured_modes_follow_chronological_window_fades_endings_and_replay(
         actions,
         source + gain[:, None] * (wet - source),
         True,
+        split=4728,
     )
 
 
@@ -88,42 +92,41 @@ def test_captured_modes_follow_chronological_window_fades_endings_and_replay(
 def test_fresh_capture_and_release_retime_current_mixture_while_bypassed(
     tmp_path: Path, mode: Literal["scrub", "stutter"]
 ) -> None:
-    source = source_audio()
+    input_end = 7003
+    source = source_audio(input_end)
     frames = np.arange(48000)
-    first = region_audio(source, 6001, mode, np.full(48000, 0.25))
-    second = region_audio(source, 23900, mode, np.full(48000, 0.25))
-    replacement = np.clip((frames - 23900) / 64, 0, 1)
-    first_gain = capture_gain(6001, mode) * (1 - replacement)
+    first = region_audio(source, 1601, mode, np.full(48000, 0.25))
+    second = region_audio(source, 3900, mode, np.full(48000, 0.25))
+    replacement = np.clip((frames - 3900) / 64, 0, 1)
+    first_gain = capture_gain(1601, mode) * (1 - replacement)
     second_gain = replacement.copy()
-    after = frames >= 23932
-    fade = 1 - np.clip((frames - 23932) / 64, 0, 1)
+    after = frames >= 3932
+    fade = 1 - np.clip((frames - 3932) / 64, 0, 1)
     first_gain[after] = fade[after] * 0.5
     second_gain[after] = fade[after] * 0.5
     # Re-capture after release verifies recording and free-region reuse under bypass.
-    third = region_audio(source, 26007, mode, np.full(48000, 0.25))
-    third_gain = capture_gain(26007, mode) * (1 - np.clip((frames - 33003) / 64, 0, 1))
+    third = region_audio(source, 4607, mode, np.full(48000, 0.25))
+    third_gain = capture_gain(4607, mode) * (1 - np.clip((frames - 6003) / 64, 0, 1))
     wet = (
         source
         + first_gain[:, None] * (first - source)
         + second_gain[:, None] * (second - source)
         + third_gain[:, None] * (third - source)
     )
-    mix = (
-        1 - np.clip((frames - 12003) / 64, 0, 1) + np.clip((frames - 27007) / 64, 0, 1)
-    )
+    mix = 1 - np.clip((frames - 2403) / 64, 0, 1) + np.clip((frames - 5007) / 64, 0, 1)
     actions: list[audio_effects.EffectAction] = [
-        capture(6001),
+        capture(1601),
         audio_effects.BypassAction(
-            tick=12003, ordinal=0, processor="capture", bypassed=True
+            tick=2403, ordinal=0, processor="capture", bypassed=True
         ),
-        capture(23900),
-        release(23932),
-        capture(26007),
+        capture(3900),
+        release(3932),
+        capture(4607),
         audio_effects.BypassAction(
-            tick=27007, ordinal=0, processor="capture", bypassed=False
+            tick=5007, ordinal=0, processor="capture", bypassed=False
         ),
-        release(33003),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        release(6003),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     replay_audio(
         tmp_path,
@@ -132,6 +135,7 @@ def test_fresh_capture_and_release_retime_current_mixture_while_bypassed(
         actions,
         source + mix[:, None] * (wet - source),
         True,
+        split=3928,
     )
 
 
@@ -141,6 +145,7 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
     raw = graph("scrub").model_dump()
     modulation = modulated_graph("gain")[0].model_dump()
     raw.update({n: modulation[n] for n in ("envelfos", "bindings", "modulation")})
+    raw["envelfos"]["motion"]["rate"] = "10"
     target = {"name": "capture", "parameter": "position"}
     raw["modulation"]["parameters"][0].update(
         target=target, unit="ratio", minimum=0, maximum=1, default=0.25
@@ -153,24 +158,25 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
     frames = np.arange(48000)
     positions = (
         0.25
-        + 0.5 * np.clip((frames - 12003) / 15000, 0, 1)
-        + 0.05 * np.where((frames // 12000) % 2 == 0, 1, -1)
+        + 0.5 * np.clip((frames - 2403) / 3000, 0, 1)
+        + 0.05 * np.where((frames // 2400) % 2 == 0, 1, -1)
     )
-    source = source_audio()
-    wet = region_audio(source, 6001, "scrub", positions)
-    gain = capture_gain(6001, "scrub") * (1 - np.clip((frames - 33003) / 64, 0, 1))
+    input_end = 7203
+    source = source_audio(input_end)
+    wet = region_audio(source, 1601, "scrub", positions)
+    gain = capture_gain(1601, "scrub") * (1 - np.clip((frames - 6603) / 64, 0, 1))
     actions: list[audio_effects.EffectAction] = [
-        capture(6001),
+        capture(1601),
         audio_effects.ParameterAction(
-            tick=12003,
+            tick=2403,
             ordinal=0,
             processor="capture",
             parameter="position",
             value=0.75,
-            duration_frames=15000,
+            duration_frames=3000,
         ),
-        release(33003),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        release(6603),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     replay_audio(
         tmp_path,
@@ -179,6 +185,7 @@ def test_scrub_position_accepts_scoped_motion_and_explicit_ramps(
         actions,
         source + gain[:, None] * (wet - source),
         True,
+        split=3601,
     )
 
 
@@ -204,17 +211,18 @@ def test_held_capture_survives_input_end_until_explicit_stop(
 def test_capture_commands_follow_upstream_latency_and_survive_pending_snapshot(
     tmp_path: Path, mode: Literal["reverse", "scrub", "stutter"]
 ) -> None:
-    source = source_audio()
+    input_end, capture_at, release_at = 7003, 3900, 6003
+    source = source_audio(input_end)
     delayed = np.vstack([np.zeros((512, 2)), source])[:48000]
     frames = np.arange(48000)
-    wet = region_audio(delayed, 23900 + 512, mode, np.full(48000, 0.25))
-    gain = capture_gain(23900 + 512, mode) * (
-        1 - np.clip((frames - 30003 - 512) / 64, 0, 1)
+    wet = region_audio(delayed, capture_at + 512, mode, np.full(48000, 0.25))
+    gain = capture_gain(capture_at + 512, mode) * (
+        1 - np.clip((frames - release_at - 512) / 64, 0, 1)
     )
     actions: list[audio_effects.EffectAction] = [
-        capture(23900),
-        release(30003),
-        audio_effects.InputEndAction(tick=36003, ordinal=0, input="main"),
+        capture(capture_at),
+        release(release_at),
+        audio_effects.InputEndAction(tick=input_end, ordinal=0, input="main"),
     ]
     prepared = effects.prepare(graph(mode, latency=True), 48000)
     assert prepared.latency_frames == 512
@@ -225,6 +233,7 @@ def test_capture_commands_follow_upstream_latency_and_survive_pending_snapshot(
         actions,
         delayed + gain[:, None] * (wet - delayed),
         True,
+        split=capture_at + 28,
     )
 
 
@@ -244,16 +253,17 @@ def test_capture_failures_silence_latch_and_restore_prepared_storage(
     node = 1 if case == "capacity" else 0
     rows = {
         "history": [[1000, 4, node, 0, 0, 0]],
-        "ended": [[12003, 2, 0, 0, 0, 0], [12003, 4, node, 0, 0, 0]],
+        "ended": [[2403, 2, 0, 0, 0, 0], [2403, 4, node, 0, 0, 0]],
         "regions": [
-            [6001, 4, node, 0, 0, 0],
-            [12003, 4, node, 0, 0, 0],
-            [12004, 4, node, 0, 0, 0],
+            [1601, 4, node, 0, 0, 0],
+            [2603, 4, node, 0, 0, 0],
+            [2604, 4, node, 0, 0, 0],
         ],
-        "capacity": [[6001, 4, node, 0, 0, 0], [6002, 5, node, 0, 0, 0]],
+        "capacity": [[1601, 4, node, 0, 0, 0], [1602, 5, node, 0, 0, 0]],
     }[case]
     runtime.submit_effects(np.asarray(rows, dtype=np.float64))
-    source = source_audio()
+    capture_at, release_at, input_end = 1601, 6003, 7003
+    source = source_audio(input_end)
     actual = np.ones_like(source)
     with pytest.raises(
         ValueError,
@@ -271,19 +281,25 @@ def test_capture_failures_silence_latch_and_restore_prepared_storage(
     # Enqueue after restoring an empty queue to check prepared capacity survives.
     runtime.submit_effects(
         np.array(
-            [[6001, 4, node, 0, 0, 0], [30003, 5, node, 0, 0, 0]], dtype=np.float64
+            [
+                [capture_at, 4, node, 0, 0, 0],
+                [release_at, 5, node, 0, 0, 0],
+                [input_end, 2, 0, 0, 0, 0],
+            ],
+            dtype=np.float64,
         )
     )
     runtime.process_into(actual, [source])
+    assert runtime.effects_drained
     dry = (
         np.vstack([np.zeros((512, 2)), source])[:48000]
         if case == "capacity"
         else source
     )
     delay = 512 if case == "capacity" else 0
-    wet = region_audio(dry, 6001 + delay, "stutter", np.zeros(48000))
-    gain = capture_gain(6001 + delay, "stutter") * (
-        1 - np.clip((np.arange(48000) - 30003 - delay) / 64, 0, 1)
+    wet = region_audio(dry, capture_at + delay, "stutter", np.zeros(48000))
+    gain = capture_gain(capture_at + delay, "stutter") * (
+        1 - np.clip((np.arange(48000) - release_at - delay) / 64, 0, 1)
     )
     check_audio(tmp_path / "restored.wav", actual, dry + gain[:, None] * (wet - dry))
 
@@ -353,7 +369,8 @@ def test_live_follower_control_cannot_keep_ended_capture_audio_live(
         points=[{"input": 0, "amount": 0}, {"input": 1, "amount": 0.1}],
     )
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
-    source = source_audio(12003)
+    input_end = 2403
+    source = source_audio(input_end)
     detector = np.full_like(source, 0.25)
     actual = np.zeros_like(source)
     if backend == "callback":
@@ -364,8 +381,8 @@ def test_live_follower_control_cannot_keep_ended_capture_audio_live(
         runtime.submit_effects(
             np.array(
                 [
-                    [12003, 2, 0, 0, 0, 0],
-                    [12003 + after_end, 4, prepared.order.index("gain"), 0, 0, 0],
+                    [input_end, 2, 0, 0, 0, 0],
+                    [input_end + after_end, 4, prepared.order.index("gain"), 0, 0, 0],
                 ],
                 dtype=np.float64,
             )
@@ -375,8 +392,10 @@ def test_live_follower_control_cannot_keep_ended_capture_audio_live(
         check_audio(tmp_path / "failed.wav", actual, np.zeros_like(source))
     else:
         renderer = effects.OfflineEffects(prepared, backend)
-        at = 12003 + after_end
-        end_action = audio_effects.InputEndAction(tick=12003, ordinal=0, input="main")
+        at = input_end + after_end
+        end_action = audio_effects.InputEndAction(
+            tick=input_end, ordinal=0, input="main"
+        )
         actual[:at] = renderer.advance(
             {"main": source[:at], "detector": detector[:at]},
             [end_action] if after_end else [],
