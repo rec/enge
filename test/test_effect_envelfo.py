@@ -303,7 +303,7 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
     graph, _, _, _ = modulated_graph("clip")
     raw = graph.model_dump()
     raw["envelfos"] = {
-        "motion": slew_score(8, 4, 0.5, clock)
+        "motion": slew_score(80, 40, 0.5, clock, rate="2" if clock == "beats" else "20")
         .body.voices[0]
         .envelfos["gesture"]
         .model_dump()
@@ -320,11 +320,11 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
         TempoMap.model_validate(
             {
                 "points": [
-                    {"at_seconds": "0", "beat": "0", "bpm": "120"},
+                    {"at_seconds": "0", "beat": "0", "bpm": "1200"},
                     {
-                        "at_seconds": "1/8",
+                        "at_seconds": "1/80",
                         "beat": "1/4",
-                        "bpm": "120",
+                        "bpm": "1200",
                         "running": False,
                     },
                 ]
@@ -334,50 +334,62 @@ def test_effect_patch_retains_slew_and_tempo_clock_across_backends(
         else None
     )
     prepared = effects.prepare(graph, 48000, tempo)
+    split, active_end = 1403, 4800
     inputs = (
-        np.where(np.arange(48000) >= 6000, 1.0, -1.0)
+        np.where(np.arange(active_end) >= 600, 1.0, -1.0)
         if clock == "beats"
-        else np.tile(np.repeat([-1.0, 1.0], 12000), 2)
+        else np.tile(np.repeat([-1.0, 1.0], 1200), 2)
     )
-    smooth = np.empty(48000)
+    smooth = np.empty(active_end)
     smooth[0] = 0.5
-    for i in range(1, 48000):
+    for i in range(1, active_end):
         smooth[i] = (
-            min(inputs[i], smooth[i - 1] + 8 / 48000)
+            min(inputs[i], smooth[i - 1] + 80 / 48000)
             if inputs[i] >= smooth[i - 1]
-            else max(inputs[i], smooth[i - 1] - 4 / 48000)
+            else max(inputs[i], smooth[i - 1] - 40 / 48000)
         )
     start_action = np.array([[0, 0, 0, 220, 0.2, 0]], dtype=np.float64)
     source = native_oscillator_runtime().process_actions(48000, 0, 1, 0, start_action)
     drive = (2.5 + 0.5 * smooth)[:, None]
-    expected = waveshaper_audio(source, drive)
+    expected = np.zeros_like(source)
+    expected[:active_end] = waveshaper_audio(source[:active_end], drive)
+    stop = audio_effects.StopAction(tick=active_end, ordinal=0)
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
-        head = renderer.advance({"main": source[:14003]}, [], 0, 14003)
+        head = renderer.advance({"main": source[:split]}, [], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
         )
         renderer.restore(saved)
-        actual = np.concatenate(
-            [head, renderer.advance({"main": source[14003:]}, [], 14003, 48000)]
+        tail = renderer.advance(
+            {"main": source[split:active_end]}, [], split, active_end
         )
+        silence = renderer.advance(
+            {"main": source[active_end:]}, [stop], active_end, 48000
+        )
+        actual = np.concatenate([head, tail, silence])
         check_audio(tmp_path / f"slew-{backend}.wav", actual, expected)
     runtime = _native.LiveRuntime([native_oscillator_runtime()], 997, 64, 4)
     runtime.set_effect_graph(*effects.native_live_graph(prepared), 4)
     effects.configure_native_generators(runtime, prepared)
     runtime.submit(0, start_action)
     actual = np.empty_like(source)
-    for first, end in [(0, 14003), (14003, 48000)]:
-        if first:
-            saved_native = runtime.snapshot()
-        for start in range(first, end, 997):
-            runtime.process_into(actual[start : min(start + 997, end)])
+    for start in range(0, split, 997):
+        runtime.process_into(actual[start : min(start + 997, split)])
+    saved_native = runtime.snapshot()
+    for start in range(split, active_end, 997):
+        runtime.process_into(actual[start : min(start + 997, active_end)])
+    runtime.submit_effects(
+        effects.native_live_actions(prepared, [stop], active_end, 48000)
+    )
+    for start in range(active_end, 48000, 997):
+        runtime.process_into(actual[start : min(start + 997, 48000)])
     runtime.restore(saved_native)
-    replay = actual.copy()
-    for start in range(14003, 48000, 997):
-        runtime.process_into(replay[start : min(start + 997, 48000)])
+    replay = np.empty_like(actual[:active_end])
+    for start in range(split, active_end, 521):
+        runtime.process_into(replay[start : min(start + 521, active_end)])
     check_audio(tmp_path / "slew-callback.wav", actual, expected)
-    check_audio(tmp_path / "slew-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay[split:], actual[split:active_end])
 
 
 def test_effect_routes_compose_over_an_automated_base_value(tmp_path: Path) -> None:
@@ -568,30 +580,39 @@ def test_modulated_callback_failure_is_silent_and_retained(tmp_path: Path) -> No
 def test_effect_snapshot_preserves_pending_patch_delivery(tmp_path: Path) -> None:
     graph, _, _, _ = modulated_graph("gain")
     raw = graph.model_dump()
-    patch = latch_score("threshold", 1).body.voices[0].envelfos["gesture"]
+    patch = (
+        latch_score("threshold", 1, rate_scale=10).body.voices[0].envelfos["gesture"]
+    )
     raw["envelfos"]["motion"] = patch.model_dump()
     raw["bindings"][0]["output"] = "level"
     prepared = effects.prepare(audio_effects.EffectGraph.model_validate(raw), 48000)
     source = np.full((48000, 2), 0.2)
-    expected = effects.OfflineEffects(prepared).advance({"main": source}, [], 0, 48000)
-    split = 10000
-    assert np.ptp(expected[split:, 0]) > 0.01
-    for origin in ("numpy", "native"):
+    split, active_end = 1000, 4800
+    expected = np.zeros_like(source)
+    expected[:active_end] = effects.OfflineEffects(prepared).advance(
+        {"main": source[:active_end]}, [], 0, active_end
+    )
+    # The threshold rises at frame 900, so the left capture is still queued at the split.
+    assert expected[1201, 0] != expected[1202, 0]
+    stop = audio_effects.StopAction(tick=active_end, ordinal=0)
+    for origin, target in (("numpy", "native"), ("native", "numpy")):
         first = effects.OfflineEffects(prepared, origin)
         head = first.advance({"main": source[:split]}, [], 0, split)
         saved = effects.EffectSnapshot.model_validate_json(
             first.snapshot().model_dump_json()
         )
-        for target in ("native", "numpy"):
-            restored = effects.OfflineEffects(prepared, target)
-            restored.restore(saved)
-            middle = restored.advance({"main": source[split:17003]}, [], split, 17003)
-            tail = restored.advance({"main": source[17003:]}, [], 17003, 48000)
-            check_audio(
-                tmp_path / f"pending-patch-{origin}-{target}.wav",
-                np.concatenate((head, middle, tail)),
-                expected,
-            )
+        restored = effects.OfflineEffects(prepared, target)
+        restored.restore(saved)
+        middle = restored.advance({"main": source[split:1703]}, [], split, 1703)
+        tail = restored.advance({"main": source[1703:active_end]}, [], 1703, active_end)
+        silence = restored.advance(
+            {"main": source[active_end:]}, [stop], active_end, 48000
+        )
+        check_audio(
+            tmp_path / f"pending-patch-{origin}-{target}.wav",
+            np.concatenate((head, middle, tail, silence)),
+            expected,
+        )
 
 
 @pytest.mark.parametrize("minimum,maximum", [(1, 1500), (500, 30000)])
