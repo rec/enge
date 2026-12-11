@@ -140,10 +140,8 @@ def test_particle_delay_reads_the_jittered_delay_history(tmp_path: Path) -> None
     "kind",
     [
         "gain",
+        # All waveshaper curves use the same FIR drain and generator release.
         "clip",
-        "fold",
-        "half",
-        "full",
         "octave",
         "limiter",
         "transient",
@@ -269,7 +267,9 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
     )
     raw = graph.model_dump(mode="json")
     raw["maximum_block_frames"] = 48000
+    split, stop = 1193, 3600
     if kind == "grain":
+        split, stop = 2393, 6000
         raw["processors"][0].update(
             density_hz=150,
             lookback_seconds=0.005,
@@ -278,13 +278,15 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
             maximum_duration_seconds=0.08,
         )
         raw["modulation"]["parameters"][0]["maximum"] = 0.08
+    elif "motion" in raw.get("envelfos", {}):
+        raw["envelfos"]["motion"]["rate"] = "40"
     graph = audio_effects.EffectGraph.model_validate(raw)
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
     name = graph.processors[0].name
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=1703,
+            tick=split - 690,
             ordinal=0,
             processor=name,
             parameter="mix",
@@ -292,14 +294,14 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
             duration_frames=1200,
         ),
         audio_effects.ParameterAction(
-            tick=3107,
+            tick=split + 714,
             ordinal=0,
             processor=name,
             parameter="mix",
             value=0.8,
             duration_frames=230,
         ),
-        audio_effects.StopAction(tick=6000, ordinal=0),
+        audio_effects.StopAction(tick=stop, ordinal=0),
     ]
     if kind == "grain":
         actions.extend(
@@ -323,7 +325,6 @@ def test_effect_json_snapshots_preserve_dsp_across_backends(
     expected = effects.OfflineEffects(prepared, "native").advance(
         inputs, actions, 0, 48000
     )
-    split = 2393
     before = [a for a in actions if a.tick < split]
     after = [a for a in actions if a.tick >= split]
     for origin in ("numpy", "native"):
@@ -424,19 +425,24 @@ def test_mono_detector_delay_drains_independently_of_the_stereo_signal(
     )
     prepared = effects.prepare(graph, 48000)
     inputs = graph_audio(graph)
+    side_end, main_end = 1803, 7203
     actions: list[audio_effects.EffectAction] = [
-        audio_effects.InputEndAction(tick=12003, ordinal=0, input="side"),
-        audio_effects.InputEndAction(tick=42003, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=side_end, ordinal=0, input="side"),
+        audio_effects.InputEndAction(tick=main_end, ordinal=0, input="main"),
     ]
     expected = effects.OfflineEffects(prepared).advance(inputs, actions, 0, 48000)
-    actual, replay, drained = callback_audio(prepared, inputs, actions)
+    assert np.any(expected[side_end + 300 : main_end])
+    assert not np.any(expected[main_end:])
+    actual, replay, drained = callback_audio(
+        prepared, inputs, actions, split=side_end + 3
+    )
     assert drained
     native = effects.OfflineEffects(prepared, "native").advance(
         inputs, actions, 0, 48000
     )
     check_audio(tmp_path / "mono-detector.wav", actual, expected)
     check_audio(tmp_path / "offline-detector.wav", native, expected)
-    check_audio(tmp_path / "detector-replay.wav", replay, actual)
+    np.testing.assert_array_equal(replay, actual)
 
 
 @pytest.mark.parametrize("duration_frames", [2.5, 4.5])

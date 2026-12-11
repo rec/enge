@@ -132,10 +132,11 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
     source = np.column_stack(
         [0.3 * np.cos(np.arange(48000) * f / 48000) for f in (631, 997)]
     )
-    source[32000:] = 0
+    bypass_at, resume_at, split, end = 1200, 2400, 2328, 3200
+    source[end:] = 0
     actions: list[audio_effects.EffectAction] = [
         audio_effects.ParameterAction(
-            tick=10000,
+            tick=1000,
             ordinal=0,
             processor="phase",
             parameter="feedback",
@@ -143,7 +144,7 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
             duration_frames=128,
         ),
         audio_effects.ParameterAction(
-            tick=18003,
+            tick=1803,
             ordinal=0,
             processor="phase",
             parameter="center_hz",
@@ -151,7 +152,7 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
             duration_frames=512,
         ),
         audio_effects.ParameterAction(
-            tick=20000,
+            tick=2000,
             ordinal=0,
             processor="phase",
             parameter="depth_cents",
@@ -159,30 +160,32 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
             duration_frames=128,
         ),
         audio_effects.ParameterAction(
-            tick=24000,
+            tick=resume_at,
             ordinal=0,
             processor="phase",
             parameter="sweep",
             value=0.5,
             duration_frames=512,
         ),
-        audio_effects.InputEndAction(tick=32000, ordinal=0, input="main"),
+        audio_effects.InputEndAction(tick=end, ordinal=0, input="main"),
     ]
     wet = effects.OfflineEffects(effects.prepare(phaser_graph(0.5, 1), 48000)).advance(
         {"main": source}, actions, 0, 48000
     )
     time = np.arange(48000)
     weight = 0.5 * (
-        1 - np.clip((time - 12000) / 64, 0, 1) + np.clip((time - 24000) / 64, 0, 1)
+        1
+        - np.clip((time - bypass_at) / 64, 0, 1)
+        + np.clip((time - resume_at) / 64, 0, 1)
     )
     expected = (1 - weight[:, None]) * source + weight[:, None] * wet
     actions.extend(
         [
             audio_effects.BypassAction(
-                tick=12000, ordinal=0, processor="phase", bypassed=True
+                tick=bypass_at, ordinal=0, processor="phase", bypassed=True
             ),
             audio_effects.BypassAction(
-                tick=24000, ordinal=1, processor="phase", bypassed=False
+                tick=resume_at, ordinal=1, processor="phase", bypassed=False
             ),
         ]
     )
@@ -190,7 +193,7 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
     for backend in ("numpy", "native"):
         renderer = effects.OfflineEffects(prepared, backend)
         first = renderer.advance(
-            {"main": source[:23928]}, [a for a in actions if a.tick < 23928], 0, 23928
+            {"main": source[:split]}, [a for a in actions if a.tick < split], 0, split
         )
         saved = effects.EffectSnapshot.model_validate_json(
             renderer.snapshot().model_dump_json()
@@ -205,19 +208,21 @@ def test_phaser_bypass_keeps_the_filter_warm_and_drains_after_input_end(
             assert renderer.snapshot() == saved
         renderer.restore(saved)
         last = renderer.advance(
-            {"main": source[23928:]},
-            [a for a in actions if a.tick >= 23928],
-            23928,
+            {"main": source[split:]},
+            [a for a in actions if a.tick >= split],
+            split,
             48000,
         )
         assert renderer.drained
         check_audio(
             tmp_path / f"bypass-{backend}.wav", np.concatenate((first, last)), expected
         )
-    callback, replay, drained = callback_audio(prepared, {"main": source}, actions)
+    callback, replay, drained = callback_audio(
+        prepared, {"main": source}, actions, split=split
+    )
     assert drained
     check_audio(tmp_path / "bypass-callback.wav", callback, expected)
-    check_audio(tmp_path / "bypass-replay.wav", replay, callback)
+    np.testing.assert_array_equal(replay, callback)
 
 
 @pytest.mark.parametrize(
