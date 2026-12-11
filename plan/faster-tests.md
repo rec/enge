@@ -132,8 +132,46 @@ still generate one-second WAVs at 48 kHz. Their reports are
 `target/faster-tests-repair-lfo-before.xml` and
 `target/faster-tests-repair-lfo-final.xml`.
 
-The updated routine selection has yet to be timed as a whole. A matched
-historical CPU measurement and complete qualification timing are pending.
+## Broader changed-test rerun at `3242f72`
+
+All 1,300 cases from 166 changed groups passed with six workers and callback
+allocation auditing. The run took 52.78 seconds elapsed and 297.72
+aggregate CPU seconds. The groups used 296.46 summed testcase seconds,
+compared with 580.72 for the same groups in the first full routine report.
+The historical report records 6,255.38 summed testcase seconds across the
+165 groups it has in common with this selection. That is about 84% of its
+reported test time.
+
+The tests now share constant amplitude and Hilbert oracles, exercise fewer
+redundant route-composition combinations, and use shorter active sections
+for beat clocks, matrix delays and effect controls. The waveshaper and
+frequency-shifter references also avoid creating tap index arrays per sample.
+
+Replacing just the covered groups' case times in the first full report
+estimates a new total of about 557 summed testcase seconds. At the first
+run's ratio of summed case time to elapsed time, that indicated about
+101 seconds elapsed, close to the threshold for a new full routine run.
+This estimate assumes the remaining workload and worker utilization stay
+similar. The focused evidence is in `target/faster-tests-all-changed-6w.xml`
+and its `.time` report.
+
+## Second full routine timing at `3242f72`
+
+The allocation-audited run with six workers passed 3,612 cases and skipped
+29. The process-tree timer recorded 193.70 seconds elapsed and 705.08
+aggregate CPU seconds. That is 142.45 fewer CPU seconds than the first full
+routine run, with ten fewer mapping cases and the corrected multiband test.
+Concurrent build and test jobs shared the machine during this run. The
+observed elapsed time was longer than both the 101-second estimate and the
+first full routine run. Summed testcase time rose even though aggregate
+CPU fell, so estimates based on those case times are sensitive to host load.
+
+The largest groups in this report were effect generator automation
+(21.1 summed seconds), native effect input-end handling (18.7), coloration
+(18.0), latch event delivery (17.9), and common and slot sample generators
+(17.6). Reports are `target/faster-tests-routine-second-6w.xml` and its
+corresponding `.time` file. Matched historical CPU, repeat measurements on
+an idle host, and full qualification timings remain pending.
 
 ## Additional work beyond the prompt
 
