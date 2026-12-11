@@ -239,6 +239,28 @@ native effect input-end handling (6.8), shared Yamaha generator timing
 `target/faster-tests-third-qualification.xml`, with corresponding
 `.time` files.
 
+## Worker cap
+
+The same warm allocation-audited routine selection at `cc68247` also
+passed with the default automatic setting, which started ten workers
+on bolt.local.
+
+| Worker setting | Elapsed | Aggregate CPU |
+| --- | ---: | ---: |
+| Automatic, ten workers | 65.01 s | 530.23 s |
+| Six workers | 81.89 s | 471.49 s |
+
+Cap the automatic selection at six to save about 59 CPU seconds per run
+on this machine. Both settings meet the elapsed-time target. Machines
+where pytest selects six or fewer workers keep that selection. To exceed
+the default cap for an explicit experiment, pass both `-n N` and
+`--maxprocesses=N`. The automatic run is recorded in
+`target/faster-tests-routine-auto.xml` and its `.time` file.
+
+The 85-case allocation-audited probe passed through the capped default
+in 6.62 seconds elapsed and 29.53 aggregate CPU seconds. The report is
+`target/faster-tests-runner-probe-cap.xml`.
+
 ## Additional work beyond the prompt
 
 None.

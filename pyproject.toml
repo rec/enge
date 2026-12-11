@@ -30,7 +30,7 @@ module-name = "enge._native"
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
-addopts = "-n auto --dist=worksteal -m 'not renderer_qualification'"
+addopts = "-n auto --maxprocesses=6 --dist=worksteal -m 'not renderer_qualification'"
 markers = ["renderer_qualification: additional pinned renderer reference cases"]
 
 [tool.uv]
