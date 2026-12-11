@@ -92,8 +92,9 @@ def test_pitch_changes_do_not_retime_started_end_fade(
     gain = np.minimum(1, np.maximum(0, 1 - (np.arange(48000) - fade_at) / 6000))
     if not initial_bend:
         gain[10500:] = 0  # Faster traversal exhausts before the fade completes.
+    checkpoint = change_at + 1001 if initial_bend else fade_at + 1
     check_renderers(
-        tmp_path, definition, actions, gain[:, None] * [0.2, 0.15], change_at + 1001
+        tmp_path, definition, actions, gain[:, None] * [0.2, 0.15], checkpoint
     )
 
 

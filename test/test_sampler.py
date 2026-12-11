@@ -220,6 +220,7 @@ def test_loop_resampling_matches_authored_traversal_over_live_pitch_changes(
 @pytest.mark.parametrize(
     "direction,overlap,release,expected_prefix",
     [
+        ("mirror", 0, Fraction(1), [0, 20, 40, 0, 0]),
         ("mirror", 0, Fraction(5, 4), [0, 20, 40, 0, 0]),
         ("mirror", 0, Fraction(3, 2), [0, 20, 40, 0, 0]),
         ("mirror", 0, Fraction(7, 4), [0, 20, 20, 0, 0]),
@@ -227,7 +228,7 @@ def test_loop_resampling_matches_authored_traversal_over_live_pitch_changes(
         ("forward", 3, Fraction(11, 4), [0, 20, 40, 40, 40, 60, 80, 0]),
     ],
 )
-def test_fractional_release_is_ordered_against_source_boundaries(
+def test_release_is_ordered_against_source_boundaries(
     backend: Literal["numpy", "native"],
     tmp_path: Path,
     direction: Direction,

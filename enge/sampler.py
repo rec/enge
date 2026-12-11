@@ -1097,35 +1097,40 @@ def sample_frames(
     # A local mutable cursor avoids constructing a Pydantic model at every knot.
     cursor = _Cursor(definition, state)
     output = np.zeros((len(steps), definition.samples.shape[1]), dtype=np.float64)
-    for i, step in enumerate(steps):
+    release_at, release_offset = (
+        (None, 0) if release_frame is None else divmod(release_frame, 1)
+    )
+    has_end_fade = definition.end_fade_seconds != 0
+    for i, raw_step in enumerate(steps):
         if cursor.exhaustion_frame is not None:
             break
         frame = state.frame + i
-        if release_frame == frame:
+        step = float(raw_step)
+        if release_at == frame and not release_offset:
             cursor.release()
         cursor.settle(frame)
         if cursor.exhaustion_frame is not None:
             break
-        end_gain = cursor.end_gain(frame, float(step))
+        end_gain = cursor.end_gain(frame, step) if has_end_fade else 1.0
         if cursor.exhaustion_frame is not None:
             break
         if end_fades is not None:
             end_fades[i] = end_gain
         output[i] = cursor.interpolate(frame)
-        if end_fades is None:
+        if end_fades is None and end_gain != 1.0:
             output[i] *= end_gain
-        if release_frame is not None and frame < release_frame < frame + 1:
-            cursor.validate_repeat_step(float(step))
+        if release_at == frame and release_offset:
+            cursor.validate_repeat_step(step)
             # Multiply the rational time before converting to float. Rounding
             # time first can put an exactly coincident release past a turn.
-            before = Fraction(float(step)) * (release_frame - frame)
+            before = Fraction(step) * release_offset
             cursor.advance(float(before), frame + 1)
             if cursor.exhaustion_frame is None:
                 cursor.release()
                 cursor.settle(frame + 1)
-                cursor.advance(float(Fraction(float(step)) - before), frame + 1)
+                cursor.advance(float(Fraction(step) - before), frame + 1)
         else:
-            cursor.advance(float(step), frame + 1)
+            cursor.advance(step, frame + 1)
     return output, cursor.snapshot(state.frame + len(steps))
 
 
