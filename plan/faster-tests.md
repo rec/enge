@@ -293,6 +293,8 @@ they compare audio.
 | `f76e298` | 39 | 5.30 s | 5.24 s | The same release, traversal, and restore cases after direct interior lookahead |
 | `56bec2c` | 198 | 5.59 s | 3.42 s | All 176 pinned DX7 cases, dynamic DX7 envelopes, and WT11 pitch transitions and final envelope state |
 | `5c6a3db` | 198 | 3.42 s | 3.32 s | The same pinned and dynamic cases after reusing held DX7 operator attenuation |
+| `aadae75` | 167 | 3.01 s | 2.91 s | Pinned OPZ output, both phase observation orders, large increments, and feedback after restore |
+| `626b9e0` | 4 | 3.35 s | 2.35 s | Delayed and same-frame event capacity limits in all three renderers, plus both native clock range errors |
 
 The FM change folds eight parametrized cases into four scenarios. Each
 scenario uses one uninterrupted NumPy reference and checks all three
@@ -417,6 +419,21 @@ The warm matched run is recorded in
 `target/faster-tests-yamaha-pitch-{before,after}.xml` and
 `target/faster-tests-yamaha-attenuation-after.xml`, with corresponding
 `.time` files.
+
+TX81Z operator rendering advances Q20 phase in the Rust loop and returns
+the final phase with feedback. This removes the intermediate phase
+matrix in Python. Native tick observations still read after the advance;
+the fixed-rate core comparison still reads before it. The exact oracle
+includes a step larger than a complete chip cycle, and the same 167 cases
+passed in both runs. Elapsed time was 3.34 and 3.40 seconds, respectively.
+The reports are `target/faster-tests-tx81z-phase-{before,after}.xml` with
+corresponding `.time` files.
+
+The queue-limit regression now prepares each score once and constructs a
+fresh renderer per backend. Four scenarios retain the original eight
+renderer checks. Elapsed time fell from 3.51 to 2.38 seconds. Evidence is
+in `target/faster-tests-queue-preparation-{before,after}.xml` and the
+matching `.time` reports.
 
 ## Prototype timings
 
