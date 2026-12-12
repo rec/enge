@@ -13,7 +13,7 @@ from ufor.samples.processing import FilterOrder, Processing, ResonantFilter
 from ufor.synth import NoiseVoice, SynthInstrumentScore
 from ufor.synth_trace import VoiceStart
 
-from . import _native, filters, native, synth
+from . import _native, filters, modal, native, synth
 
 
 class PreparedVoice(synth.PreparedVoiceEnvelope, frozen=True):
@@ -176,6 +176,9 @@ class VoiceSnapshot(Model, frozen=True):
     template: str
     renderer: VoiceRenderer
     sources: dict[str, int]
+    modal_state: list[list[float]] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
 
 
 class NoiseSnapshot(Model, frozen=True):
@@ -276,6 +279,12 @@ class OfflineNoise:
         ):
             raise synth.EngineError("Snapshot belongs to a different noise backend")
         snapshot = snapshot.model_copy(deep=True)
+        for voice in snapshot.voices:
+            bank = self.templates[voice.template].processing.modal_bank
+            if len(voice.modal_state) != (len(bank.modes) if bank else 0) or any(
+                len(m) != 2 for m in voice.modal_state
+            ):
+                raise synth.EngineError("Invalid modal bank snapshot")
         self.frame = snapshot.frame
         self.voices = {v.voice_id: v for v in snapshot.voices}
         self.controls.clear_cache()
@@ -325,12 +334,14 @@ class OfflineNoise:
             raise synth.EngineError("Noise voice requires a resolved stream key")
         if action.voice_id in self.voices:
             raise synth.EngineError(f"Duplicate active voice: {action.voice_id}")
+        bank = template.processing.modal_bank
         self.voices[action.voice_id] = VoiceSnapshot(
             voice_id=action.voice_id,
             part=action.part,
             trigger_id=action.trigger_id,
             template=template.name,
             sources=self.controls.sources(template, action),
+            modal_state=[[0.0, 0.0] for _ in bank.modes] if bank else [],
             renderer=VoiceRenderer.start(
                 PreparedVoice(
                     noise=template.noise,
@@ -339,7 +350,9 @@ class OfflineNoise:
                     minimum_hold_seconds=template.minimum_hold_seconds,
                     filters=template.processing.filters,
                     filter_order=template.processing.filter_order,
-                    routes=native.channel_routes(
+                    routes=[[1.0]]
+                    if bank
+                    else native.channel_routes(
                         ["mono"], self.definition.channels, template.channels
                     ),
                 ),
@@ -354,21 +367,43 @@ class OfflineNoise:
             renderer = voice.renderer
             count = renderer.active_frames(frames)
             template = self.templates[voice.template]
-            values = self.controls.values(template, voice.sources, start, count)
+            bank = template.processing.modal_bank
+            values = self.controls.values(
+                template, voice.sources, start, frames if bank else count
+            )
             _, gains, filter_values = synth.processing_parameters(
                 template,
-                values,
+                {k: v[:count] for k, v in values.items()}
+                if bank and count < frames
+                else values,
                 self.definition.sample_rate,
                 start,
                 count,
                 backend=self.backend,
             )
-            output += renderer.render(
+            audio = renderer.render(
                 frames,
                 gains * 10 ** (template.processing.volume_db / 20),
                 filter_values,
             )
-            if renderer.complete:
+            if bank:
+                audio, complete = modal.render_voice(
+                    bank,
+                    voice.modal_state,
+                    audio,
+                    values,
+                    self.definition.sample_rate,
+                    count,
+                    self.backend,
+                )
+                routes = native.channel_routes(
+                    ["mono"], self.definition.channels, template.channels
+                )
+                audio = synth.route_samples(audio, routes)
+            else:
+                complete = renderer.complete
+            output += audio
+            if complete:
                 del self.voices[voice.voice_id]
                 self.controls.stop(voice.voice_id)
         return output
@@ -399,6 +434,7 @@ class PersistentNoise(synth.PersistentSynth):
             )
         template = templates[0]
         if template.processing != Processing(
+            modal_bank=template.processing.modal_bank,
             volume_db=template.processing.volume_db,
             filters=template.processing.filters,
             filter_order=template.processing.filter_order,
@@ -425,6 +461,13 @@ class PersistentNoise(synth.PersistentSynth):
                 1e300,
             )
         ]
+        bank = template.processing.modal_bank
+        if bank:
+            for index, target in enumerate(modal.TARGETS, 1):
+                low, high = (-12700.0, 12700.0) if index == 1 else (0.0, 1.0)
+                source_parameters.append(
+                    (target, index, modulation.Operation.add, None, low, high)
+                )
         self.definition = definition.model_copy(deep=True)
         self.instrument = self.definition.score.body
         self.template = template
@@ -488,6 +531,7 @@ class PersistentNoise(synth.PersistentSynth):
             context_capacity,
             template.processing.filter_order == FilterOrder.after_amplitude,
             noise=template.noise,
+            modal_bank=bank.model_dump_json() if bank else None,
         )
         for kind, mappings in enumerate(route_maps):
             self.runtime.set_route_maps(kind, mappings)
@@ -568,17 +612,20 @@ def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> Prepare
             voice, allow_velocity_bindings=True, allow_key_bindings=True
         )
         if voice.processing != Processing(
+            modal_bank=voice.processing.modal_bank,
             volume_db=voice.processing.volume_db,
             filters=voice.processing.filters,
             filter_order=voice.processing.filter_order,
         ):
             raise synth.EngineError(
-                "Only noise volume and filter processing are implemented"
+                "Only noise volume, filters and modal banks are implemented"
             )
         if any(c.mode == "fade" for c in voice.chokes):
             raise synth.EngineError("Fade retirement is not implemented")
         synth.validate_envelope(voice.envelope)
-        synth.validate_modulation(voice)
+        synth.validate_modulation(
+            voice, modal.TARGETS if voice.processing.modal_bank else ()
+        )
         filters.parameters(voice.processing.filters, rate, 1)
     return PreparedNoise(sample_rate=rate, channels=channels, score=score)
 

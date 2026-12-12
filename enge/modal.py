@@ -1,9 +1,18 @@
 """Measure well-separated resonances in a mono recording of a single strike."""
 
 from math import cos, exp, hypot, log, sin, tau
+from typing import Literal
 
 import numpy as np
 from ufor.samples.processing import ModalBankSettings, ModalMode
+
+from . import _native
+
+TARGETS = (
+    ("modal_bank", "transpose_cents"),
+    ("modal_bank", "damping"),
+    ("modal_bank", "mix"),
+)
 
 
 def fit_modes(
@@ -66,6 +75,42 @@ def fit_modes(
         if len(modes) == maximum_modes:
             break
     return modes
+
+
+def render_voice(
+    bank: ModalBankSettings,
+    state: list[list[float]],
+    excitation: np.ndarray,
+    values: dict[tuple[str, str], np.ndarray],
+    sample_rate: int,
+    active: int,
+    backend: Literal["numpy", "native"],
+) -> tuple[np.ndarray, bool]:
+    """Keep a voice ringing over the silent frames after the excitation ends."""
+    controls = np.empty((len(excitation), 3))
+    for i, target in enumerate(TARGETS):
+        controls[:, i] = values.get(target, getattr(bank, target[1]))
+    if backend == "native":
+        audio, memory, drained = _native.render_modal(
+            bank.model_dump_json(),
+            sample_rate,
+            np.asarray(state),
+            excitation,
+            controls,
+            active,
+        )
+        state[:] = memory.tolist()
+        return audio, drained
+    result = np.zeros_like(excitation)
+    for i, dry in enumerate(excitation):
+        cents, damping, mix = controls[i]
+        wet, drained = process(
+            bank, state, dry, sample_rate, float(cents), float(damping), i >= active
+        )
+        if drained:
+            return result, True
+        result[i] = dry * (1 - mix) + wet * mix
+    return result, False
 
 
 def process(

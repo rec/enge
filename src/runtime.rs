@@ -219,6 +219,7 @@ pub struct SynthRuntimeSnapshot {
     waveform: Waveform,
     source_kind: u8,
     noise_kind: NoiseKind,
+    modal_banks: Vec<crate::modal::Bank>,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -290,6 +291,7 @@ pub struct SynthRuntime {
     waveform: Waveform,
     source_kind: u8,
     noise_kind: NoiseKind,
+    modal_banks: Vec<crate::modal::Bank>,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -395,6 +397,7 @@ impl SynthRuntime {
             waveform,
             source_kind: 0,
             noise_kind: NoiseKind::White,
+            modal_banks: Vec::new(),
             amplitude_definitions: vec![amplitude],
             amplitude_states,
             filter_after_amplitude,
@@ -633,7 +636,7 @@ impl SynthRuntime {
 
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (rate, routes, envelope, minimum_hold_frames, controls, control_smoothing, generators, filters, parameters, context_capacity, filter_after_amplitude=false, *, max_records=10000, noise="white"))]
+    #[pyo3(signature = (rate, routes, envelope, minimum_hold_frames, controls, control_smoothing, generators, filters, parameters, context_capacity, filter_after_amplitude=false, *, max_records=10000, noise="white",modal_bank=None))]
     fn noise(
         rate: f64,
         routes: PyReadonlyArray2<'_, f64>,
@@ -648,6 +651,7 @@ impl SynthRuntime {
         filter_after_amplitude: bool,
         max_records: usize,
         noise: &str,
+        modal_bank: Option<&str>,
     ) -> PyResult<Self> {
         let mut runtime = Self::new(
             rate,
@@ -667,6 +671,13 @@ impl SynthRuntime {
         )?;
         runtime.source_kind = 2;
         runtime.noise_kind = noise::parse_kind(noise)?;
+        if let Some(document) = modal_bank {
+            if runtime.parameter_definitions.len() < 12 {
+                return Err(PyValueError::new_err("Missing modal parameters"));
+            }
+            runtime.modal_banks =
+                vec![crate::modal::Bank::prepare(document, 1, rate)?; runtime.active.len()];
+        }
         Ok(runtime)
     }
 
@@ -761,6 +772,7 @@ impl SynthRuntime {
             waveform: self.waveform,
             source_kind: self.source_kind,
             noise_kind: self.noise_kind,
+            modal_banks: self.modal_banks.clone(),
             duty: self.duty,
             fm_phase_offsets: self.fm_phase_offsets,
             graph_operators: self.graph_operators.clone(),
@@ -848,6 +860,7 @@ impl SynthRuntime {
         self.graph_outputs.clone_from(&snapshot.graph_outputs);
         self.graph_history.clone_from(&snapshot.graph_history);
         self.noise_keys.clone_from(&snapshot.noise_keys);
+        self.modal_banks.clone_from(&snapshot.modal_banks);
         self.noise_counters.clone_from(&snapshot.noise_counters);
         self.noise_previous.clone_from(&snapshot.noise_previous);
         self.gains.clone_from(&snapshot.gains);
@@ -909,6 +922,12 @@ impl SynthRuntime {
             || self.waveform != snapshot.waveform
             || self.source_kind != snapshot.source_kind
             || self.noise_kind != snapshot.noise_kind
+            || self.modal_banks.len() != snapshot.modal_banks.len()
+            || self
+                .modal_banks
+                .iter()
+                .zip(&snapshot.modal_banks)
+                .any(|(a, b)| !a.same_definition(b))
             || self.amplitude_definitions != snapshot.amplitude_definitions
             || self.duty != snapshot.duty
             || self.fm_phase_offsets != snapshot.fm_phase_offsets
@@ -1054,13 +1073,16 @@ impl SynthRuntime {
                 let definition = &self.amplitude_definitions[carrier_index];
                 let state = &self.amplitude_states[voice][carrier_index];
                 let observed = definition.value(state, self.ages[voice])?;
-                if definition.complete(state, &observed) {
+                let ended = definition.complete(state, &observed);
+                if ended && self.modal_banks.is_empty() {
                     self.active[voice] = false;
                     self.generators.pending_releases[voice].fill(None);
                     continue;
                 }
                 let level = observed.value;
-                let wave = if self.source_kind == 0 {
+                let wave = if ended {
+                    0.0
+                } else if self.source_kind == 0 {
                     let angle = TAU * self.phases[voice] / self.rate;
                     sample_at_angle(self.waveform, angle, self.duty)
                 } else if self.source_kind == 1 {
@@ -1186,11 +1208,29 @@ impl SynthRuntime {
                     self.noise_counters[voice] += 1;
                     sample
                 };
-                let sample = if self.filter_after_amplitude {
+                let mut sample = if ended {
+                    0.0
+                } else if self.filter_after_amplitude {
                     self.filter_voice(voice, wave * self.gains[voice] * level * amplitude)?
                 } else {
                     self.filter_voice(voice, wave)? * self.gains[voice] * level * amplitude
                 };
+                if !self.modal_banks.is_empty() {
+                    let controls = [
+                        self.parameter(voice, 1)?,
+                        self.parameter(voice, 2)?,
+                        self.parameter(voice, 3)?,
+                    ];
+                    if self.modal_banks[voice].process(
+                        std::slice::from_mut(&mut sample),
+                        controls,
+                        ended,
+                    )? {
+                        self.active[voice] = false;
+                        self.generators.pending_releases[voice].fill(None);
+                        continue;
+                    }
+                }
                 if self.source_kind == 0 {
                     let pitch =
                         synth_pitch::frequency(self.frequencies[voice], self.parameter(voice, 1)?)
@@ -1321,6 +1361,9 @@ impl SynthRuntime {
                     self.graph_history[voice * edges..(voice + 1) * edges].fill(0.0);
                 }
                 if self.source_kind == 2 {
+                    if let Some(bank) = self.modal_banks.get_mut(voice) {
+                        bank.states.fill(0.0);
+                    }
                     self.noise_keys[voice] = action[3] as u64 | ((action[4] as u64) << 32);
                     self.noise_counters[voice] = 0;
                     self.noise_previous[voice] = 0.0;

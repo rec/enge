@@ -421,6 +421,7 @@ class SynthRuntime:
         *,
         max_records: int = 10000,
         noise: str = "white",
+        modal_bank: str | None = None,
     ) -> SynthRuntime: ...
     def process(
         self, frames: int, cutoff_hz: float, q: float, gain_db: float
@@ -926,6 +927,14 @@ def render_graph_fm(
     history: np.ndarray,
     carrier_amplitude: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+def render_modal(
+    document: str,
+    rate: float,
+    state: np.ndarray,
+    excitation: np.ndarray,
+    controls: np.ndarray,
+    active: int,
+) -> tuple[np.ndarray, np.ndarray, bool]: ...
 def render_noise(
     key: int,
     start: int,

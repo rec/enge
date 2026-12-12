@@ -4,11 +4,15 @@ import numpy as np
 import pytest
 from test_effects import graph_input
 from test_modulated_multitap import replay_audio
+from test_noise import scalar_noise, score
 from test_rubberband import write_wav
-from ufor import audio_effects
+from test_synth import check_audio
+from ufor import audio_effects, synth_trace
+from ufor.events import Release, Trigger
 from ufor.samples.processing import ModalBankSettings, ModalMode
+from ufor.synth import SynthInstrumentScore
 
-from enge import effects
+from enge import effects, live, noise
 from enge.modal import fit_modes
 
 
@@ -69,3 +73,141 @@ def test_modal_tail_retunes_and_damps_across_checkpoint(tmp_path: Path) -> None:
     )
     expected = source * 0.25 + np.asarray(wet)[:, None] * source[0] * 0.75
     replay_audio(tmp_path, graph, source, actions, expected, True, split=3001)
+
+
+def modal_controls() -> dict[str, object]:
+    targets = [
+        {"name": "modal_bank", "parameter": "transpose_cents"},
+        {"name": "modal_bank", "parameter": "damping"},
+    ]
+    return {
+        "bindings": [
+            {"name": "key", "kind": "key"},
+            {"name": "pressure", "kind": "control", "control": "pressure"},
+        ],
+        "modulation": {
+            "parameters": [
+                {
+                    "target": targets[0],
+                    "unit": "cents",
+                    "scope": "voice",
+                    "minimum": -6900,
+                    "maximum": 5800,
+                    "default": 0,
+                },
+                {
+                    "target": targets[1],
+                    "unit": "ratio",
+                    "scope": "voice",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0,
+                },
+            ],
+            "sources": [
+                {"name": "key", "scope": "voice", "minimum": 0, "maximum": 127},
+                {"name": "pressure", "scope": "trigger", "minimum": 0, "maximum": 1},
+            ],
+            "routes": [
+                {
+                    "name": "track",
+                    "source": "key",
+                    "target": targets[0],
+                    "operation": "add",
+                    "unit": "cents",
+                    "points": [
+                        {"input": 0, "amount": -6900},
+                        {"input": 127, "amount": 5800},
+                    ],
+                },
+                {
+                    "name": "damp",
+                    "source": "pressure",
+                    "target": targets[1],
+                    "operation": "add",
+                    "unit": "ratio",
+                    "points": [{"input": 0, "amount": 0}, {"input": 1, "amount": 1}],
+                },
+            ],
+        },
+        "processing": {
+            "modal_bank": {
+                "modes": [{"frequency_hz": 440, "gain": 0.5, "decay_seconds": 0.2}]
+            }
+        },
+    }
+
+
+def test_noise_chord_rings_after_release_with_independent_damping(
+    tmp_path: Path,
+) -> None:
+    raw = score().model_dump(mode="json")
+    raw["body"]["controls"] = {"pressure": {}}
+    voice = raw["body"]["voices"][0]
+    voice.update(modal_controls())
+    voice["envelope"] = {
+        "segments": [{"duration": 0, "to": 1}],
+        "release": [{"duration": 0, "to": 0}],
+    }
+    document = SynthInstrumentScore.model_validate(raw)
+    events = [
+        Trigger(
+            tick=0,
+            ordinal=i,
+            part="main",
+            trigger_id=f"note-{i}",
+            key=69 + 12 * i,
+            controls={"pressure": 0.5 * i},
+        )
+        for i in range(2)
+    ]
+    actions = synth_trace.prepare(
+        document.body,
+        [
+            *events,
+            *[
+                Release(tick=1, ordinal=i, part="main", trigger_id=f"note-{i}")
+                for i in range(2)
+            ],
+        ],
+        seed=13,
+    ).actions
+    prepared = noise.prepare(document)
+    time = np.arange(48000) / 48000
+    expected = np.zeros((48000, 2))
+    for action in actions:
+        if isinstance(action, synth_trace.VoiceStart):
+            assert action.noise_key is not None
+            i = int(action.trigger_id == "note-1")
+            tone = (
+                scalar_noise(action.noise_key, 0, 1)[0, 0]
+                * np.cos(2 * np.pi * 440 * (1 + i) * time)
+                * 0.001 ** (time / (0.2 / 10**i))
+            )
+            expected += tone[:, None] * [0.5, 0.25]
+    assert np.max(np.abs(expected)) > 0.01
+    split = 131
+    for backend in ("numpy", "native"):
+        player = noise.OfflineNoise(prepared, backend)
+        head = player.advance(list(actions), 0, split)
+        saved = noise.NoiseSnapshot.model_validate_json(
+            player.snapshot().model_dump_json()
+        )
+        assert len(saved.voices) == 2
+        player = noise.OfflineNoise(prepared, backend)
+        player.restore(saved)
+        actual = np.vstack([head, player.advance([], split, 48000)])
+        check_audio(tmp_path / f"noise-{backend}.wav", actual, expected)
+        assert not player.snapshot().voices
+    engine = live.NativeLiveEngine(
+        {"body": noise.PersistentNoise(prepared, voices=2)}, 1024
+    )
+    output = np.empty_like(expected)
+    engine.advance_into({"body": list(actions)}, [], 0, split, output[:split])
+    checkpoint = engine.snapshot()
+    for block in (997, 512):
+        engine.restore(checkpoint)
+        for start in range(split, 48000, block):
+            end = min(start + block, 48000)
+            engine.advance_into({"body": []}, [], start, end, output[start:end])
+        check_audio(tmp_path / f"noise-live-{block}.wav", output, expected)

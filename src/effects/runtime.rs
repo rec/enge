@@ -2204,8 +2204,7 @@ impl EffectRuntime {
                         .expect("prepared modal bank")
                         .process(
                             &mut self.wet[..channels],
-                            self.resolved[[node, 0]],
-                            self.resolved[[node, 3]],
+                            [self.resolved[[node, 0]], self.resolved[[node, 3]], 1.0],
                             self.port_ended[[node, 0]],
                         )?;
                 }

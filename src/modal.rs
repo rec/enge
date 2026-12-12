@@ -1,7 +1,10 @@
 //! Independent, damped complex resonators. State is channel-major.
 use crate::error::{NativeError, NativeResult};
 use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
+use pyo3::{exceptions::PyValueError, prelude::*};
 use std::f64::consts::TAU;
+use ufor::effects::modal::ModalBank;
 
 #[derive(Clone)]
 pub(crate) struct Bank {
@@ -15,6 +18,21 @@ pub(crate) struct Bank {
 }
 
 impl Bank {
+    pub(crate) fn prepare(document: &str, channels: usize, rate: f64) -> PyResult<Self> {
+        let bank: ModalBank =
+            serde_json::from_str(document).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self::new(
+            bank.modes()
+                .iter()
+                .map(|m| [m.frequency_hz, m.gain, m.decay_seconds])
+                .collect(),
+            channels,
+            rate,
+            bank.tail_threshold(),
+            bank.state_floor(),
+        )?)
+    }
+
     pub(crate) fn new(
         modes: Vec<[f64; 3]>,
         channels: usize,
@@ -52,10 +70,13 @@ impl Bank {
     pub(crate) fn process(
         &mut self,
         audio: &mut [f64],
-        cents: f64,
-        damping: f64,
+        controls: [f64; 3],
         ended: bool,
     ) -> NativeResult<bool> {
+        let [cents, damping, mix] = controls;
+        if !(0.0..=1.0).contains(&mix) || audio.len() * self.modes.len() != self.states.nrows() {
+            return Err(NativeError::Message("Invalid modal mix or channels"));
+        }
         if self.controls != Some((cents, damping)) {
             if !(-12700.0..=12700.0).contains(&cents) || !(0.0..=1.0).contains(&damping) {
                 return Err(NativeError::Message("Invalid modal bank controls"));
@@ -99,8 +120,60 @@ impl Bank {
             if !wet.is_finite() {
                 return Err(NativeError::Message("Non-finite modal output"));
             }
-            *sample = wet;
+            *sample = (1.0 - mix) * *sample + mix * wet;
         }
         Ok(drained)
     }
+}
+
+type RenderedModal<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>, bool);
+
+#[pyfunction]
+pub(crate) fn render_modal<'py>(
+    py: Python<'py>,
+    document: &str,
+    rate: f64,
+    state: PyReadonlyArray2<'_, f64>,
+    excitation: PyReadonlyArray2<'_, f64>,
+    controls: PyReadonlyArray2<'_, f64>,
+    active: usize,
+) -> PyResult<RenderedModal<'py>> {
+    let mut output = excitation.as_array().as_standard_layout().into_owned();
+    let controls = controls.as_array().to_owned();
+    if output.ncols() == 0
+        || active > output.nrows()
+        || controls.dim() != (output.nrows(), 3)
+        || !rate.is_finite()
+        || rate <= 0.0
+    {
+        return Err(PyValueError::new_err("Invalid modal buffers"));
+    }
+    let mut bank = Bank::prepare(document, output.ncols(), rate)?;
+    if bank.states.dim() != state.as_array().dim()
+        || !state.as_array().iter().all(|v| v.is_finite())
+    {
+        return Err(PyValueError::new_err("Invalid modal state"));
+    }
+    bank.states.assign(&state.as_array());
+    let drained = py.detach(|| -> NativeResult<bool> {
+        let mut drained = false;
+        for (frame, mut row) in output.outer_iter_mut().enumerate() {
+            if !drained {
+                drained = bank.process(
+                    row.as_slice_mut().expect("contiguous owned audio"),
+                    [0, 1, 2].map(|i| controls[[frame, i]]),
+                    frame >= active,
+                )?;
+            }
+            if drained {
+                row.fill(0.0);
+            }
+        }
+        Ok(drained)
+    })?;
+    Ok((
+        output.into_pyarray(py),
+        bank.states.into_pyarray(py),
+        drained,
+    ))
 }
