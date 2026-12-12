@@ -5,6 +5,7 @@ from typing import Self
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from ufor.samples import source
 
 from . import _native
 
@@ -111,6 +112,45 @@ def analyze(
         if len(tracks) == maximum_partials:
             break
     return tracks, residual
+
+
+def sampler_source(
+    tracks: list[Partial], residual: np.ndarray, residual_slice: str
+) -> tuple[source.PartialsSource, np.ndarray]:
+    """Export a playable uFor source and its mono 48 kHz residual slice.
+
+    The portable oscillators have fixed initial phases. Keep any later
+    phase drift in the returned audio so the original note still nulls.
+    """
+    remainder = resynthesize(tracks, residual)
+    frames = np.arange(len(remainder))
+    partials = []
+    for track in tracks:
+        phase = (track.phases[0] / (2 * np.pi) + 0.25) % 1
+        points = [
+            source.AmplitudePoint(frame=f, value=v)
+            for f, v in zip(track.positions, track.magnitudes, strict=True)
+        ]
+        if points[0].frame:
+            points.insert(0, source.AmplitudePoint(frame=0, value=points[0].value))
+        partials.append(
+            source.Partial(
+                frequency_hz=track.frequency_hz,
+                phase_cycles=phase,
+                gain=1,
+                amplitude=points,
+            )
+        )
+        amplitude = np.interp(frames, track.positions, track.magnitudes)
+        remainder -= amplitude * np.sin(
+            2 * np.pi * (phase + frames * track.frequency_hz / 48000)
+        )
+    return source.PartialsSource(
+        kind="partials",
+        frame_rate_hz=48000,
+        partials=partials,
+        residual_slice=residual_slice,
+    ), remainder
 
 
 def resynthesize(

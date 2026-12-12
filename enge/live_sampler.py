@@ -387,6 +387,7 @@ def prepare_slots(
                 stage_controls=stage_controls,
                 wavetable=sampler.definition.wavetables.get(slot.name),
                 scan_target=scan_target,
+                residual=sampler.definition.residuals.get(slot.name),
             )
         else:
             assert sample is not None

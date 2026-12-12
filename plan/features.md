@@ -90,10 +90,6 @@ restore halfway through a gesture.
    pitch and grain envelope over one shared recording. Use the existing
    granulator's scheduling where possible. Let a pedal freeze the source
    while fingers move independently through it. Bound total grain count.
-2. **Partial and noise resynthesis.** Track stable sinusoidal components in
-   a single note and retain the residual separately. Let users stretch a
-   cymbal decay, retune a bell's partials or isolate a motor whine for
-   inspection. Make the reconstruction error audible.
 
 ## Effects worth combining
 

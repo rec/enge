@@ -15,11 +15,12 @@ use crate::runtime::routes::RoutePlan;
 use crate::runtime::{SynthRuntime, SynthRuntimeSnapshot, route_map};
 use crate::sampler::{SampleBuffer, SampleTraversal};
 use numpy::ndarray::{Array2, ArrayViewMut2};
-use numpy::{PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use ufor::envelfo::Waveform;
 use ufor::modulation::math::Mapping;
 use ufor::oscillator::{advance_phase, sample_at_angle};
@@ -30,7 +31,8 @@ use ufor::samples::playback::tuned_pitch_ratio;
 use ufor::samples::processing::{EqualizerBand, FilterBoundary};
 use ufor::samples::routing::{PanLaw, pan_gains, stereo_matrix};
 use ufor::samples::source::{
-    BandLimitedWaveform, GeneratedSource, NoiseDistribution, OscillatorPairMode, UnisonWaveform,
+    BandLimitedWaveform, GeneratedSource, NoiseDistribution, OscillatorPairMode, Partial,
+    UnisonWaveform,
 };
 use ufor::samples::window::SourceWindow;
 
@@ -79,6 +81,11 @@ struct UnisonComponent {
 #[derive(Clone, PartialEq)]
 enum OscillatorLayout {
     Single,
+    Partials {
+        tracks: Arc<[Partial]>,
+        clock: f64,
+        residual: Option<(Arc<[f64]>, f64)>,
+    },
     Wavetable {
         bank: band_limited::Wavetable,
         scan: f64,
@@ -98,6 +105,7 @@ impl OscillatorLayout {
         match self {
             Self::Single | Self::Wavetable { .. } => 1,
             Self::Unison(components) => components.len(),
+            Self::Partials { tracks, .. } => tracks.len(),
             Self::Pair { .. } => 2,
         }
     }
@@ -196,6 +204,17 @@ fn periodic_sample(
         *state = advance_phase(phase, error, frequency, rate);
         sample_at_angle(Waveform::Sine, TAU * (phase / rate), 0.5)
     })
+}
+
+fn partial_amplitude(track: &Partial, frame: f64) -> f64 {
+    let points = &track.amplitude;
+    let next = points.partition_point(|p| p.frame as f64 <= frame);
+    let left = points[next - 1];
+    let Some(right) = points.get(next) else {
+        return left.value;
+    };
+    let weight = (frame - left.frame as f64) / (right.frame - left.frame) as f64;
+    left.value + weight * (right.value - left.value)
 }
 
 fn multi_oscillator_waveform(waveform: UnisonWaveform) -> Option<BandLimitedWaveform> {
@@ -589,7 +608,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None, wavetable=None, scan_target=None))]
+    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None, wavetable=None, scan_target=None, residual=None))]
     fn add_generated_sample(
         &mut self,
         source: &str,
@@ -605,6 +624,7 @@ impl LiveRuntime {
         stage_controls: Option<(usize, Vec<String>)>,
         wavetable: Option<&band_limited::Wavetable>,
         scan_target: Option<usize>,
+        residual: Option<(PyReadonlyArray1<'_, f64>, u64)>,
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -646,7 +666,33 @@ impl LiveRuntime {
                     },
                 )?
             }
-            GeneratedSource::Granular { .. } | GeneratedSource::Partials { .. } => {
+            GeneratedSource::Partials {
+                frame_rate_hz,
+                partials,
+                residual_slice,
+            } => {
+                let noise = match (residual_slice, residual) {
+                    (None, None) => None,
+                    (Some(_), Some((values, rate)))
+                        if rate > 0
+                            && !values.is_empty()
+                            && values.as_array().iter().all(|v| v.is_finite()) =>
+                    {
+                        Some((values.as_array().iter().copied().collect(), rate as f64))
+                    }
+                    _ => return Err(PyValueError::new_err("Invalid partial residual")),
+                };
+                oscillator(
+                    0.0,
+                    None,
+                    OscillatorLayout::Partials {
+                        tracks: partials.into(),
+                        clock: frame_rate_hz as f64,
+                        residual: noise,
+                    },
+                )?
+            }
+            GeneratedSource::Granular { .. } => {
                 return Err(PyValueError::new_err(
                     "Unsupported generated sampler source",
                 ));
@@ -1832,6 +1878,34 @@ impl SampleRuntime {
             } => {
                 let frequency = step * *reference_hz;
                 match layout {
+                    OscillatorLayout::Partials {
+                        tracks,
+                        clock,
+                        residual,
+                    } => {
+                        let age = self.ages[voice] as f64;
+                        let at = age * *clock / self.rate;
+                        let start = voice * tracks.len();
+                        let mut value = 0.0;
+                        for (track, state) in
+                            tracks.iter().zip(&mut phases[start..start + tracks.len()])
+                        {
+                            let hz = step * track.frequency_hz;
+                            let tone = periodic_sample(None, state, hz, self.rate, false)?;
+                            if hz < self.rate * 0.5 {
+                                value += tone * track.gain * partial_amplitude(track, at);
+                            }
+                        }
+                        if let Some((samples, rate)) = residual {
+                            let position = age * *rate / self.rate;
+                            let i = position as usize;
+                            if let Some(&left) = samples.get(i) {
+                                let right = samples.get(i + 1).copied().unwrap_or(left);
+                                value += left + (position - i as f64) * (right - left);
+                            }
+                        }
+                        self.source_values[0] = value;
+                    }
                     OscillatorLayout::Wavetable {
                         bank,
                         scan: default,
@@ -2268,10 +2342,17 @@ impl SampleRuntime {
                         ..
                     } => {
                         let count = layout.count();
-                        phases[voice * count..(voice + 1) * count].fill((
-                            (*initial_phase + offset * self.rate).rem_euclid(self.rate),
-                            0.0,
-                        ));
+                        let states = &mut phases[voice * count..(voice + 1) * count];
+                        if let OscillatorLayout::Partials { tracks, .. } = layout {
+                            for (state, track) in states.iter_mut().zip(tracks.iter()) {
+                                *state = (track.phase_cycles * self.rate, 0.0);
+                            }
+                        } else {
+                            states.fill((
+                                (*initial_phase + offset * self.rate).rem_euclid(self.rate),
+                                0.0,
+                            ));
+                        }
                     }
                     SampleSignal::Silence => {}
                     SampleSignal::Noise { keys, .. } => keys[voice] = noise_key,

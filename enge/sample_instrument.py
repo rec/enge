@@ -69,6 +69,7 @@ class PreparedSampler(Model, frozen=True):
     channels: list[str]
     samples: dict[str, sampler.PreparedSample]
     wavetables: dict[str, _native.Wavetable] = Field(exclude=True)
+    residuals: dict[str, tuple[np.ndarray, int]] = Field(exclude=True)
     settings: dict[str, processing.SamplerSoundSettings]
     routes: dict[str, list[list[float]]]
     spatial_targets: dict[str, PreparedSpatial] = Field(default_factory=dict)
@@ -374,6 +375,7 @@ def prepare(
     _validate_settings(score.body.settings)
     samples: dict[str, sampler.PreparedSample] = {}
     wavetables: dict[str, _native.Wavetable] = {}
+    residuals: dict[str, tuple[np.ndarray, int]] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
     settings: dict[str, processing.SamplerSoundSettings] = {}
     authored_slot_settings: dict[str, processing.SamplerSoundSettings] = {}
@@ -441,7 +443,14 @@ def prepare(
                         for s in map(slices.__getitem__, slot.source.cycles)
                     ]
                 )
-            elif isinstance(slot.source, (GranularSource, PartialsSource)):
+            elif isinstance(slot.source, PartialsSource):
+                if slot.source.residual_slice is not None:
+                    region = slices[slot.source.residual_slice]
+                    residuals[slot.name] = (
+                        decoded[region.asset][region.start_frame : region.end_frame, 0],
+                        native_rates[region.asset],
+                    )
+            elif isinstance(slot.source, GranularSource):
                 raise synth.EngineError("Unsupported generated sampler source")
             continue
         assert isinstance(slot, instrument.SampleSlot)
@@ -484,6 +493,7 @@ def prepare(
         channels=output.channels,
         samples=samples,
         wavetables=wavetables,
+        residuals=residuals,
         settings=settings,
         routes=routes,
         spatial_targets=spatial_targets,
@@ -1610,6 +1620,7 @@ class OfflineSampler:
                             ("oscillator-pair", "detune_cents")
                         ),
                         bank=self.definition.wavetables.get(voice.template),
+                        residual=self.definition.residuals.get(voice.template),
                         scan=slot_values.get(("wavetable", "scan")),
                         pair_depth_scale=slot_values.get(
                             ("oscillator-pair", "depth_scale")

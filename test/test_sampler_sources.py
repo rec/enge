@@ -6,7 +6,7 @@ from test_synth import check_audio
 from ufor.events import ControlChange, PerformanceEvent, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import live, sample_instrument
+from enge import live, partials, sample_instrument
 
 
 def check_source(
@@ -42,6 +42,90 @@ def check_source(
                 {"source": list(batch)}, [], start, end, output[start:end]
             )
         check_audio(tmp_path / f"live-{block}.wav", output, expected, atol=1e-8)
+
+
+def test_analyzed_note_round_trips_through_portable_partials(tmp_path: Path) -> None:
+    time = np.arange(48000) / 48000
+    note = 0.3 * np.cos(2 * np.pi * 333 * time + 0.1 * np.sin(10 * time))
+    note += 0.2 * np.exp(-4 * time) * np.sin(2 * np.pi * 879 * time)
+    note[1103] += 0.15
+    tracks, noise = partials.analyze(note, maximum_partials=2)
+    source, residual = partials.sampler_source(tracks, noise, "slice")
+    assert len(source.partials) == 2
+    assert np.std(residual) < 0.05
+    raw = sample_score(frames=len(note)).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["slots"] = [
+        {
+            "name": "bell",
+            "source": source.model_dump(mode="json"),
+            "mapping": body["slots"][0]["mapping"],
+            "channels": [{"input": "mono", "output": "left", "gain": 1}],
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw), {"asset": residual[:, None]}
+    )
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0, ordinal=0, part="main", trigger_id="note", key=69, pitch_hz=440
+            )
+        ],
+        note[:, None] * [1, 0],
+        1017,
+    )
+
+
+def test_transpose_keeps_partial_clock_and_one_shot_residual(tmp_path: Path) -> None:
+    raw = sample_score(frames=6, native_rate=24000).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["slices"][0].update(start_frame=1, end_frame=5)
+    body["slots"] = [
+        {
+            "name": "bell",
+            "source": {
+                "kind": "partials",
+                "frame_rate_hz": 1000,
+                "residual_slice": "slice",
+                "partials": [
+                    {
+                        "frequency_hz": 320,
+                        "phase_cycles": 0.25,
+                        "gain": -0.4,
+                        "amplitude": [
+                            {"frame": 0, "value": 1},
+                            {"frame": 500, "value": 0.25},
+                        ],
+                    }
+                ],
+            },
+            "mapping": body["slots"][0]["mapping"],
+            "channels": [{"input": "mono", "output": "right", "gain": 1}],
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw),
+        {"asset": np.arange(6, dtype=float)[:, None] / 10},
+    )
+    time = np.arange(48000) / 48000
+    note = -0.4 * np.cos(2 * np.pi * 640 * time) * np.maximum(1 - 1.5 * time, 0.25)
+    note[:8] += [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.4]
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0, ordinal=0, part="main", trigger_id="note", key=81, pitch_hz=880
+            )
+        ],
+        note[:, None] * [0, 1],
+        5,
+    )
 
 
 def test_two_sample_cycle_preserves_alternating_level(tmp_path: Path) -> None:

@@ -24,6 +24,7 @@ from ufor.samples.source import (
     GeneratedSource,
     NoiseSource,
     OscillatorPairSource,
+    PartialsSource,
     PitchedGeneratedSource,
     SineSource,
     UnisonSource,
@@ -876,6 +877,9 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
     unison_oscillators: list[synth.OscillatorState] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
+    partial_oscillators: list[synth.OscillatorState] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
     modulator: synth.OscillatorState | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -884,6 +888,11 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
     def oscillator_count(self) -> Self:
         source = self.definition.generator
         count = len(source.voices) - 1 if isinstance(source, UnisonSource) else 0
+        partial_count = (
+            len(source.partials) - 1 if isinstance(source, PartialsSource) else 0
+        )
+        if len(self.partial_oscillators) != partial_count:
+            raise EngineError("Partial count does not match oscillator state")
         if len(self.unison_oscillators) != count or (
             (self.modulator is not None) != isinstance(source, OscillatorPairSource)
         ):
@@ -902,10 +911,18 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                 if isinstance(generator, PitchedGeneratedSource)
                 else 0.0
             )
+        if isinstance(generator, PartialsSource):
+            phase = generator.partials[0].phase_cycles
         position = (phase * definition.sample_rate) % definition.sample_rate
         return cls(
             definition=definition,
             oscillator=synth.OscillatorState(position=position),
+            partial_oscillators=[
+                synth.OscillatorState(position=p.phase_cycles * definition.sample_rate)
+                for p in generator.partials[1:]
+            ]
+            if isinstance(generator, PartialsSource)
+            else [],
             unison_oscillators=[
                 synth.OscillatorState(position=position) for _ in generator.voices[1:]
             ]
@@ -932,6 +949,7 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         pair_depth_scale: np.ndarray | None = None,
         bank: _native.Wavetable | None = None,
         scan: np.ndarray | None = None,
+        residual: tuple[np.ndarray, int] | None = None,
     ) -> np.ndarray:
         count = self.active_frames(frames)
         output = np.zeros((frames, len(self.definition.routes[0])))
@@ -995,6 +1013,8 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                         waveform, self.oscillator, frequencies, rate, self.backend
                     )
                     audio = samples[:, None]
+            elif isinstance(generator, PartialsSource):
+                audio = self._partials(generator, pitch_ratios[:count], residual)
             elif isinstance(generator, NoiseSource):
                 key = self.definition.noise_key
                 assert key is not None
@@ -1023,6 +1043,40 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
             output *= fade[:, None]
         self.frame_count += frames
         return output
+
+    def _partials(
+        self,
+        generator: PartialsSource,
+        ratios: np.ndarray,
+        residual: tuple[np.ndarray, int] | None,
+    ) -> np.ndarray:
+        rate = self.definition.sample_rate
+        ages = self.frame_count + np.arange(len(ratios), dtype=float)
+        clock = ages * generator.frame_rate_hz / rate
+        audio = np.zeros(len(ratios))
+        states = [self.oscillator, *self.partial_oscillators]
+        for i, partial in enumerate(generator.partials):
+            hz = ratios * partial.frequency_hz
+            samples, states[i] = _periodic_samples(
+                "sine", states[i], hz, rate, self.backend
+            )
+            amplitude = np.interp(
+                clock,
+                [p.frame for p in partial.amplitude],
+                [p.value for p in partial.amplitude],
+            )
+            samples[hz >= rate / 2] = 0
+            audio += samples * partial.gain * amplitude
+        self.oscillator, *self.partial_oscillators = states
+        if residual is not None:
+            values, native_rate = residual
+            positions = ages * native_rate / rate
+            active = positions < len(values)
+            index = positions[active].astype(np.intp)
+            left = values[index]
+            right = values[np.minimum(index + 1, len(values) - 1)]
+            audio[active] += left + (positions[active] - index) * (right - left)
+        return audio[:, None]
 
     def _oscillator_pair(
         self,
