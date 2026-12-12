@@ -6,27 +6,7 @@ per-instrument effects and taps stays in [plans.md](plans.md).
 
 ## First choices
 
-### 1. Align and compare recordings
-
-A drummer has a close mic and a room mic. An editor has two recorders that
-slowly drift apart. A researcher has two renders that should sound identical.
-Give all three a way to ask where the signals agree and where they diverge.
-
-- Estimate delay, polarity and relative gain in successive windows. Report
-  fractional frames and seconds. Plotting offset against time should reveal
-  steady clock drift, a dropped block or a cut.
-- Let the user select a reference channel and trusted intervals. Flag silence,
-  repeated beats and competing correlation peaks as ambiguous. Preserve
-  intentional room delay unless the user asks to compensate it.
-- Return the original comparison, an optional aligned copy and the difference
-  signal. Let users audition the difference at matched levels and export the
-  time mapping back to both originals.
-
-Start with constant delay and polarity on two arrays. Verify known offsets,
-inverted copies and unrelated signals. Add drift fitting only after the
-estimator can decline a poor match. Keep correction separate from estimation.
-
-### 2. Check levels and delivery quality
+### 1. Check levels and delivery quality
 
 Extend host-side stereo analysis to a whole mix, a live stream or a folder of
 takes. Report integrated, short-term and momentary loudness, loudness range,
@@ -43,7 +23,7 @@ whether it would breach the peak ceiling and let the user choose a lower
 target or explicit limiting. Remeasure the delivered audio. The same meter
 can level-match effect auditions without changing the saved mix.
 
-### 3. Measure a room, cabinet or signal chain and play through it
+### 2. Measure a room, cabinet or signal chain and play through it
 
 Generate a swept sine with fades, a timing reference and space for the decay.
 The host plays and records it. Accept a recorded reference channel when
@@ -56,7 +36,7 @@ Show the noise floor and withhold decay estimates when the usable range is
 too short. Test the round trip through a known delay, filter and synthetic
 reflection before trying real rooms.
 
-### 4. Automate a mix and export synchronized stems
+### 3. Automate a mix and export synchronized stems
 
 Start with track and bus gain rides in arrangements. Preserve ramps already
 in progress when rendering an excerpt. Then add pan, effect parameters and

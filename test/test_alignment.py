@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from test_synth import check_audio
 
-from enge.alignment import estimate_alignment
+from enge.alignment import ClockMap, estimate_alignment, track_alignment
 from enge.restoration import Span, recover_mono
 
 
@@ -67,3 +67,35 @@ def test_fractional_advance_and_ambiguous_audio(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match="unambiguous"):
             estimate_alignment(*pair)
+
+
+def test_clock_drift_and_discontinuity(tmp_path: Path) -> None:
+    frequencies = np.random.default_rng(42).uniform(0.01, 1.4, 48)
+
+    def signal(frames: np.ndarray) -> np.ndarray:
+        return np.sin(frames[:, None] * frequencies).sum(axis=1) * 0.02
+
+    frames = np.arange(54000)
+    clean = signal(frames)
+    other = -0.5 * signal((frames - 5) / 1.00004)
+    other[:4096] = 0
+    track = track_alignment(clean, other, intervals=[(0, 16384), (20000, 50000)])
+    assert track.windows[0].match is None
+    assert track.windows[4].start == 20000
+    match = track.windows[1].match
+    assert match and match.delay_seconds == pytest.approx(5.246 / 48000, abs=1e-6)
+    mapping = ClockMap.model_validate_json(track.fit().model_dump_json())
+    assert mapping.offset == pytest.approx(5, abs=0.01)
+    assert mapping.rate_ratio == pytest.approx(1.00004, abs=5e-7)
+    assert mapping.scale == pytest.approx(-2, abs=0.01)
+    aligned = mapping.align(other)
+    assert np.std((clean - aligned)[4200:-64]) < 0.001
+    check_audio(
+        tmp_path / "clock.wav",
+        aligned[4200:-64, None],
+        clean[4200:-64, None],
+        atol=0.005,
+    )
+    other[25000:] = np.roll(other[25000:], 8)
+    with pytest.raises(ValueError, match="steady drift"):
+        track_alignment(clean, other).fit()

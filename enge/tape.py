@@ -46,23 +46,30 @@ class SpeedCurve(BaseModel, frozen=True):
             raise ValueError("Provide the complete transfer matching the speed curve")
         targets = np.asarray(self.corrected_frames)
         positions = np.asarray(self.source_frames, dtype=float)
-        result = np.empty((round(targets[-1]), audio.shape[1]))
-        offsets = np.arange(-32, 33)
-        window = np.blackman(len(offsets))
-        for start in range(0, len(result), 4096):
-            block = result[start : start + 4096]
-            times = np.arange(start, start + len(block) + 1)
-            source = np.interp(times, targets, positions)
-            # Narrow the reconstruction filter while reading faster than 1:1.
-            cutoff = 1 / np.maximum(1, np.diff(source))
-            samples = source[:-1, None]
-            indices = np.rint(samples).astype(int) + offsets
-            kernel = np.sinc((indices - samples) * cutoff[:, None]) * window
-            kernel /= kernel.sum(axis=1, keepdims=True)
-            kernel[(indices < 0) | (indices >= len(audio))] = 0
-            np.clip(indices, 0, len(audio) - 1, out=indices)
-            block[:] = np.einsum("ij,ijk->ik", kernel, audio[indices])
-        return result
+        return resample_transfer(audio, targets, positions)
+
+
+def resample_transfer(
+    audio: np.ndarray, targets: np.ndarray, positions: np.ndarray
+) -> np.ndarray:
+    """Read source positions at increasing target boundaries from zero to end."""
+    result = np.empty((round(targets[-1]), audio.shape[1]))
+    offsets = np.arange(-32, 33)
+    window = np.blackman(len(offsets))
+    for start in range(0, len(result), 4096):
+        block = result[start : start + 4096]
+        times = np.arange(start, start + len(block) + 1)
+        source = np.interp(times, targets, positions)
+        # Narrow the reconstruction filter while reading faster than 1:1.
+        cutoff = 1 / np.maximum(1, np.diff(source))
+        samples = source[:-1, None]
+        indices = np.rint(samples).astype(int) + offsets
+        kernel = np.sinc((indices - samples) * cutoff[:, None]) * window
+        kernel /= kernel.sum(axis=1, keepdims=True)
+        kernel[(indices < 0) | (indices >= len(audio))] = 0
+        np.clip(indices, 0, len(audio) - 1, out=indices)
+        block[:] = np.einsum("ij,ijk->ik", kernel, audio[indices])
+    return result
 
 
 def measure_speed(pilot: np.ndarray, pilot_hz: float) -> SpeedCurve:

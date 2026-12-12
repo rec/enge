@@ -37,3 +37,31 @@ all channels. Avoid silent loops.
 Collect one `"A"` or `"B"` response per trial in order.
 `key.export(path, responses)` writes a new JSON file and returns the
 number correct. To repeat the order, pass `seed=key.seed` to `abx`.
+
+## Compare independent recorders
+
+Choose a mono channel from each take. Measure only passages with shared
+sound. A positive delay means the second take arrives later.
+
+```pycon
+>>> from enge.alignment import track_alignment
+>>> left = original[:, 0]
+>>> other = np.roll(left, 7) * -0.5
+>>> track = track_alignment(left, other, intervals=[(0, 16000), (20000, 48000)])
+>>> track.windows[0].match.delay_frames
+7.0
+>>> clock = track.fit()
+>>> aligned = clock.align(other)
+>>> difference = left - aligned
+
+```
+
+Plot each window's start against its match's `delay_seconds`. Missing
+matches indicate silence or uncertain timing. If the delay jumps, check
+for missing audio and fit each side separately. The fit requires three
+matches of consistent polarity within a quarter frame of a straight line.
+
+Keep the originals for intentional room delay. Pass `timing_only=True` to
+preserve level and polarity when correcting timing. Save
+`clock.model_dump_json()` to trace reference frame **n** to frame
+`offset + n * rate_ratio` in the second take.
