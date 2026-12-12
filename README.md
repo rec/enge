@@ -201,7 +201,6 @@ Multiple routes may share sources and targets; generator state remains shared
 across their routes. Audio-rate LFOs stay at
 full rate when they reach the selected control-rate Nyquist frequency. This is
 independent of audio buffer size, and snapshots reject a different interval.
-See [control integration](plan/engine-execution.md#control-integration).
 
 Sample instruments select `body.pan_law`: `native` (default) uses unboosted
 cosine/sine mono pan and attenuation-only linear stereo balance; `sfizz` uses
@@ -233,8 +232,7 @@ and snapshots. The complete filter chain can run before or after amplitude (enve
 volume, and changing amplitude controls), then pan/channel routing runs. The
 default remains before amplitude; sampler
 slot/group filters precede instrument filters. Voice completion discards their
-state without adding a tail. See the revised [uFor filter contract](../ufor/doc/instrument-format.md#resonant-filters)
-and [enge's realization](plan/engine-execution.md#dynamic-filters).
+state without adding a tail.
 
 Zero-duration amplitude-envelope phases jump immediately to their endpoints;
 their curve values do not affect playback. Nonzero-duration phases use their
@@ -319,8 +317,6 @@ a different backend, including when no voices are active.
 phase and feedback arrays produce audio and independent next-state arrays.
 Validation, models, control evaluation, and rational envelope boundaries stay
 outside it; feedback requires a sequential recurrence.
-See the [FM plan and implementation status](plan/fm-synthesis.md) and
-[uFor FM semantics](../ufor/doc/fm-synthesis.md).
 
 Dedicated DX7, TX81Z and WT11 voices use the offline NumPy Yamaha adapter,
 with their own operator/envelope models, shared clocks, scoped controls and
@@ -477,9 +473,7 @@ publishing. The workflow runs the complete NumPy/native suite on Linux, Windows,
 and macOS, with and without Rubber Band. The feature-enabled jobs fail if Rubber
 Band is unavailable.
 
-The [execution plan](plan/engine-execution.md) tracks remaining control/runtime
-parity and sampler coverage. Shared timing, state and conformance requirements
-apply to NumPy and Rust. PyTorch work is excluded.
+See the [remaining work](plan/plans.md) on per-instrument effects.
 
 Run `uv run pytest test/test_synth_demo.py` to generate a 4.25-second stereo demo
 at 48 kHz: an arpeggio followed by a held note with smoothed volume and pitch

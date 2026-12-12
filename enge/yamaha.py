@@ -2359,7 +2359,7 @@ _TX_LEVEL_SCALING = [
 
 # Rows: velocities 0..127; columns: KVS 1..7 (KVS 0 adds no TL).
 # Zero provisionally applies the published KVS formula to ROM table entry FE.
-# See plan/yamaha-emulation.md for the source audit and qualification boundary.
+# The original source audit is in c5e5266:plan/yamaha-emulation.md.
 _TX_VELOCITY_ATTENUATION = [
     [22, 37, 52, 67, 81, 96, 111],
     [18, 29, 40, 51, 62, 73, 84],
