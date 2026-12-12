@@ -250,17 +250,17 @@ impl PreparedSampleSlots {
         prepare_trace(&self.slots, &events, seed, clock, self.limits)
     }
 
-    #[pyo3(signature = (events, seed, start_frame, end_frame, *, clock=None, checkpoint=None, callback_voices=None))]
+    #[pyo3(signature = (events, seed, window, *, clock=None, checkpoint=None, callback_voices=None))]
     fn prepare_trace_window(
         &self,
         events: Vec<String>,
         seed: u64,
-        start_frame: i64,
-        end_frame: i64,
+        window: (i64, i64),
         clock: Option<(&str, i64)>,
         checkpoint: Option<&str>,
         callback_voices: Option<&str>,
     ) -> PyResult<(String, String)> {
+        let (start_frame, end_frame) = window;
         let invalid = |error: ufor::error::Error| PyValueError::new_err(error.to_string());
         let clock = clock
             .map(|(tempo, rate)| {

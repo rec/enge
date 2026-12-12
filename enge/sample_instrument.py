@@ -311,8 +311,7 @@ def prepare_trace_window(
     actions, saved = definition.native_slots.prepare_trace_window(
         [e.model_dump_json() for e in events],
         seed,
-        start_frame,
-        end_frame,
+        (start_frame, end_frame),
         clock=clock,
         checkpoint=checkpoint,
         callback_voices=(
@@ -2158,9 +2157,7 @@ class OfflineSampler:
     ) -> tuple[np.ndarray, control.CallbackControlState]:
         name, points, step, smoothing, initial, _ = key
         signal, state = _native.sample_callback_control(
-            list(points),
-            step,
-            float(smoothing),
+            (list(points), step, float(smoothing)),
             self.definition.sample_rate,
             track.initial if track else self.controls.declarations[name].default,
             list(track.events) if track else [],
@@ -2196,9 +2193,7 @@ class OfflineSampler:
                     and (a.control, a.part, a.key) == (binding.control, part, key)
                 ]
                 signal, _ = _native.sample_callback_control(
-                    [0.0, 1.0],
-                    0,
-                    0,
+                    ([0.0, 1.0], 0, 0),
                     self.definition.sample_rate,
                     callback.key_pressure_carried.get(part, {}).get(key, 0.0),
                     events,
@@ -2412,7 +2407,7 @@ class PersistentSampler(OfflineSampler):
             for n, v in self.native_voices.items()
         ]
 
-    def snapshot(self) -> PersistentSamplerSnapshot:  # ty: ignore[invalid-method-override]
+    def snapshot(self) -> PersistentSamplerSnapshot:  # ty: ignore[incompatible-method-override]
         return PersistentSamplerSnapshot(
             state=super().snapshot(),
             voice_capacity=self.voice_capacity,
@@ -2425,7 +2420,7 @@ class PersistentSampler(OfflineSampler):
             },
         )
 
-    def restore(  # ty: ignore[invalid-method-override]
+    def restore(  # ty: ignore[incompatible-method-override]
         self, snapshot: PersistentSamplerSnapshot
     ) -> None:
         if snapshot.voice_capacity != self.voice_capacity:

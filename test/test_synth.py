@@ -226,7 +226,7 @@ def test_offline_synth_defers_release_until_the_voice_minimum_hold(
     document = score()
     voice = document.body.voices[0].model_copy(
         update={
-            "minimum_hold_seconds": 1,
+            "minimum_hold_seconds": Fraction(1),
             "envelope": Envelope(
                 segments=[Segment(duration=1, to=1)],
                 release=[Segment(duration=1, to=0)],

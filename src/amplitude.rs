@@ -394,6 +394,13 @@ pub(crate) enum SampleAmplitude {
     },
 }
 
+pub(crate) struct SampleTiming {
+    pub(crate) frame: i64,
+    pub(crate) age: usize,
+    pub(crate) release: Option<f64>,
+    pub(crate) terminal_release: Option<f64>,
+}
+
 impl SampleAmplitude {
     pub(crate) fn fixed(definition: Amplitude, voices: usize) -> NativeResult<Self> {
         let voices = (0..voices)
@@ -437,13 +444,16 @@ impl SampleAmplitude {
     pub(crate) fn observe(
         &mut self,
         voice: usize,
-        frame: i64,
-        age: usize,
-        release: Option<f64>,
+        timing: SampleTiming,
         controls: &ControlBank,
-        terminal_release: Option<f64>,
         callback: CallbackFrame<'_>,
     ) -> NativeResult<(f64, bool)> {
+        let SampleTiming {
+            frame,
+            age,
+            release,
+            terminal_release,
+        } = timing;
         match self {
             Self::Fixed { definition, voices } => {
                 let state = &mut voices[voice];

@@ -177,10 +177,12 @@ impl CallbackControls {
                 } else {
                     7.0
                 };
-                let events = actions.chunks_exact(6).filter_map(|a| {
-                    (a[1] == event_kind && a[2] == lane.source as f64 && a[4] == context as f64)
-                        .then(|| (a[0] as usize, a[3] as f32))
-                });
+                let events = actions
+                    .chunks_exact(6)
+                    .filter(|a| {
+                        a[1] == event_kind && a[2] == lane.source as f64 && a[4] == context as f64
+                    })
+                    .map(|a| (a[0] as usize, a[3] as f32));
                 let slot = context * self.lanes.len() + index;
                 let mut state = if per_key {
                     self.default_states[index]

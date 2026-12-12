@@ -14,15 +14,15 @@ pub(super) struct OversampledCompressor {
 impl OversampledCompressor {
     pub(super) fn new(channels: usize, settings: [f64; 6], link: f64) -> PyResult<Self> {
         let [threshold, gain, reduction, attack, release, gain_pole] = settings;
-        if !(-100.0..=0.0).contains(&threshold)
-            || !(0.0 < gain && gain <= 100_000.0)
-            || !(-1.0..=0.0).contains(&reduction)
-            || !matches!(link, 0.0 | 1.0)
-            || (link == 1.0 && channels != 2)
-            || [attack, release, gain_pole]
+        let valid = (-100.0..=0.0).contains(&threshold)
+            && 0.0 < gain
+            && gain <= 100_000.0
+            && (-1.0..=0.0).contains(&reduction)
+            && (link == 0.0 || (link == 1.0 && channels == 2))
+            && [attack, release, gain_pole]
                 .iter()
-                .any(|pole| !(0.0..=1.0).contains(pole))
-        {
+                .all(|pole| (0.0..=1.0).contains(pole));
+        if !valid {
             return Err(PyValueError::new_err(
                 "Invalid oversampled compressor settings",
             ));

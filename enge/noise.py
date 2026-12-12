@@ -39,8 +39,7 @@ class PreparedVoice(synth.PreparedVoiceEnvelope, frozen=True):
         return self
 
 
-class VoiceRenderer(synth.VoiceEnvelopeRenderer):
-    definition: PreparedVoice
+class VoiceRenderer(synth.VoiceEnvelopeRenderer[PreparedVoice]):
     backend: Literal["numpy", "native"] = "numpy"
     stream_key: int = Field(strict=True, ge=0, lt=2**64)
     frame_count: int = Field(default=0, strict=True, ge=0, le=2**64)
@@ -605,7 +604,7 @@ class PersistentNoise(synth.PersistentSynth):
             self.runtime.set_route_maps(kind, mappings)
         self.runtime.set_route_order(prepared[23])
 
-    def snapshot(self) -> PersistentNoiseSnapshot:  # ty: ignore[invalid-method-override]
+    def snapshot(self) -> PersistentNoiseSnapshot:  # ty: ignore[incompatible-method-override]
         return PersistentNoiseSnapshot(
             definition=cast(PreparedNoise, self.definition).model_copy(deep=True),
             action_capacity=self.action_capacity,
@@ -619,7 +618,7 @@ class PersistentNoise(synth.PersistentSynth):
             state=self.runtime.snapshot(),
         )
 
-    def restore(  # ty: ignore[invalid-method-override]
+    def restore(  # ty: ignore[incompatible-method-override]
         self, snapshot: PersistentNoiseSnapshot
     ) -> None:
         if snapshot.definition != self.definition:

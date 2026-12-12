@@ -475,9 +475,7 @@ class SynthRuntime:
     def restore(self, snapshot: SynthRuntimeSnapshot) -> None: ...
 
 def sample_callback_control(
-    points: list[float],
-    step: float,
-    smooth_seconds: float,
+    curve: tuple[list[float], float, float],
     rate: int,
     initial: float,
     events: list[tuple[int, float]],
@@ -646,8 +644,7 @@ class PreparedSampleSlots:
         self,
         events: list[str],
         seed: int,
-        start_frame: int,
-        end_frame: int,
+        window: tuple[int, int],
         *,
         clock: tuple[str, int] | None = None,
         checkpoint: str | None = None,

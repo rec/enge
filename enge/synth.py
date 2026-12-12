@@ -188,10 +188,10 @@ class PreparedVoiceEnvelope(Model, frozen=True):
         return {"": self.envelope}
 
 
-class VoiceEnvelopeRenderer(BaseModel):
+class VoiceEnvelopeRenderer[Definition: PreparedVoiceEnvelope](BaseModel):
     """Shared release timing; source state remains with the concrete renderer."""
 
-    definition: PreparedVoiceEnvelope
+    definition: Definition
     frame_count: int = 0
     release_frame: Fraction | None = None
     amplitude_states: dict[str, EnvelfoState] = Field(default_factory=dict)
@@ -387,10 +387,9 @@ class PreparedVoice(PreparedVoiceEnvelope, frozen=True):
         return self
 
 
-class VoiceRenderer(VoiceEnvelopeRenderer):
+class VoiceRenderer(VoiceEnvelopeRenderer[PreparedVoice]):
     """One held voice with explicit oscillator routes and resumable audio state."""
 
-    definition: PreparedVoice
     oscillators: list[OscillatorState]
     patch_state: modular.PatchState | _native.ModularPatch | None = None
     patch_key: int = 0

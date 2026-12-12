@@ -433,8 +433,9 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
         return self
 
 
-class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
-    definition: _PreparedSamplerVoice
+class _SamplerVoiceRenderer[Definition: _PreparedSamplerVoice](
+    synth.VoiceEnvelopeRenderer[Definition]
+):
     filter_states: list[filters.FilterState] = Field(default_factory=list)
     backend: Literal["numpy", "native"] = "numpy"
     fade_at: int | None = Field(default=None, ge=0)
@@ -620,10 +621,9 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
         return output
 
 
-class SampleVoiceRenderer(_SamplerVoiceRenderer):
+class SampleVoiceRenderer(_SamplerVoiceRenderer[PreparedSampleVoice]):
     """A resumable file voice backed by the prepared sample traversal."""
 
-    definition: PreparedSampleVoice
     source: SampleState
 
     @classmethod
@@ -870,10 +870,9 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         return output
 
 
-class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
+class GeneratedVoiceRenderer(_SamplerVoiceRenderer[PreparedGeneratedVoice]):
     """A continuous source with resumable oscillator and voice state."""
 
-    definition: PreparedGeneratedVoice
     oscillator: synth.OscillatorState
     grain_voice: granular.GrainVoice | None = Field(
         default=None, exclude_if=lambda v: v is None

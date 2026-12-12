@@ -10,19 +10,20 @@ use ufor::samples::controls::{ControlDeclaration, ControlState};
 pub(crate) mod callback;
 use callback::{CallbackControlState, fill_callback_control, map_control};
 
+type CallbackState = (f32, f32, f32);
+
 #[pyfunction]
-#[pyo3(signature = (points, step, smooth_seconds, rate, initial, events, previous, frames))]
+#[pyo3(signature = (curve, rate, initial, events, previous, frames))]
 pub(crate) fn sample_callback_control<'py>(
     py: Python<'py>,
-    points: Vec<f64>,
-    step: f32,
-    smooth_seconds: f32,
+    curve: (Vec<f64>, f32, f32),
     rate: u32,
     initial: f32,
     events: Vec<(usize, f32)>,
-    previous: Option<(f32, f32, f32)>,
+    previous: Option<CallbackState>,
     frames: usize,
-) -> PyResult<(Bound<'py, PyArray1<f64>>, (f32, f32, f32))> {
+) -> PyResult<(Bound<'py, PyArray1<f64>>, CallbackState)> {
+    let (points, step, smooth_seconds) = curve;
     if !(2..=128).contains(&points.len())
         || points.iter().any(|&v| v.abs() > f64::from(f32::MAX / 4.0))
         || !step.is_finite()

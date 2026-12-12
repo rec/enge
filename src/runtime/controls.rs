@@ -183,14 +183,13 @@ impl ControlBank {
             .callback_initial
             .get(context * self.control_definitions.len() + source)
             .ok_or(engelfo::Error::InvalidSignal)?;
-        let events = actions.chunks_exact(6).filter_map(|row| {
-            (row[1] == 7.0 && row[2] == source as f64 && row[4] == context as f64).then(|| {
-                ControlEvent {
-                    offset: row[0] as u32,
-                    value: row[3] as f32,
-                }
-            })
-        });
+        let events = actions
+            .chunks_exact(6)
+            .filter(|row| row[1] == 7.0 && row[2] == source as f64 && row[4] == context as f64)
+            .map(|row| ControlEvent {
+                offset: row[0] as u32,
+                value: row[3] as f32,
+            });
         Ok(queued_control_value(*initial, offset, events))
     }
 

@@ -1,6 +1,6 @@
 //! One native owner for persistent generated sources and callback scratch.
 
-use crate::amplitude::{SampleAmplitude, frame_time};
+use crate::amplitude::{SampleAmplitude, SampleTiming, frame_time};
 use crate::band_limited;
 use crate::effects::runtime::{EffectGeneratorMaps, EffectRuntime, EffectSnapshot};
 use crate::error::{NativeError, NativeResult};
@@ -2051,11 +2051,13 @@ impl SampleRuntime {
         };
         let (value, complete) = self.amplitude.observe(
             voice,
-            source_frame,
-            self.ages[voice],
-            self.release_frames[voice],
+            SampleTiming {
+                frame: source_frame,
+                age: self.ages[voice],
+                release: self.release_frames[voice],
+                terminal_release,
+            },
             &self.controls,
-            terminal_release,
             callback,
         )?;
         if terminal_release.is_some() {
