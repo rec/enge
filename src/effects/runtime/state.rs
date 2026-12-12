@@ -15,6 +15,442 @@ use ufor::effects::peak::OctaveState;
 use ufor::effects::{SPECTRAL_DELAY_MAGNITUDE_FLOOR, SPECTRAL_FREEZE_WINDOW_FRAMES};
 
 impl EffectRuntime {
+    pub(crate) fn snapshot(&self) -> EffectSnapshot {
+        EffectSnapshot {
+            kinds: self.kinds.clone(),
+            rate: self.rate,
+            main_input: self.main_input,
+            tail_thresholds: self.tail_thresholds.clone(),
+            ended: self.ended.clone(),
+            stopped: self.stopped,
+            widths: self.widths.clone(),
+            input_routes: self.input_routes.clone(),
+            sources: self.sources.clone(),
+            port_names: self.port_names.clone(),
+            controls: self.controls.clone(),
+            follower_levels: self.follower_levels.clone(),
+            held_follower_levels: self.held_follower_levels.clone(),
+            pitch_trackers: self.pitch_trackers.clone(),
+            output_source: self.output_source,
+            parameters: self.parameters.clone(),
+            generators: self.generators.clone(),
+            ramps: self.ramps.clone(),
+            filter_rows: self.filter_rows.clone(),
+            filter_states: self.filter_states.clone(),
+            granulators: self.granulators.clone(),
+            tap_delays: self.tap_delays.clone(),
+            modulated_delays: self.modulated_delays.clone(),
+            reductions: self.reductions.clone(),
+            reverbs: self.reverbs.clone(),
+            waveshapers: self.waveshapers.clone(),
+            rectifiers: self.rectifiers.clone(),
+            lofi: self.lofi.clone(),
+            auto_pans: self.auto_pans.clone(),
+            peak_follower_limiters: self.peak_follower_limiters.clone(),
+            oversampled_gates: self.oversampled_gates.clone(),
+            oversampled_compressors: self.oversampled_compressors.clone(),
+            sympathetic_strings: self.sympathetic_strings.clone(),
+            hysteresis_distortions: self.hysteresis_distortions.clone(),
+            plate_reverbs: self.plate_reverbs.clone(),
+            frequency_shifters: self.frequency_shifters.clone(),
+            captured_buffers: self.captured_buffers.clone(),
+            loopers: self.loopers.clone(),
+            spectral_freezes: self.spectral_freezes.clone(),
+            spectral_blurs: self.spectral_blurs.clone(),
+            spectral_delays: self.spectral_delays.clone(),
+            spectral_morphs: self.spectral_morphs.clone(),
+            click_reducers: self.click_reducers.clone(),
+            spectral_denoisers: self.spectral_denoisers.clone(),
+            phasers: self.phasers.clone(),
+            highpasses: self.highpasses.clone(),
+            resonants: self.resonants.clone(),
+            convolutions: self.convolutions.clone(),
+            bitcrushers: self.bitcrushers.clone(),
+            octaves: self.octaves.clone(),
+            limiters: self.limiters.clone(),
+            transients: self.transients.clone(),
+            multibands: self.multibands.clone(),
+            mixers: self.mixers.clone(),
+            gates: self.gates.clone(),
+            expansion_gains: self.expansion_gains.clone(),
+            alignment: self.alignment.clone(),
+            control_delays: self.control_delays.clone(),
+        }
+    }
+
+    pub(crate) fn validate_snapshot(&self, snapshot: &EffectSnapshot) -> PyResult<()> {
+        if self.kinds != snapshot.kinds
+            || self.rate != snapshot.rate
+            || self.main_input != snapshot.main_input
+            || self.tail_thresholds != snapshot.tail_thresholds
+            || self.widths != snapshot.widths
+            || self.input_routes != snapshot.input_routes
+            || match (&self.generators, &snapshot.generators) {
+                (Some(a), Some(b)) => {
+                    a.targets != b.targets
+                        || a.maps != b.maps
+                        || a.route_plan != b.route_plan
+                        || !a.bank.same_definition(&b.bank)
+                }
+                (None, None) => false,
+                _ => true,
+            }
+            || self.sources != snapshot.sources
+            || self.port_names != snapshot.port_names
+            || self.controls.definitions != snapshot.controls.definitions
+            || self.output_source != snapshot.output_source
+            || self.filter_rows != snapshot.filter_rows
+            || self
+                .spectral_delays
+                .iter()
+                .zip(&snapshot.spectral_delays)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .spectral_blurs
+                .iter()
+                .zip(&snapshot.spectral_blurs)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        a.radius != b.radius || a.magnitudes.raw_dim() != b.magnitudes.raw_dim()
+                    }
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self.granulators.len() != snapshot.granulators.len()
+            || self.tap_delays.len() != snapshot.tap_delays.len()
+            || self.modulated_delays.len() != snapshot.modulated_delays.len()
+            || self.highpasses.len() != snapshot.highpasses.len()
+            || self.mixers.len() != snapshot.mixers.len()
+            || self
+                .mixers
+                .iter()
+                .zip(&snapshot.mixers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .limiters
+                .iter()
+                .zip(&snapshot.limiters)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.history.raw_dim() != b.history.raw_dim(),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .convolutions
+                .iter()
+                .zip(&snapshot.convolutions)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .resonants
+                .iter()
+                .zip(&snapshot.resonants)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .highpasses
+                .iter()
+                .zip(&snapshot.highpasses)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .phasers
+                .iter()
+                .zip(&snapshot.phasers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .plate_reverbs
+                .iter()
+                .zip(&snapshot.plate_reverbs)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .hysteresis_distortions
+                .iter()
+                .zip(&snapshot.hysteresis_distortions)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .sympathetic_strings
+                .iter()
+                .zip(&snapshot.sympathetic_strings)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .oversampled_compressors
+                .iter()
+                .zip(&snapshot.oversampled_compressors)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .oversampled_gates
+                .iter()
+                .zip(&snapshot.oversampled_gates)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .peak_follower_limiters
+                .iter()
+                .zip(&snapshot.peak_follower_limiters)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .auto_pans
+                .iter()
+                .zip(&snapshot.auto_pans)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .lofi
+                .iter()
+                .zip(&snapshot.lofi)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .rectifiers
+                .iter()
+                .zip(&snapshot.rectifiers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .waveshapers
+                .iter()
+                .zip(&snapshot.waveshapers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .frequency_shifters
+                .iter()
+                .zip(&snapshot.frequency_shifters)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .captured_buffers
+                .iter()
+                .zip(&snapshot.captured_buffers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .loopers
+                .iter()
+                .zip(&snapshot.loopers)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .reverbs
+                .iter()
+                .zip(&snapshot.reverbs)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a
+                        .lines
+                        .iter()
+                        .map(Vec::len)
+                        .ne(b.lines.iter().map(Vec::len)),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .granulators
+                .iter()
+                .zip(&snapshot.granulators)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_capacity(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .modulated_delays
+                .iter()
+                .zip(&snapshot.modulated_delays)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        a.history.raw_dim() != b.history.raw_dim()
+                            || a.waveform != b.waveform
+                            || a.phase_offsets != b.phase_offsets
+                            || a.state_floor != b.state_floor
+                    }
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .tap_delays
+                .iter()
+                .zip(&snapshot.tap_delays)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        a.history.raw_dim() != b.history.raw_dim()
+                            || a.heads.len() != b.heads.len()
+                            || a.fade_frames != b.fade_frames
+                            || a.state_floor != b.state_floor
+                            || match (&a.feedback_matrix, &b.feedback_matrix) {
+                                (Some(a), Some(b)) => !a.same_coefficients(b),
+                                (None, None) => false,
+                                _ => true,
+                            }
+                            || match (&a.damping, &b.damping) {
+                                (Some(a), Some(b)) => !a.same_capacity(b),
+                                (None, None) => false,
+                                _ => true,
+                            }
+                    }
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self.parameters.raw_dim() != snapshot.parameters.raw_dim()
+            || self
+                .kinds
+                .iter()
+                .enumerate()
+                .any(|(node, kind)| match *kind {
+                    43 => self.parameters[[node, 0]] != snapshot.parameters[[node, 0]],
+                    44 => [0, 3].into_iter().any(|slot| {
+                        self.parameters[[node, slot]] != snapshot.parameters[[node, slot]]
+                    }),
+                    14 => self.parameters.get((node, 6)) != snapshot.parameters.get((node, 6)),
+                    29 => self.parameters[[node, 8]] != snapshot.parameters[[node, 8]],
+                    45 => [0, 3, 4, 6].into_iter().any(|slot| {
+                        self.parameters[[node, slot]] != snapshot.parameters[[node, slot]]
+                    }),
+                    _ => false,
+                })
+            || self.crossfader_laws.iter().enumerate().any(|(node, law)| {
+                law.is_some_and(|law| snapshot.parameters[[node, 3]] != f64::from(u8::from(law)))
+            })
+            || self.matrices.iter().enumerate().any(|(node, matrix)| {
+                matrix
+                    .as_ref()
+                    .is_some_and(|matrix| !matrix.matches_parameters(snapshot.parameters.row(node)))
+            })
+            || self.filter_states.raw_dim() != snapshot.filter_states.raw_dim()
+        {
+            return Err(PyValueError::new_err(
+                "Snapshot belongs to a different live effect graph",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: &EffectSnapshot) -> PyResult<()> {
+        self.validate_snapshot(snapshot)?;
+        self.parameters.assign(&snapshot.parameters);
+        self.controls.clone_from(&snapshot.controls);
+        self.follower_levels.clone_from(&snapshot.follower_levels);
+        self.held_follower_levels
+            .clone_from(&snapshot.held_follower_levels);
+        self.pitch_trackers.clone_from(&snapshot.pitch_trackers);
+        self.generators.clone_from(&snapshot.generators);
+        self.ramps.assign(&snapshot.ramps);
+        self.filter_states.assign(&snapshot.filter_states);
+        self.granulators.clone_from(&snapshot.granulators);
+        self.tap_delays.clone_from(&snapshot.tap_delays);
+        self.modulated_delays.clone_from(&snapshot.modulated_delays);
+        self.reductions.clone_from(&snapshot.reductions);
+        self.reverbs.clone_from(&snapshot.reverbs);
+        self.waveshapers.clone_from(&snapshot.waveshapers);
+        self.rectifiers.clone_from(&snapshot.rectifiers);
+        self.lofi.clone_from(&snapshot.lofi);
+        self.auto_pans.clone_from(&snapshot.auto_pans);
+        self.peak_follower_limiters
+            .clone_from(&snapshot.peak_follower_limiters);
+        self.oversampled_gates
+            .clone_from(&snapshot.oversampled_gates);
+        self.oversampled_compressors
+            .clone_from(&snapshot.oversampled_compressors);
+        self.sympathetic_strings
+            .clone_from(&snapshot.sympathetic_strings);
+        self.hysteresis_distortions
+            .clone_from(&snapshot.hysteresis_distortions);
+        self.plate_reverbs.clone_from(&snapshot.plate_reverbs);
+        self.frequency_shifters
+            .clone_from(&snapshot.frequency_shifters);
+        self.captured_buffers.clone_from(&snapshot.captured_buffers);
+        self.loopers.clone_from(&snapshot.loopers);
+        self.spectral_freezes.clone_from(&snapshot.spectral_freezes);
+        self.spectral_blurs.clone_from(&snapshot.spectral_blurs);
+        self.spectral_delays.clone_from(&snapshot.spectral_delays);
+        self.spectral_morphs.clone_from(&snapshot.spectral_morphs);
+        self.click_reducers.clone_from(&snapshot.click_reducers);
+        self.spectral_denoisers
+            .clone_from(&snapshot.spectral_denoisers);
+        self.phasers.clone_from(&snapshot.phasers);
+        self.highpasses.clone_from(&snapshot.highpasses);
+        self.resonants.clone_from(&snapshot.resonants);
+        self.convolutions.clone_from(&snapshot.convolutions);
+        self.bitcrushers.clone_from(&snapshot.bitcrushers);
+        self.octaves.clone_from(&snapshot.octaves);
+        self.limiters.clone_from(&snapshot.limiters);
+        self.transients.clone_from(&snapshot.transients);
+        self.multibands.clone_from(&snapshot.multibands);
+        self.mixers.clone_from(&snapshot.mixers);
+        self.gates.clone_from(&snapshot.gates);
+        self.expansion_gains.clone_from(&snapshot.expansion_gains);
+        self.alignment.clone_from(&snapshot.alignment);
+        self.control_delays.clone_from(&snapshot.control_delays);
+        self.ended.clone_from(&snapshot.ended);
+        self.stopped = snapshot.stopped;
+        Ok(())
+    }
+
     pub(super) fn export_processors<'py>(
         &self,
         py: Python<'py>,

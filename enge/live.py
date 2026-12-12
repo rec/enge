@@ -7,7 +7,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict
 from ufor import audio_effects, instrument_trace
 
-from . import _native, effects, fm, noise, sample_instrument, synth
+from . import _native, effects, fm, live_sampler, noise, sample_instrument, synth
 
 
 class LiveEngineSnapshot(BaseModel, frozen=True):
@@ -72,7 +72,7 @@ class NativeLiveEngine:
         )
         self.maximum_block_frames = maximum_block_frames
         self.effect_chain = effect_chain
-        self.runtime = (
+        self._runtime: _native.LiveRuntime | None = (
             _native.LiveRuntime(
                 [s.runtime for s in generated.values()],
                 maximum_block_frames,
@@ -87,14 +87,16 @@ class NativeLiveEngine:
                 action_capacity,
             )
         )
-        for source in sources.values():
-            if isinstance(source, sample_instrument.PersistentSampler):
-                source.add_to_native_live(
-                    self.runtime, batch_capacity, maximum_block_frames
-                )
+        slots = {
+            n: live_sampler.prepare_slots(
+                s, self.runtime, batch_capacity, maximum_block_frames
+            )
+            for n, s in sources.items()
+            if isinstance(s, sample_instrument.PersistentSampler)
+        }
         if effect_chain is not None:
             source_routes = {
-                n: list(s.native_sources.values())
+                n: list(slots[n][0].values())
                 if isinstance(s, sample_instrument.PersistentSampler)
                 else [self.source_indices[n]]
                 for n, s in self.sources.items()
@@ -115,8 +117,27 @@ class NativeLiveEngine:
             effects.configure_native_generators(self.runtime, effect_chain)
             self.channels = effect_chain.channels.copy()
         self.frame = 0
-        for source in self.sources.values():
+        for name, source in self.sources.items():
+            if isinstance(source, sample_instrument.PersistentSampler):
+                (
+                    source.native_sources,
+                    source.native_controls,
+                    source.native_generators,
+                ) = slots[name]
+                if source.effect_buses:
+                    source.effect_buses.clear()
+                    source._native_bus_owner = True
             source.live_owned = True
+
+    @property
+    def runtime(self) -> _native.LiveRuntime:
+        if self._runtime is None:
+            raise synth.EngineError("Native live engine is closed")
+        return self._runtime
+
+    def close(self) -> None:
+        """Release native queues and DSP state on the creating thread."""
+        self._runtime = None
 
     def advance_into(
         self,
@@ -146,6 +167,8 @@ class NativeLiveEngine:
                 "shape (frames, channels)"
             )
         host = _validate_host_inputs(self.host_widths, host_inputs, end - start)
+        if any(np.shares_memory(output, v) for v in host.values()):
+            raise synth.EngineError("Native live output overlaps a host input")
         if self.effect_chain is None and effect_actions:
             raise synth.EngineError(
                 "Native live effect actions require a host effect chain"
@@ -295,12 +318,7 @@ class LiveEngine:
         if self.effects is None and effect_actions:
             raise synth.EngineError("Live engine has no effect chain")
         if self.effects is not None:
-            if end - start > self.effects.definition.definition.maximum_block_frames:
-                raise synth.EngineError("Effect block exceeds its prepared maximum")
-            if effect_actions:
-                effects.native_live_actions(
-                    self.effects.definition, effect_actions, start, end
-                )
+            self.effects.prepare_actions(effect_actions, start, end)
         if any(
             a.tick < start or a.tick >= end for batch in actions.values() for a in batch
         ):

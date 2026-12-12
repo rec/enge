@@ -8,8 +8,9 @@ import pytest
 from test_live import native_oscillator_runtime
 from test_synth import check_audio
 from ufor.envelfo import Patch
+from ufor.samples.processing import SoundSettings
 
-from enge import _native
+from enge import _native, synth
 
 
 @pytest.mark.parametrize(
@@ -122,6 +123,40 @@ def test_authored_patch_expansion_keeps_prepared_generator_slot_order() -> None:
         patch_binding_order=["shape", "patch-gesture-spare", "patch-gesture-clock"],
     )
     assert prepared[9] == {"patch-gesture-spare": 0, "patch-gesture-clock": 1}
+
+
+def test_distinct_patch_children_cannot_share_a_flattened_name() -> None:
+    context = json.loads(binding_context())
+    context["bindings"][0]["reference"] = "a-b"
+    context["bindings"].append(
+        context["bindings"][0] | {"name": "other", "reference": "a"}
+    )
+    modulation = context["modulation"]
+    modulation["sources"].append(modulation["sources"][0] | {"name": "other"})
+    modulation["routes"].append(
+        modulation["routes"][0] | {"name": "other-gain", "source": "other"}
+    )
+    patches = {
+        p: {
+            "kind": "patch",
+            "envelfos": {c: {"kind": "lfo", "rate": r}},
+            "outputs": {"first": c},
+        }
+        for p, c, r in [("a-b", "c", "1"), ("a", "b-c", "2")]
+    }
+    settings = SoundSettings.model_validate(
+        {"envelfos": patches, "bindings": context["bindings"], "modulation": modulation}
+    )
+    with pytest.raises(synth.EngineError, match="collides: patch-a-b-c"):
+        synth.expand_patch_outputs(settings)
+    with pytest.raises(ValueError, match="collides: patch-a-b-c"):
+        _native.prepare_modulation(
+            48000,
+            json.dumps(context),
+            [(n, json.dumps(p)) for n, p in patches.items()],
+            [(n, p, i, 1, 0, 2) for n, p, i in TARGETS],
+            patch_binding_order=["shape", "other"],
+        )
 
 
 def test_patch_budget_combines_declarations_and_host_metadata() -> None:

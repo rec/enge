@@ -22,6 +22,8 @@ pub(super) fn expand(
     let mut extra = Vec::new();
     let mut additions = BTreeMap::new();
     let mut order = Vec::new();
+    let mut expanded = BTreeSet::new();
+    let mut children = BTreeSet::new();
     for (i, binding) in authored.iter().enumerate() {
         let Binding::Generator(binding) = binding else {
             continue;
@@ -29,6 +31,17 @@ pub(super) fn expand(
         let Body::Patch(parent) = context.generators[binding.reference()].body() else {
             continue;
         };
+        if expanded.insert(binding.reference()) {
+            for (child, _) in parent.envelfos() {
+                let name = child_name(binding.reference(), child.as_str())?;
+                if context.generators.contains_key(&name) || !children.insert(name.clone()) {
+                    return Err(invalid(format!(
+                        "Patch child Envelfo name collides: {}",
+                        name.as_str()
+                    )));
+                }
+            }
+        }
         let output = binding.output().expect("validated Patch output selection");
         let child = &parent
             .outputs()
@@ -37,12 +50,6 @@ pub(super) fn expand(
             .expect("validated Patch output")
             .1;
         let name = child_name(binding.reference(), child.as_str())?;
-        if context.generators.contains_key(&name) {
-            return Err(invalid(format!(
-                "Patch output Envelfo name collides: {}",
-                name.as_str()
-            )));
-        }
         let node = &parent
             .envelfos()
             .iter()
@@ -105,12 +112,6 @@ pub(super) fn expand(
             .map_err(invalid)?
         {
             let name = child_name(parent_name, child.as_str())?;
-            if context.generators.contains_key(&name) {
-                return Err(invalid(format!(
-                    "Patch child Envelfo name collides: {}",
-                    name.as_str()
-                )));
-            }
             let PatchNode::Generator(generator) = nodes[child] else {
                 unreachable!("literal Patch dependency");
             };

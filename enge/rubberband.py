@@ -89,17 +89,19 @@ class RealtimeRubberBand:
         if expected:
             if self._stretcher is None:
                 raise EngineError("Real-time Rubber Band segment is closed")
-            produced = self._stretcher.process(
-                audio, self.source_received + expected == self.source_frames
-            )
+            try:
+                produced = self._stretcher.process(
+                    audio,
+                    self.source_received + expected == self.source_frames,
+                    self.max_buffer_frames - self.buffered_frames,
+                )
+            except OverflowError as error:
+                self.close()
+                raise EngineError(str(error)) from error
             self.source_received += expected
             if len(produced):
                 self._queue.append(produced)
                 self.buffered_frames += len(produced)
-        if self.buffered_frames > self.max_buffer_frames:
-            self._close()
-            self.complete = True
-            raise EngineError("Real-time Rubber Band buffer limit exceeded")
 
         result = np.zeros((self.block_frames, self.channels))
         first = max(self.playhead, self.startup_frames)
@@ -125,11 +127,12 @@ class RealtimeRubberBand:
         self.underrun_frames += remaining
         self.playhead += self.block_frames
         if self.playhead >= self.startup_frames + self.output_frames:
-            self._close()
-            self.complete = True
+            self.close()
         return result
 
-    def _close(self) -> None:
+    def close(self) -> None:
+        """Release the stretcher on its owner thread, including on early stop."""
+        self.complete = True
         self._queue.clear()
         self._queue_offset = 0
         self.buffered_frames = 0

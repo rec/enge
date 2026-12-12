@@ -20,6 +20,11 @@
   submits them to a Rust `LiveRuntime` that processes the audio block.
   Create, use and release the last reference to the native runtime, native
   effects and Rubber Band processors on the same thread. Drop them before
-  that thread exits.
+  that thread exits. If the Python owner must outlive the worker, call
+  `close()` on `NativeLiveEngine`, `OfflineEffects` or `RealtimeRubberBand`
+  on the worker before it exits. Do not retain separate native references.
+  Size block and action capacities for available memory. Preparation checks
+  for overflow and failed scratch allocations. The host sets the memory
+  budget, including sample assets and processor histories.
 - [Configure effects](persistent-effects.md), [modulate their parameters](effect-modulation.md)
   or [stretch audio](rubberband-effects.md).

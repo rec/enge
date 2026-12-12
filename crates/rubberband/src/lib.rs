@@ -1,5 +1,5 @@
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -104,11 +104,13 @@ impl RubberBandRealtimeStretcher {
         self.start_delay
     }
 
+    #[pyo3(signature = (audio, final_block, max_output_frames=None))]
     fn process<'py>(
         &mut self,
         py: Python<'py>,
         audio: PyReadonlyArray2<'_, f64>,
         final_block: bool,
+        max_output_frames: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         if self.ended {
             return Err(PyValueError::new_err("Rubber Band stream is complete"));
@@ -147,10 +149,19 @@ impl RubberBandRealtimeStretcher {
                 )
             } as usize;
             if retrieved == 0 {
-                break;
+                self.ended = true;
+                return Err(PyValueError::new_err("Rubber Band drain made no progress"));
             }
             let skip = self.remaining_delay.min(retrieved);
             self.remaining_delay -= skip;
+            if max_output_frames
+                .is_some_and(|limit| retrieved - skip > limit - output.len() / self.channels)
+            {
+                self.ended = true;
+                return Err(PyOverflowError::new_err(
+                    "Real-time Rubber Band buffer limit exceeded",
+                ));
+            }
             self.buffers.append(&mut output, skip, retrieved);
         }
         let frames = output.len() / self.channels;

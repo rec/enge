@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from fractions import Fraction
 from functools import cached_property
-from math import ceil, exp, floor, fsum, isfinite, pow, prod, sqrt
+from math import ceil, exp, floor, fsum, pow, prod, sqrt
 from typing import Literal
 
 import numpy as np
@@ -61,6 +61,7 @@ from .click_reducer import ClickReducerState
 from .convolution import ConvolutionState
 from .dynamics import GateState
 from .effect_controls import EffectControlPlan
+from .effect_snapshot import validate_snapshot
 from .frequency_shifter import FrequencyShifterState
 from .highpass import HighpassState
 from .lfo import parabolic_wave
@@ -445,6 +446,8 @@ class OfflineEffects:
         self.frame = 0
         self.ended_inputs: dict[str, int] = {}
         self.stopped_at: int | None = None
+        self.failed = False
+        self.closed = False
         self._generator_release_ordinal = 0
         self._main_input = next(
             i.name
@@ -649,6 +652,47 @@ class OfflineEffects:
                 for n, p in definition.plate_reverb_settings.items()
             }
 
+    def close(self) -> None:
+        """Release the native graph on the creating thread."""
+        self.native_runtime = None
+        self.closed = True
+
+    def prepare_actions(
+        self, actions: list[audio_effects.EffectAction], start: int, end: int
+    ) -> np.ndarray:
+        """Check an ordered nonempty block before advancing any input source."""
+        if self.closed:
+            raise EngineError("Effect renderer is closed")
+        if self.failed:
+            raise EngineError("Restore failed effects before advancing")
+        if start != self.frame or end < start:
+            raise EngineError("Effect advance must be contiguous")
+        if end - start > self.definition.definition.maximum_block_frames:
+            raise EngineError("Effect block exceeds its prepared maximum")
+        if not actions:
+            return np.empty((0, 6))
+        if start == end:
+            raise EngineError("Zero-frame effect calls cannot contain actions")
+        if any(a.tick < start or a.tick >= end for a in actions):
+            raise EngineError("Effect action is outside the render interval")
+        if any(
+            (b.tick, b.ordinal) <= (a.tick, a.ordinal)
+            for a, b in zip(actions, actions[1:], strict=False)
+        ):
+            raise EngineError("Effect actions must be strictly ordered")
+        try:
+            ended = set(self.ended_inputs)
+            for action in actions:
+                if isinstance(action, audio_effects.InputEndAction):
+                    if action.input in ended:
+                        raise ValueError(f"Effect input {action.input} already ended")
+                    ended.add(action.input)
+            return native_live_actions(self.definition, actions, start, end)
+        except ValueError as error:
+            raise EngineError(
+                f"Effect processing failed in block at frame {start}"
+            ) from error
+
     def advance(
         self,
         inputs: dict[str, np.ndarray],
@@ -657,12 +701,9 @@ class OfflineEffects:
         end: int,
     ) -> np.ndarray:
         """Process `[start, end)`; every input covers that exact frame interval."""
-        if start != self.frame or end < start:
-            raise EngineError("Effect advance must be contiguous")
+        encoded = self.prepare_actions(actions, start, end)
         frames = end - start
         graph = self.definition.definition
-        if frames > graph.maximum_block_frames:
-            raise EngineError("Effect block exceeds its prepared maximum")
         expected = {i.name: len(i.channels) for i in graph.inputs}
         if inputs.keys() != expected.keys():
             raise EngineError("Effect inputs do not match the prepared graph")
@@ -673,24 +714,14 @@ class OfflineEffects:
                 raise EngineError(f"Invalid effect input {name}")
             source_audio[name] = value
         if frames == 0:
-            if actions:
-                raise EngineError("Zero-frame effect calls cannot contain actions")
             return np.zeros((0, len(self.definition.channels)))
-        if any(a.tick < start or a.tick >= end for a in actions):
-            raise EngineError("Effect action is outside the render interval")
-        if any(
-            (b.tick, b.ordinal) <= (a.tick, a.ordinal)
-            for a, b in zip(actions, actions[1:], strict=False)
-        ):
-            raise EngineError("Effect actions must be strictly ordered")
         try:
             if self.native_runtime is not None:
                 self._native_state_changed = True
                 output, stopped_at = self.native_runtime.render_block(
                     start,
                     list(source_audio.values()),
-                    self.definition.native_graph,
-                    [a.model_dump_json() for a in actions],
+                    encoded,
                     self.drained,
                 )
                 for action in actions:
@@ -719,18 +750,22 @@ class OfflineEffects:
                     else:
                         output[i] = audio
         except (ValueError, FloatingPointError) as error:
-            self.stopped_at = start
+            self.failed = True
             raise EngineError(
                 f"Effect processing failed in block at frame {start}"
             ) from error
         if not np.all(np.isfinite(output)):
-            self.stopped_at = start
+            self.failed = True
             output.fill(0)
             raise EngineError(f"Non-finite effect output in block at frame {start}")
         self.frame = end
         return output
 
     def snapshot(self) -> EffectSnapshot:
+        if self.closed:
+            raise EngineError("Effect renderer is closed")
+        if self.failed:
+            raise EngineError("Restore failed effects before taking a snapshot")
         controls = self.controls
         processors = self.processors
         if self._plate_reverbs:
@@ -758,289 +793,9 @@ class OfflineEffects:
         ).model_copy(deep=True)
 
     def restore(self, snapshot: EffectSnapshot) -> None:
-        if (
-            snapshot.definition != self.definition.definition
-            or snapshot.sample_rate != self.definition.sample_rate
-            or snapshot.tempo_map != self.definition.tempo_map
-            or snapshot.audio_digests != self.definition.audio_digests
-        ):
-            raise EngineError("Snapshot belongs to different prepared effects")
-        layouts = self.definition.layouts
-        for processor in self.definition.definition.processors:
-            if isinstance(processor, audio_effects.HysteresisDistortion):
-                memory = snapshot.processors[processor.name].hysteresis_distortion
-                width = self.definition.hysteresis_distortion_kernels[
-                    processor.name
-                ].state_width
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(len(row) != width for row in memory)
-                ):
-                    raise EngineError("Invalid hysteresis distortion snapshot")
-            if isinstance(processor, audio_effects.Rectifier):
-                memory = snapshot.processors[processor.name].rectifier
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(len(row) != rectifier.STATE_WIDTH for row in memory)
-                ):
-                    raise EngineError("Invalid rectifier snapshot")
-            if isinstance(processor, audio_effects.SympatheticStrings):
-                memory = snapshot.processors[processor.name].sympathetic_strings
-                if (
-                    memory is None
-                    or len(memory)
-                    != len(self.definition.sympathetic_strings_settings[processor.name])
-                    or any(
-                        len(row) != sympathetic_strings.STATE_WIDTH for row in memory
-                    )
-                ):
-                    raise EngineError("Invalid sympathetic strings snapshot")
-            if isinstance(processor, audio_effects.OversampledCompressor):
-                memory = snapshot.processors[processor.name].oversampled_compressor
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(
-                        len(row) != oversampled_compressor.STATE_WIDTH for row in memory
-                    )
-                ):
-                    raise EngineError("Invalid oversampled compressor snapshot")
-            if isinstance(processor, audio_effects.OversampledGate):
-                memory = snapshot.processors[processor.name].oversampled_gate
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(
-                        len(row) != oversampled_gate.STATE_WIDTH
-                        or row[-2] not in (0, 1)
-                        or not (row[-1].is_integer() and 0 <= row[-1] < 2**31)
-                        for row in memory
-                    )
-                ):
-                    raise EngineError("Invalid oversampled gate snapshot")
-            if isinstance(processor, audio_effects.PeakFollowerLimiter):
-                memory = snapshot.processors[processor.name].peak_follower_limiter
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(
-                        len(row) != peak_follower_limiter.STATE_WIDTH for row in memory
-                    )
-                ):
-                    raise EngineError("Invalid peak follower limiter snapshot")
-            if isinstance(processor, audio_effects.AutoPan):
-                phase = snapshot.processors[processor.name].auto_pan_phase
-                if phase is None or not 0 <= np.float32(phase) < 1:
-                    raise EngineError("Invalid auto-pan snapshot")
-            if isinstance(processor, audio_effects.Lofi):
-                memory = snapshot.processors[processor.name].lofi
-                if (
-                    memory is None
-                    or len(memory) != len(layouts[processor.name])
-                    or any(
-                        len(row) != lofi.STATE_WIDTH or not 0 <= row[-1] < 1
-                        for row in memory
-                    )
-                ):
-                    raise EngineError("Invalid LoFi snapshot")
-            if isinstance(processor, audio_effects.Equalizer):
-                memory = snapshot.processors[processor.name].filter_states
-                channels = len(layouts[processor.name])
-                if len(memory) != len(processor.bands) or any(
-                    len(b.integrators) != channels
-                    or any(
-                        len(row) != 2 or not all(map(isfinite, row))
-                        for row in b.integrators
-                    )
-                    for b in memory
-                ):
-                    raise EngineError("Invalid equalizer snapshot")
-                continue
-            if isinstance(processor, audio_effects.DynamicEQ):
-                state = snapshot.processors[processor.name]
-                dynamic_eq.validate_state(
-                    state.filter_states,
-                    state.reduction_db,
-                    len(layouts[processor.name]),
-                )
-                continue
-            if isinstance(processor, audio_effects.MultibandCompressor):
-                state = snapshot.processors[processor.name].multiband
-                if state is None:
-                    raise EngineError("Missing multiband snapshot")
-                multiband.validate_state(state, len(layouts[processor.name]))
-                continue
-            if isinstance(processor, audio_effects.CapturedBuffer):
-                state = snapshot.processors[processor.name].captured_buffer
-                if state is None:
-                    raise EngineError("Missing captured buffer snapshot")
-                captured_buffer.validate_state(
-                    state,
-                    captured_buffer.window_frames(
-                        processor.window_seconds, self.definition.sample_rate
-                    ),
-                    len(layouts[processor.name]),
-                    processor.mode,
-                    processor.maximum_pending_actions,
-                    snapshot.frame,
-                )
-                continue
-            if isinstance(processor, audio_effects.Looper):
-                state = snapshot.processors[processor.name].looper
-                if state is None:
-                    raise EngineError("Missing looper snapshot")
-                looper.validate_state(
-                    state,
-                    looper.recording_frames(
-                        processor.maximum_recording_seconds, self.definition.sample_rate
-                    ),
-                    len(layouts[processor.name]),
-                    processor.maximum_pending_actions,
-                    snapshot.frame,
-                )
-                continue
-            if isinstance(processor, audio_effects.SpectralFreeze):
-                state = snapshot.processors[processor.name].spectral_freeze
-                if state is None:
-                    raise EngineError("Missing spectral freeze snapshot")
-                spectral_freeze.validate_state(
-                    state, len(layouts[processor.name]), snapshot.frame
-                )
-                continue
-            if isinstance(processor, audio_effects.SpectralBlur):
-                state = snapshot.processors[processor.name].spectral_blur
-                if state is None:
-                    raise EngineError("Missing spectral blur snapshot")
-                spectral_blur.validate_state(
-                    state,
-                    len(layouts[processor.name]),
-                    snapshot.frame,
-                    processor.time_hops,
-                )
-                continue
-            if isinstance(processor, audio_effects.TransientShaper):
-                state = snapshot.processors[processor.name].transient
-                if state is None:
-                    raise EngineError("Missing transient shaper snapshot")
-                TransientState.model_validate(state.model_dump())
-                continue
-            if isinstance(processor, audio_effects.Limiter):
-                state = snapshot.processors[processor.name].limiter
-                if state is None:
-                    raise EngineError("Missing limiter snapshot")
-                limiter.validate_state(
-                    state,
-                    audio_effects.processor_latency(
-                        processor, self.definition.sample_rate
-                    ),
-                    len(layouts[processor.name]),
-                )
-                continue
-            if isinstance(processor, audio_effects.OctaveDivider):
-                state = snapshot.processors[processor.name].octave
-                if state is None:
-                    raise EngineError("Missing octave divider snapshot")
-                octave.validate_state(state, len(layouts[processor.name]))
-                continue
-            if isinstance(processor, audio_effects.SpectralDelay):
-                state = snapshot.processors[processor.name].spectral_delay
-                if state is None:
-                    raise EngineError("Missing spectral delay snapshot")
-                spectral_delay.validate_state(
-                    state, len(layouts[processor.name]), snapshot.frame, processor.bands
-                )
-                continue
-            if isinstance(processor, audio_effects.SpectralMorph):
-                state = snapshot.processors[processor.name].spectral_morph
-                if state is None:
-                    raise EngineError("Missing spectral morph snapshot")
-                spectral_morph.validate_state(
-                    state, len(layouts[processor.name]), snapshot.frame
-                )
-                continue
-            if isinstance(processor, audio_effects.ClickReducer):
-                memory = snapshot.processors[processor.name].click_reducer
-                channels = len(layouts[processor.name])
-                if (
-                    memory is None
-                    or len(memory.previous) != channels
-                    or len(memory.center) != channels
-                ):
-                    raise EngineError("Invalid click reducer snapshot")
-                continue
-            if isinstance(processor, audio_effects.PitchTracker):
-                memory = snapshot.processors[processor.name].pitch_tracker
-                settings = self.definition.pitch_settings[processor.name]
-                if (
-                    memory is None
-                    or len(memory.history) != pitch_tracker.WINDOW
-                    or memory.samples_in_group >= settings.group
-                ):
-                    raise EngineError("Invalid pitch tracker snapshot")
-                continue
-            if isinstance(processor, audio_effects.SpectralDenoiser):
-                memory = snapshot.processors[processor.name].spectral_denoiser
-                if memory is None:
-                    raise EngineError("Missing spectral denoiser snapshot")
-                spectral_transform.validate_state(
-                    memory, len(layouts[processor.name]), snapshot.frame
-                )
-                continue
-            if isinstance(processor, audio_effects.Bitcrusher):
-                state = snapshot.processors[processor.name].bitcrusher
-                if (
-                    state is None
-                    or type(state.remaining) is not int
-                    or len(state.held) != len(layouts[processor.name])
-                    or not 0 <= state.remaining <= 65535
-                    or any(not isfinite(v) or abs(v) > 1 for v in state.held)
-                ):
-                    raise EngineError("Invalid bitcrusher snapshot")
-                continue
-            if isinstance(processor, audio_effects.Convolution):
-                state = snapshot.processors[processor.name].convolution
-                if state is None:
-                    raise EngineError("Missing convolution snapshot")
-                convolution.validate_state(
-                    state, self.definition.convolutions[processor.name]
-                )
-                continue
-            if isinstance(processor, audio_effects.ResonantDelay):
-                state = snapshot.processors[processor.name].resonant_delay
-                frames, _ = self.resonant_tunings[processor.name]
-                channels = len(layouts[processor.name])
-                if (
-                    state is None
-                    or len(state.history) != frames
-                    or not 0 <= state.write < frames
-                    or any(
-                        len(r) != channels or not all(isfinite(v) for v in r)
-                        for r in state.history
-                    )
-                    or any(
-                        len(f.memory) != channels
-                        or not all(isfinite(v) for v in f.memory)
-                        for f in (state.tuning, state.damping)
-                    )
-                ):
-                    raise EngineError("Invalid resonant delay snapshot")
-                continue
-            if not isinstance(
-                processor, (audio_effects.TapDelay, audio_effects.MatrixDelay)
-            ):
-                continue
-            state = snapshot.processors[processor.name].tap_delay
-            if state is None or (state.damping is not None) != (
-                processor.damping_hz is not None
-            ):
-                raise EngineError("Tap damping preparation differs from snapshot")
-            if state.damping is not None and (
-                len(state.damping.memory) != len(layouts[processor.name])
-                or not all(isfinite(v) for v in state.damping.memory)
-            ):
-                raise EngineError("Invalid tap damping memory")
+        if self.closed:
+            raise EngineError("Effect renderer is closed")
+        validate_snapshot(self.definition, snapshot, self.resonant_tunings)
         snapshot = snapshot.model_copy(deep=True)
         if self.native_runtime is not None:
             ramps: list[tuple[int, int, float, float, int, int]] = []
@@ -1095,6 +850,7 @@ class OfflineEffects:
         self._native_state_changed = False
         self.ended_inputs = snapshot.ended_inputs
         self.stopped_at = snapshot.stopped_at
+        self.failed = False
         self._generator_release_ordinal = snapshot.generator_release_ordinal
         self.modulated = {}
         self.delayed = {}
@@ -1181,11 +937,7 @@ class OfflineEffects:
 
     def _apply(self, action: audio_effects.EffectAction) -> None:
         graph = self.definition.definition
-        if self.native_runtime is None:
-            self.definition.native_graph.validate_actions([action.model_dump_json()])
         if isinstance(action, audio_effects.InputEndAction):
-            if action.input in self.ended_inputs:
-                raise ValueError(f"Effect input {action.input} already ended")
             self.ended_inputs[action.input] = action.tick
             if action.input == self._main_input:
                 self._generator_release_ordinal = action.ordinal + 1

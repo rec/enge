@@ -14,11 +14,45 @@ The oscillator, FM, and noise runtimes retain voices, controls, LFOs, filters,
 routing, and snapshots in Rust. Their `process_actions_into` entry point writes
 to caller-owned output. This does not establish an allocation-free contract for
 every supported profile; the Patch migration and remaining qualification are
-detailed below. The fixed-size action queue uses `rtrb`, publishes whole batches,
-and drains only the batch prefix visible when draining starts.
+detailed below. The exclusive owner publishes complete batches into the
+same preallocated action storage the callback reads. Each submission
+consumes one batch per 64 rows, rounded up. Both row and batch limits
+apply until the callback consumes the block.
 Control ramps and instrument/part/trigger context storage are owned by the shared
 native `ControlBank`; its storage is prepared before processing and retained in
 generated-source snapshots.
+
+### Native action rows
+
+The internal float64 layout is frame offset, opcode, target and three
+payload fields. Offsets are relative to the block and nondecreasing.
+Targets, opcodes, slot indices and frame counts are integers. The source
+type selects the opcode column. A blank entry means unsupported.
+
+| Generated | Sampler | Target | Payload |
+| --- | --- | --- | --- |
+| 0 | 0 | Voice | Frequency or step, gain, phase or sample offset. Noise uses two seed words and gain. |
+| 1, 2 | 1, 2 | Voice | Release or immediate stop |
+| 3 | 3 | Voice | Frequency or step, gain, ramp frames (zero for samples) |
+| 4 | 7 | Control | Value, context |
+| 5 | 8 | Voice | Part and trigger contexts |
+| 6 | 9 | Context | Context kind |
+| 7 | 10 | Context | Control slot, initial value |
+| 14 | 11 | Voice | Event source, value |
+| 8 | 12 | Instrument LFO | Command, argument |
+| 9, 10, 11 | 13, 14, 15 | Voice | Envelope, stage or LFO slot, command, argument |
+| 12 | 16 | Voice | Stream key low and high words |
+| 13 | | Voice | Amplitude source, command, argument |
+| | 4 | Voice | Amplitude command, argument |
+| | 5, 6 | Voice | Fade duration or start delay in frames |
+| | 17 | Voice | Captured release time constant |
+| | 18, 19 | Voice | Playback bounds and terminal position, or loop bounds and crossfade |
+| | 20 | Pressure lane | Value, context |
+
+Effect opcode 0 targets a processor and carries parameter slot, value
+and ramp frames. Slot 2 controls bypass. Opcode 1 sets freeze, 2 ends
+an input and 3 stops the graph. Opcodes 4 and 5 capture and release.
+Opcode 6 carries a looper command. See the [effect encoder](../src/effects/preparation.rs).
 
 ### Patch scheduler allocation boundary
 
@@ -46,7 +80,7 @@ qualify the complete sample-source path or establish hardware deadlines.
 
 The opt-in `allocation-audit` Cargo feature counts Rust allocations,
 reallocations and deallocations on the processing thread while
-`LiveRuntime::process` drains queues, renders sources, mixes and applies effects.
+`LiveRuntime::process` consumes actions, renders sources, mixes and applies effects.
 It excludes preparation, Python action admission, GIL transitions, output copying
 and snapshot creation/restoration. A Rust positive-control test verifies that all
 three counters detect heap operations. Successful and failed callback totals are
@@ -119,8 +153,8 @@ allocation-free requirement; the summarizer only aggregates the measurements.
 `LiveRuntime` owns processing for generated and sampled sources. It owns
 cloned oscillator, FM, and noise runtimes, immutable sample assets and traversal
 cursors, one bounded action queue per source, and preallocated source/mix/output
-scratch. Its processing body releases the GIL, captures each queue's published
-prefix at entry, advances a prepared gain/multiply/filter/granulator graph with
+scratch. Its processing body releases the GIL, consumes the admitted rows,
+advances a prepared gain/multiply/filter/granulator graph with
 exact sample-offset parameter ramps, and latches failures before copying output
 to NumPy. The graph's parameters, recursive filters, circular grain history,
 active grain pool, and ramps participate in snapshots.
@@ -146,8 +180,8 @@ The complete `LiveEngine` path is not yet ready for a system audio callback:
   The live adapter now prepares the supported graph once and encodes parameter
   and bypass actions into bounded batches, but `LiveEngine` does not yet own and
   submit those batches.
-- The Python `ActionQueue` binding is a deterministic single-thread harness.
-  A native host must own the `rtrb` producer and consumer on separate threads.
+- The admission and processing tests exercise the same bounded queues as playback.
+  Submission requires exclusive access to the runtime.
 
 `NativeLiveEngine` is the control-side harness for all four source families. It
 validates and encodes oscillator, FM, noise, and supported sampler trace actions

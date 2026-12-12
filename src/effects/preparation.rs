@@ -93,14 +93,6 @@ impl PreparedEffectGraph {
         ))
     }
 
-    fn validate_actions(&self, documents: Vec<String>) -> PyResult<()> {
-        for document in documents {
-            let action = codec::parse_effect_action(&document, Format::Json).map_err(invalid)?;
-            self.topology.validate_action(&action).map_err(invalid)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn encode_actions<'py>(
         &self,
         py: Python<'py>,

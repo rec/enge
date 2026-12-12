@@ -367,7 +367,7 @@ allocation-free device callback API.
 
 Give each live engine fresh, distinct sources. Each source belongs to one
 engine for its lifetime. Submit one action list per source for each block.
-The native engine checks the complete submission against both queue slots
+The native engine checks the complete submission against both batch slots
 and action capacity before publishing any rows. Correct rejected submissions
 and retry at the same frame.
 
@@ -380,6 +380,10 @@ partially consumed batches from the abandoned timeline. Rejected restoration
 leaves both state and queued actions untouched. Hosts must resubmit any events
 they want to apply after restoration. The Python owners reject further
 advances after a processing failure until you restore a good checkpoint.
+The same recovery rule applies to `OfflineEffects`. Rejected input and
+action validation leave its frame retryable. A processing failure sets
+`failed` and prevents snapshots until restore. Use `drained` for normal
+tail completion.
 
 ## Development and release testing
 

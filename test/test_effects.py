@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -342,7 +343,10 @@ def test_effect_advance_enforces_prepared_blocks_and_allows_noop() -> None:
         renderer.advance({"main": np.zeros((4097, 2))}, [], 0, 4097)
 
 
-def test_effect_preparation_rejects_out_of_domain_actions_in_both_paths() -> None:
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+def test_effect_preparation_rejects_out_of_domain_actions_in_both_paths(
+    backend: Literal["numpy", "native"],
+) -> None:
     graph = gain_graph(maximum_block_frames=48000)
     prepared = effects.prepare(graph, 48000)
     action = audio_effects.ParameterAction(
@@ -354,12 +358,33 @@ def test_effect_preparation_rejects_out_of_domain_actions_in_both_paths() -> Non
     )
     with pytest.raises(ValueError, match="outside its domain"):
         effects.native_live_actions(prepared, [action], 0, 48000)
+    renderer = effects.OfflineEffects(prepared, backend)
+    inputs = {"main": np.ones((48000, 2))}
     with pytest.raises(effects.EngineError, match="Effect processing failed") as error:
-        effects.OfflineEffects(prepared).advance(
-            {"main": np.zeros((48000, 2))}, [action], 0, 48000
-        )
+        renderer.advance(inputs, [action], 0, 48000)
     assert isinstance(error.value.__cause__, ValueError)
     assert "outside its domain" in str(error.value.__cause__)
+    assert not renderer.drained
+    np.testing.assert_allclose(renderer.advance(inputs, [], 0, 48000), 10 ** (-6 / 20))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "native"])
+def test_effect_overflow_requires_restore(backend: Literal["numpy", "native"]) -> None:
+    renderer = effects.OfflineEffects(effects.prepare(gain_graph(6), 48000), backend)
+    checkpoint = renderer.snapshot()
+    inputs = {"main": np.full((1, 2), np.finfo(float).max)}
+    with np.errstate(over="raise"), pytest.raises(effects.EngineError):
+        renderer.advance(inputs, [], 0, 1)
+    assert not renderer.drained
+    with pytest.raises(effects.EngineError, match="Restore"):
+        renderer.snapshot()
+    inputs["main"].fill(0.25)
+    with pytest.raises(effects.EngineError, match="Restore"):
+        renderer.advance(inputs, [], 0, 1)
+    renderer.restore(checkpoint)
+    np.testing.assert_allclose(
+        renderer.advance(inputs, [], 0, 1), 0.25 * 10 ** (6 / 20)
+    )
 
 
 def test_native_live_actions_keep_order_offsets_and_authored_bypass_fade() -> None:

@@ -11,18 +11,55 @@ that revision. Follow-up verification is recorded below.
   checks component frames and rolls back earlier sources on rejection. Rust
   snapshots bind filter order. Regression checks are in
   [test_live.py](../test/test_live.py).
-- 3. Live owners require checkpoint recovery after a processing failure.
-  The offline effects case remains open.
+- 3. Live owners and offline effects require checkpoint recovery after
+  processing fails. Offline effects check the block's actions before
+  advancing. Rejected declarations leave the block retryable.
+- 6. Both expanders reject ambiguous names across bound Patch parents.
+  The shared fixture uses distinct rates with the same flattened name.
+  Each parent is checked once so repeated selections still share a node.
+- 8. Hosts set memory limits. Native action, block and routing scratch
+  checks representable dimensions and uses fallible reservations. No
+  fixed memory ceiling applies. Batch capacity is a counter. Native
+  Python owners can release their runtimes with `close()` on the worker
+  before handing the closed wrapper to another thread. Direct native
+  references must still be dropped on their owner thread. This does not
+  prevent OS overcommit or bound foreign-library and DSP history memory.
+- 9. The real-time Rubber Band drain checks the remaining frame budget
+  before each append and reports a stalled retrieval. A regression
+  exercises the final drain with one frame available.
 - 10 through 15. MIDI dispatch now carries the performance clock and accepts
   an explicit tail in frames. FLAC receives raw PCM directly. Arrangement
   mixing tracks active clips and keeps at most 16 readers open. The shared
   scheduler skips empty spans and decoded assets are hashed through a view.
   The arrangement projection also drops its unused input fields.
+- 16. [Processor validation](../enge/effect_snapshot.py) and
+  [Rust snapshot operations](../src/effects/runtime/state.rs) now sit
+  outside the rendering loops. [Sampler admission](../enge/live_sampler.py)
+  prepares slot maps separately and commits them only after all graphs
+  succeed. Portable and native state still need different representations.
+- 17. The exclusive owner admits complete submissions directly into
+  fallibly reserved action storage. The production boundary replaces
+  the standalone harness and ring buffer. The [row layouts](../doc/live-callback-audit.md#native-action-rows)
+  document opcode and target meanings. Offline and live effects use
+  the same uFor action encoder.
+- 18. Retain uFor's PPQN clock for frames. Its public advance result is
+  rounded and cannot reconstruct rational tempo points. The host therefore
+  integrates only tempo changes for the exact beat map. middy's timed
+  message stream cannot replace merged tick and track-end handling.
+  Keep uFor dependency selection and EnveLFO execution, with the shared
+  collision fixture guarding enge's two host adapters. arpeg has no
+  equivalent performance adapter. No sibling repository changes are needed.
 - 19 through 21. The workflow index distinguishes host responsibilities,
   sampler layers and Patch types. The README drops migration and callback
   history from the introduction. The manual matrix now checks installed
   modules, license files, feature selection and score preparation outside
-  the checkout. The core smoke check passed locally.
+  the checkout. Both core and Rubber Band smoke checks passed locally.
+
+The final macOS routine run with Rubber Band and callback allocation
+checks required passed 2,297 tests with six serialization warnings.
+Release-only qualification and the hosted platform matrix were not run.
+Ruff and Rust formatting passed. The project-wide type and strict Clippy
+checks still report the existing override and lint diagnostics.
 
 ## Fix first
 

@@ -1,93 +1,115 @@
-//! Fixed-size action batches carried by a lock-free SPSC ring buffer.
+//! Prepared action rows owned exclusively by the submitting and rendering runtime.
+//! Each row is [frame offset, opcode, target, payload A, payload B, payload C].
+//! See doc/live-callback-audit.md for the source-specific opcode layouts.
 
-use numpy::{PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
-use rtrb::{Consumer, Producer, RingBuffer};
 
 pub(crate) const BATCH_ACTIONS: usize = 64;
+const WIDTH: usize = 6;
 
-#[derive(Clone)]
-pub(crate) struct ActionBatch {
-    pub(crate) len: usize,
-    pub(crate) actions: [[f64; 6]; BATCH_ACTIONS],
+pub(crate) fn scratch_length(shape: &[usize]) -> PyResult<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |n, &axis| n.checked_mul(axis))
+        .filter(|&n| n <= isize::MAX as usize / size_of::<f64>())
+        .ok_or_else(|| PyValueError::new_err("Scratch capacity overflow"))
 }
 
-#[pyclass(unsendable)]
-pub struct ActionQueue {
-    producer: Producer<ActionBatch>,
-    consumer: Consumer<ActionBatch>,
-    pending: Option<ActionBatch>,
+fn scratch(shape: &[usize]) -> PyResult<Vec<f64>> {
+    let count = scratch_length(shape)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| PyMemoryError::new_err("Cannot allocate callback scratch"))?;
+    values.resize(count, 0.0);
+    Ok(values)
 }
 
-#[pymethods]
-impl ActionQueue {
-    #[new]
-    fn new(batch_capacity: usize) -> PyResult<Self> {
-        if batch_capacity == 0 {
-            return Err(PyValueError::new_err(
-                "Action queue capacity must be positive",
-            ));
-        }
-        let (producer, consumer) = RingBuffer::new(batch_capacity);
+pub(crate) fn zeros<S: numpy::ndarray::IntoDimension>(
+    shape: S,
+) -> PyResult<numpy::ndarray::Array<f64, S::Dim>> {
+    use numpy::ndarray::Dimension;
+    let shape = shape.into_dimension();
+    let values = scratch(shape.slice())?;
+    numpy::ndarray::Array::from_shape_vec(shape, values)
+        .map_err(|_| PyValueError::new_err("Invalid scratch dimensions"))
+}
+
+pub(crate) struct ActionBuffer {
+    rows: Vec<f64>,
+    batches: usize,
+    batch_capacity: usize,
+    action_capacity: usize,
+}
+
+impl ActionBuffer {
+    pub(crate) fn new(action_capacity: usize, batch_capacity: usize) -> PyResult<Self> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(scratch_length(&[action_capacity, WIDTH])?)
+            .map_err(|_| PyMemoryError::new_err("Cannot allocate action scratch"))?;
         Ok(Self {
-            producer,
-            consumer,
-            pending: None,
+            rows,
+            batches: 0,
+            batch_capacity,
+            action_capacity,
         })
     }
 
-    fn push(&mut self, actions: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
-        if actions.shape()[1] != 6
+    pub(crate) fn validate(
+        &self,
+        actions: &PyReadonlyArray2<'_, f64>,
+        failed: bool,
+        subject: &str,
+    ) -> PyResult<()> {
+        if failed {
+            return Err(PyValueError::new_err(
+                "Restore failed live runtime before submission",
+            ));
+        }
+        if actions.shape()[1] != WIDTH
             || actions.shape()[0] == 0
-            || actions.shape()[0] > BATCH_ACTIONS
+            || actions.strides()[1] != size_of::<f64>() as isize
             || actions.as_array().iter().any(|v| !v.is_finite())
         {
-            return Err(PyValueError::new_err("Invalid action batch"));
+            return Err(PyValueError::new_err(format!(
+                "Invalid live {subject} action batch"
+            )));
         }
-        let mut batch = ActionBatch {
-            len: actions.shape()[0],
-            actions: [[0.0; 6]; BATCH_ACTIONS],
-        };
-        for (target, source) in batch.actions.iter_mut().zip(actions.as_array().rows()) {
-            target.copy_from_slice(
-                source
-                    .as_slice()
-                    .ok_or_else(|| PyValueError::new_err("Action batch rows must be contiguous"))?,
-            );
+        if actions.shape()[0] > self.action_capacity - self.rows.len() / WIDTH {
+            return Err(PyValueError::new_err(format!(
+                "Live {subject} actions exceed callback capacity"
+            )));
         }
-        self.producer
-            .push(batch)
-            .map_err(|_| PyValueError::new_err("Action queue capacity exceeded"))
+        if actions.shape()[0].div_ceil(BATCH_ACTIONS) > self.batch_capacity - self.batches {
+            return Err(PyValueError::new_err(format!(
+                "Live {subject} action queue is full"
+            )));
+        }
+        Ok(())
     }
 
-    fn drain_into(&mut self, mut output: PyReadwriteArray2<'_, f64>) -> PyResult<usize> {
-        if !output.is_c_contiguous() || output.shape()[1] != 6 {
-            return Err(PyValueError::new_err("Invalid action queue output"));
-        }
-        let batches = self.consumer.slots() + usize::from(self.pending.is_some());
-        let mut written = 0;
-        for _ in 0..batches {
-            let batch = self
-                .pending
-                .take()
-                .or_else(|| self.consumer.pop().ok())
-                .expect("captured queue boundary");
-            if written + batch.len > output.shape()[0] {
-                self.pending = Some(batch);
-                break;
-            }
-            for action in &batch.actions[..batch.len] {
-                for (column, value) in action.iter().enumerate() {
-                    output.as_array_mut()[[written, column]] = *value;
-                }
-                written += 1;
-            }
-        }
-        Ok(written)
+    pub(crate) fn publish(&mut self, actions: &PyReadonlyArray2<'_, f64>) {
+        self.rows.extend(actions.as_array().iter().copied());
+        self.batches += actions.shape()[0].div_ceil(BATCH_ACTIONS);
     }
 
-    fn queued_batches(&self) -> usize {
-        self.consumer.slots() + usize::from(self.pending.is_some())
+    pub(crate) fn load_offline(&mut self, actions: &PyReadonlyArray2<'_, f64>) -> PyResult<()> {
+        self.clear();
+        self.rows
+            .try_reserve_exact(actions.len())
+            .map_err(|_| PyMemoryError::new_err("Cannot allocate offline action scratch"))?;
+        self.publish(actions);
+        Ok(())
+    }
+
+    pub(crate) fn rows(&self) -> &[f64] {
+        &self.rows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rows.clear();
+        self.batches = 0;
     }
 }

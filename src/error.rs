@@ -9,7 +9,6 @@ pub(crate) enum NativeError {
     Core(engelfo::Error),
     Amplitude(engelfo::Error),
     FilterOutput(usize),
-    CallbackCapacity(&'static str),
     Calculation(CalculationError),
 }
 
@@ -35,9 +34,6 @@ impl From<NativeError> for PyErr {
             NativeError::FilterOutput(frame) => PyValueError::new_err(format!(
                 "Non-finite filter output or state at frame {frame}"
             )),
-            NativeError::CallbackCapacity(subject) => {
-                PyValueError::new_err(format!("Live {subject} actions exceed callback capacity"))
-            }
         }
     }
 }

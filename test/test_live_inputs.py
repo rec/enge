@@ -73,6 +73,17 @@ def test_live_routes_main_or_individual_source_with_named_host_input(
     )
     expected = (dry["one"] if tap else dry["one"] + dry["two"]) * host
     actual = np.empty_like(expected)
+    if isinstance(engine, live.NativeLiveEngine):
+        with pytest.raises(synth.EngineError, match="overlaps"):
+            engine.advance_into(
+                {n: [] for n in actions},
+                [],
+                0,
+                997,
+                host[:997],
+                {"external": host[:997]},
+            )
+        engine.snapshot()
     for start in range(0, 48000, 997):
         end = min(start + 997, 48000)
         engine.advance_into(

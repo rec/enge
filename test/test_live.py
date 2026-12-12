@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -16,22 +17,6 @@ from ufor.segments import Segment
 from ufor.synth_trace import prepare as prepare_trace
 
 from enge import _native, effects, live, noise, synth
-
-
-def test_action_queue_preserves_complete_batches_and_entry_boundary() -> None:
-    queue = _native.ActionQueue(2)
-    first = np.arange(12, dtype=np.float64).reshape(2, 6)
-    second = np.arange(6, dtype=np.float64).reshape(1, 6) + 20
-    queue.push(first)
-    queue.push(second)
-    with np.testing.assert_raises_regex(ValueError, "capacity"):
-        queue.push(second)
-    short = np.empty((1, 6))
-    assert queue.drain_into(short) == 0
-    output = np.empty((3, 6))
-    assert queue.drain_into(output) == 3
-    np.testing.assert_array_equal(output, np.concatenate((first, second)))
-    assert queue.queued_batches() == 0
 
 
 def native_oscillator_runtime(
@@ -102,6 +87,17 @@ def test_native_synth_accepts_close_stopped_beat_anchors() -> None:
     generators.set_beat_clock(tempo_map.model_dump_json())
     engine = _native.LiveRuntime([native_oscillator_runtime(generators)], 1, 64, 1)
     assert engine.active_slots(0) == [False]
+
+
+@pytest.mark.parametrize(
+    ("frames", "actions", "batches"),
+    [(2**62, 64, 1), (64, 2**62, 1)],
+)
+def test_native_capacities_are_bounded_before_allocation(
+    frames: int, actions: int, batches: int
+) -> None:
+    with pytest.raises(ValueError, match="capacity overflow"):
+        _native.LiveRuntime([native_oscillator_runtime()], frames, actions, batches)
 
 
 def test_native_live_runtime_owns_sources_queue_scratch_and_snapshot(
@@ -889,6 +885,25 @@ def test_live_sources_are_exclusive_and_rejected_blocks_are_retryable() -> None:
         engine.advance({"a": []}, [end], 0, 64)
     assert engine.frame == source.frame == 0
     engine.advance({"a": []}, [], 0, 64)
+
+
+def test_closed_native_owners_can_outlive_the_worker() -> None:
+    def prepare_and_close() -> tuple[live.NativeLiveEngine, effects.OfflineEffects]:
+        engine = live.NativeLiveEngine(
+            {"tone": synth.PersistentSynth(synth.prepare(synth_score()))}, 64
+        )
+        renderer = effects.OfflineEffects(
+            effects.prepare(gain_graph(), 48000), "native"
+        )
+        engine.close()
+        renderer.close()
+        return engine, renderer
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        engine, renderer = pool.submit(prepare_and_close).result()
+    for owner in (engine, renderer):
+        with pytest.raises(synth.EngineError, match="closed"):
+            owner.snapshot()
 
 
 def test_native_rejected_late_source_leaves_first_source_retryable() -> None:

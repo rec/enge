@@ -652,6 +652,8 @@ def prepare_score_layout(
 
 def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
     envelfos = dict(voice.envelfos)
+    names = set(envelfos)
+    expanded: set[str] = set()
     bindings = list(voice.bindings)
     sources = list(voice.modulation.sources)
     changed = False
@@ -661,11 +663,16 @@ def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
         parent = envelfos[binding.reference]
         if not isinstance(parent, Patch):
             continue
+        if binding.reference not in expanded:
+            expanded.add(binding.reference)
+            for child_name in parent.envelfos:
+                name = f"patch-{binding.reference}-{child_name}"
+                if name in names:
+                    raise EngineError(f"Patch child Envelfo name collides: {name}")
+                names.add(name)
         assert binding.output is not None
         child_name = parent.outputs[binding.output]
         name = f"patch-{binding.reference}-{child_name}"
-        if name in voice.envelfos:
-            raise EngineError(f"Patch output Envelfo name collides: {name}")
         child = parent.envelfos[child_name]
         if isinstance(
             child, (Sum, Product, Affine, Quantize, Latch, Threshold, Slew)
@@ -693,8 +700,6 @@ def expand_patch_outputs[T: processing.ModulationSettings](voice: T) -> T:
             continue
         for child_name in set(parent.generator_dependencies(outputs)):
             name = f"patch-{parent_name}-{child_name}"
-            if name in voice.envelfos:
-                raise EngineError(f"Patch child Envelfo name collides: {name}")
             child = parent.envelfos[child_name]
             envelfos.setdefault(
                 name,

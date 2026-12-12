@@ -22,7 +22,6 @@ ufor = { git = "ssh://git@github.com/rec/ufor.git", rev = "1762369f613ef6df630c0
 serde_json = "1"
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["extension-module"] }
-rtrb = "0.4.0"
 enge-rubberband = { path = "crates/rubberband", optional = true }
 realfft = "3.5.1"
 sha2 = "0.11"

@@ -200,6 +200,14 @@ def test_realtime_rubberband_requires_each_input_clock_block(
         renderer.advance(audio(256, 1))
 
 
+def test_final_drain_stops_at_remaining_budget(rubberband: object) -> None:
+    stretcher = rubberband.RubberBandRealtimeStretcher(48000, 2, 1.0, 1.0, 48000)
+    with pytest.raises(OverflowError, match="buffer limit"):
+        stretcher.process(audio(), True, 1)
+    with pytest.raises(ValueError, match="complete"):
+        stretcher.process(audio(), True)
+
+
 def test_native_realtime_stretcher_processes_stereo_incrementally(
     rubberband: object, tmp_path: Path
 ) -> None:

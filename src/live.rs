@@ -5,7 +5,7 @@ use crate::band_limited;
 use crate::effects::runtime::{EffectGeneratorMaps, EffectRuntime, EffectSnapshot};
 use crate::error::{NativeError, NativeResult};
 use crate::filters::{FilterBank, Inputs};
-use crate::queue::{ActionBatch, BATCH_ACTIONS};
+use crate::queue::{ActionBuffer, BATCH_ACTIONS, scratch_length, zeros};
 use crate::runtime::controls::{
     CallbackControlInput, CallbackFrame, ControlBank, KEY_PRESSURE_ACTION, control_definitions,
 };
@@ -19,7 +19,6 @@ use numpy::{PyReadonlyArray2, PyReadwriteArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PySequence;
-use rtrb::{Consumer, Producer, RingBuffer};
 use std::f64::consts::TAU;
 use ufor::envelfo::Waveform;
 use ufor::modulation::math::Mapping;
@@ -46,10 +45,7 @@ type SamplerBusDefinition = (
 
 struct Source {
     runtime: SourceRuntime,
-    producer: Producer<ActionBatch>,
-    consumer: Consumer<ActionBatch>,
-    action_scratch: Vec<f64>,
-    action_count: usize,
+    actions: ActionBuffer,
     sends: Vec<(usize, f64)>,
 }
 
@@ -326,6 +322,7 @@ impl LiveRuntime {
         {
             return Err(PyValueError::new_err("Invalid live runtime capacity"));
         }
+        scratch_length(&[maximum_block_frames, runtimes[0].borrow(py).channels()])?;
         let runtimes = runtimes
             .iter()
             .map(|v| {
@@ -348,21 +345,17 @@ impl LiveRuntime {
         let sources = runtimes
             .into_iter()
             .map(|runtime| {
-                let (producer, consumer) = RingBuffer::new(batch_capacity);
-                Source {
+                Ok(Source {
                     runtime: SourceRuntime::Generated(Box::new(runtime)),
-                    producer,
-                    consumer,
-                    action_scratch: vec![0.0; action_capacity * 6],
-                    action_count: 0,
+                    actions: ActionBuffer::new(action_capacity, batch_capacity)?,
                     sends: Vec::new(),
-                }
+                })
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
         Ok(Self {
             sources,
-            source_scratch: Array2::zeros((maximum_block_frames, channels)),
-            output_scratch: Array2::zeros((maximum_block_frames, channels)),
+            source_scratch: zeros((maximum_block_frames, channels))?,
+            output_scratch: zeros((maximum_block_frames, channels))?,
             maximum_block_frames,
             channels,
             action_capacity,
@@ -389,10 +382,11 @@ impl LiveRuntime {
         {
             return Err(PyValueError::new_err("Invalid empty live runtime"));
         }
+        scratch_length(&[action_capacity, 6])?;
         Ok(Self {
             sources: vec![],
-            source_scratch: Array2::zeros((maximum_block_frames, channels)),
-            output_scratch: Array2::zeros((maximum_block_frames, channels)),
+            source_scratch: zeros((maximum_block_frames, channels))?,
+            output_scratch: zeros((maximum_block_frames, channels))?,
             maximum_block_frames,
             channels,
             action_capacity,
@@ -507,11 +501,11 @@ impl LiveRuntime {
             self.sampler_buses.push(SamplerBus {
                 definition,
                 runtime: prepared,
-                output: Array2::zeros((self.maximum_block_frames, 2)),
+                output: zeros((self.maximum_block_frames, 2))?,
             });
         } else {
             self.output_scratch =
-                Array2::zeros((self.maximum_block_frames, prepared.widths[output_source]));
+                zeros((self.maximum_block_frames, prepared.widths[output_source]))?;
             self.effects = Some(prepared);
         }
         Ok(())
@@ -538,15 +532,8 @@ impl LiveRuntime {
         let Some(effects) = &mut self.effects else {
             return Err(PyValueError::new_err("Live runtime has no effect graph"));
         };
-        validate_submission(
-            &effects.producer,
-            &actions,
-            effects.action_count,
-            self.action_capacity,
-            self.failed,
-            "effect",
-        )?;
-        effects.action_count += publish(&mut effects.producer, &actions);
+        effects.actions.validate(&actions, self.failed, "effect")?;
+        effects.actions.publish(&actions);
         Ok(())
     }
 
@@ -703,15 +690,8 @@ impl LiveRuntime {
         let Some(source) = self.sources.get_mut(source) else {
             return Err(PyValueError::new_err("Unknown live runtime source"));
         };
-        validate_submission(
-            &source.producer,
-            &actions,
-            source.action_count,
-            self.action_capacity,
-            self.failed,
-            "source",
-        )?;
-        source.action_count += publish(&mut source.producer, &actions);
+        source.actions.validate(&actions, self.failed, "source")?;
+        source.actions.publish(&actions);
         Ok(())
     }
 
@@ -725,14 +705,7 @@ impl LiveRuntime {
                 .sources
                 .get(index)
                 .ok_or_else(|| PyValueError::new_err("Unknown live runtime source"))?;
-            validate_submission(
-                &source.producer,
-                rows,
-                source.action_count,
-                self.action_capacity,
-                self.failed,
-                "source",
-            )?;
+            source.actions.validate(rows, self.failed, "source")?;
         }
         if let Some(rows) = effects {
             self.submit_effects(rows)?;
@@ -740,7 +713,7 @@ impl LiveRuntime {
         // The single owner holds exclusive access through validation and publication.
         for (index, rows) in sources {
             let source = &mut self.sources[index];
-            source.action_count += publish(&mut source.producer, &rows);
+            source.actions.publish(&rows);
         }
         Ok(())
     }
@@ -1162,14 +1135,11 @@ impl LiveRuntime {
     }
 
     fn snapshot(&self) -> PyResult<LiveRuntimeSnapshot> {
-        if self
-            .sources
-            .iter()
-            .any(|v| v.consumer.slots() != 0 || v.action_count != 0)
+        if self.sources.iter().any(|v| !v.actions.rows().is_empty())
             || self
                 .effects
                 .as_ref()
-                .is_some_and(|v| v.consumer.slots() != 0 || v.action_count != 0)
+                .is_some_and(|v| !v.actions.rows().is_empty())
         {
             return Err(PyValueError::new_err(
                 "Cannot snapshot a live runtime with queued actions",
@@ -1230,13 +1200,11 @@ impl LiveRuntime {
         self.validate_snapshot(snapshot)?;
         for (source, state) in self.sources.iter_mut().zip(&snapshot.sources) {
             source.runtime.restore(state)?;
-            while source.consumer.pop().is_ok() {}
-            source.action_count = 0;
+            source.actions.clear();
         }
         if let (Some(effects), Some(state)) = (&mut self.effects, &snapshot.effects) {
             effects.restore(state)?;
-            while effects.consumer.pop().is_ok() {}
-            effects.action_count = 0;
+            effects.actions.clear();
         }
         for (bus, (_, state)) in self.sampler_buses.iter_mut().zip(&snapshot.sampler_buses) {
             bus.runtime.restore(state)?;
@@ -1386,13 +1354,9 @@ impl LiveRuntime {
             source_values: vec![0.0; source_channels],
             frame: 0,
         };
-        let (producer, consumer) = RingBuffer::new(batch_capacity);
         self.sources.push(Source {
             runtime: SourceRuntime::Sample(Box::new(runtime)),
-            producer,
-            consumer,
-            action_scratch: vec![0.0; self.action_capacity * 6],
-            action_count: 0,
+            actions: ActionBuffer::new(self.action_capacity, batch_capacity)?,
             sends: Vec::new(),
         });
         Ok(self.sources.len() - 1)
@@ -1410,22 +1374,6 @@ impl LiveRuntime {
         if self.failed {
             return Ok(());
         }
-        for source in &mut self.sources {
-            source.action_count = drain_batches(
-                &mut source.consumer,
-                &mut source.action_scratch,
-                self.action_capacity,
-                "source",
-            )?;
-        }
-        if let Some(effects) = &mut self.effects {
-            effects.action_count = drain_batches(
-                &mut effects.consumer,
-                &mut effects.action_scratch,
-                self.action_capacity,
-                "effect",
-            )?;
-        }
         for bus in &mut self.sampler_buses {
             bus.runtime.inputs.fill(0.0);
             bus.output.fill(0.0);
@@ -1439,11 +1387,10 @@ impl LiveRuntime {
                     .expect("owned callback scratch")[..frames * self.channels],
             )
             .expect("validated callback scratch shape");
-            source.runtime.render_into(
-                scratch.view_mut(),
-                &source.action_scratch[..source.action_count * 6],
-            )?;
-            source.action_count = 0;
+            source
+                .runtime
+                .render_into(scratch.view_mut(), source.actions.rows())?;
+            source.actions.clear();
             for &(index, gain) in &source.sends {
                 let bus = &mut self.sampler_buses[index];
                 let pair = bus.definition.2;
@@ -1521,83 +1468,6 @@ impl LiveRuntime {
             .ok_or(NativeError::Message("Live runtime frame overflow"))?;
         Ok(())
     }
-}
-
-fn validate_submission(
-    producer: &Producer<ActionBatch>,
-    actions: &PyReadonlyArray2<'_, f64>,
-    queued: usize,
-    capacity: usize,
-    failed: bool,
-    subject: &str,
-) -> PyResult<()> {
-    if failed {
-        return Err(PyValueError::new_err(
-            "Restore failed live runtime before submission",
-        ));
-    }
-    if actions.shape()[1] != 6
-        || actions.shape()[0] == 0
-        || actions.strides()[1] != size_of::<f64>() as isize
-        || actions.as_array().iter().any(|v| !v.is_finite())
-    {
-        return Err(PyValueError::new_err(format!(
-            "Invalid live {subject} action batch"
-        )));
-    }
-    if actions.shape()[0] > capacity - queued {
-        return Err(PyValueError::new_err(format!(
-            "Live {subject} actions exceed callback capacity"
-        )));
-    }
-    if actions.shape()[0].div_ceil(BATCH_ACTIONS) > producer.slots() {
-        return Err(PyValueError::new_err(format!(
-            "Live {subject} action queue is full"
-        )));
-    }
-    Ok(())
-}
-
-fn publish(producer: &mut Producer<ActionBatch>, actions: &PyReadonlyArray2<'_, f64>) -> usize {
-    let values = actions.as_array();
-    for start in (0..actions.shape()[0]).step_by(BATCH_ACTIONS) {
-        let end = (start + BATCH_ACTIONS).min(actions.shape()[0]);
-        let mut batch = ActionBatch {
-            len: end - start,
-            actions: [[0.0; 6]; BATCH_ACTIONS],
-        };
-        for (target, index) in batch.actions.iter_mut().zip(start..end) {
-            target.copy_from_slice(
-                values
-                    .row(index)
-                    .as_slice()
-                    .expect("validated contiguous action row"),
-            );
-        }
-        assert!(producer.push(batch).is_ok(), "reserved action queue slot");
-    }
-    actions.shape()[0]
-}
-
-fn drain_batches(
-    consumer: &mut Consumer<ActionBatch>,
-    scratch: &mut [f64],
-    action_capacity: usize,
-    subject: &'static str,
-) -> NativeResult<usize> {
-    let batches = consumer.slots();
-    let mut count = 0;
-    for _ in 0..batches {
-        let batch = consumer.pop().expect("captured queue boundary");
-        if count + batch.len > action_capacity {
-            return Err(NativeError::CallbackCapacity(subject));
-        }
-        for action in &batch.actions[..batch.len] {
-            scratch[count * 6..count * 6 + 6].copy_from_slice(action);
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 impl SourceRuntime {
@@ -2164,6 +2034,9 @@ impl SampleRuntime {
 
     fn apply_action(&mut self, action: &[f64], frame: usize) -> NativeResult<()> {
         let kind = action[1] as usize;
+        if action[1] != kind as f64 || action[2] != action[2] as usize as f64 {
+            return Err(NativeError::Message("Invalid live sample action"));
+        }
         if action[1] == KEY_PRESSURE_ACTION as f64 {
             // These events were consumed when preparing the full callback.
             return Ok(());
@@ -2198,7 +2071,7 @@ impl SampleRuntime {
             );
         }
         let voice = action[2] as usize;
-        if action[1] != kind as f64 || action[2] != voice as f64 || voice >= self.active.len() {
+        if voice >= self.active.len() {
             return Err(NativeError::Message("Invalid live sample action"));
         }
         match kind {
