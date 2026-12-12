@@ -73,14 +73,8 @@ restore halfway through a gesture.
 
 ## Audio restoration
 
-### Verify and document each repair
-
-Test on clean speech, percussion and sustained music with known defects
-added. Measure missed defects, false detections and error against the clean
-recording. Check local repairs leave unselected samples unchanged after
-latency compensation. Put a pop across a block boundary and restore mid-pop.
-Compare the result with uninterrupted rendering. Use blind listening on real
-transfers to catch lost detail that synthetic tests miss.
+Use blind listening on real transfers to catch lost detail that synthetic
+tests miss.
 
 ## Analysis, research and exchange
 

@@ -40,23 +40,47 @@ def find_pops(audio: np.ndarray, *, threshold: float = 0.08) -> list[Span]:
     spans = []
     for channel, samples in enumerate(audio.T):
         start = stop = 0
-        triggered = False
+        previous_peak = 0
         for offset in range(1, len(samples) - 1, 512):
             block = samples[offset - 1 : offset + 513]
             residual = np.abs(np.diff(block, n=2))
             background = np.median(residual)
             strong = max(threshold, 12 * background)
             weak = max(threshold / 16, 5 * background)
-            for index in np.flatnonzero(residual >= weak):
+            for index in np.flatnonzero(residual >= strong):
                 frame = offset + int(index)
-                if frame - stop > 96 or not stop:
-                    if triggered:
-                        spans.append(Span(channel=channel, start=start, stop=stop))
-                    start = frame
-                    triggered = False
-                stop = frame + 1
-                triggered = triggered or residual[index] >= strong
-        if triggered:
+                # A drum attack may be much louder than its surrounding block.
+                left = max(0, frame - 49)
+                nearby = np.abs(np.diff(samples[left : frame + 50], n=2))
+                center = frame - left - 1
+                # Check both shoulders separately so a quiet lead-in cannot
+                # mask the sustained energy immediately after an attack.
+                local = max(
+                    (
+                        np.median(s)
+                        for s in (nearby[:center], nearby[center + 1 :])
+                        if len(s) >= 16
+                    ),
+                    default=background,
+                )
+                if residual[index] < 8 * local:
+                    continue
+                # Follow contiguous ringing, but only bridge quiet gaps between
+                # strong edges. Isolated weak peaks may belong to the programme.
+                floor = max(weak, 5 * local)
+                a = b = center
+                while a and nearby[a - 1] >= floor:
+                    a -= 1
+                while b + 1 < len(nearby) and nearby[b + 1] >= floor:
+                    b += 1
+                if stop and frame - previous_peak > 96 and left + a + 1 > stop:
+                    spans.append(Span(channel=channel, start=start, stop=stop))
+                    stop = 0
+                if not stop:
+                    start = left + a + 1
+                previous_peak = frame
+                stop = max(stop, left + b + 2)
+        if stop:
             spans.append(Span(channel=channel, start=start, stop=stop))
     return spans
 

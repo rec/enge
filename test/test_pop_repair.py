@@ -40,12 +40,14 @@ def test_repair_ringing_pop_across_boundary_and_edit_quiet_click(
     damaged[8188:8202, 0] += 0.5
     damaged[8202:8222, 0] += 0.15 * (-0.9) ** np.arange(20)
     damaged[20000, 1] -= 0.7
+    damaged[25100:25180, 1] += 0.6
     damaged[35000, 1] += 0.01
     damaged.setflags(write=False)
     spans = find_pops(damaged)
-    pop, click = spans
+    pop, click, wide = spans
     assert pop.channel == 0 and pop.start <= 8188 and pop.stop >= 8222
     assert click.channel == 1 and click.start <= 20000 < click.stop
+    assert wide.channel == 1 and wide.start <= 25100 and wide.stop >= 25180
     spans.append(Span(channel=1, start=35000, stop=35001))
     repaired, review = repair_pops(damaged, spans)
     assert not review
