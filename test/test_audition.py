@@ -1,10 +1,37 @@
+import wave
 from pathlib import Path
 
 import numpy as np
 import pytest
+from test_rubberband import write_wav
 from test_synth import check_audio
 
 from enge.audition import Audition, Results
+from enge.restoration import learn_noise, reduce_noise
+
+
+@pytest.mark.release_qualification
+def test_blind_surface_noise_trial_on_edison_transfer(tmp_path: Path) -> None:
+    """Run with -s to locate the three listening cues. Keep the key separate."""
+    with wave.open(str(Path(__file__).parent / "data" / "sousa-1909.wav")) as file:
+        original = np.frombuffer(file.readframes(288000), dtype="<i2")[:, None] / 32768
+    profile = learn_noise(original, 0, 6720)
+    repaired = reduce_noise(original, profile, maximum_cut_db=6)
+    # Check the lead-in and the opening phrase separately. Only listening
+    # can establish whether the reduction also obscures musical detail.
+    assert np.std(repaired[:6720]) < 0.9 * np.std(original[:6720])
+    phrase = original[12000:, 0]
+    gain = (phrase @ repaired[12000:, 0]) / (phrase @ phrase)
+    assert 0.97 < gain <= 1
+    trials, key = Audition(original, repaired).abx(1)
+    cues = tmp_path / "listening"
+    cues.mkdir()
+    for cue in ("A", "B", "X"):
+        samples = trials[0].read(cue, 0, len(original))
+        assert np.max(np.abs(samples)) <= 1
+        write_wav(cues / f"{cue}.wav", samples)
+    (tmp_path / "answer.json").write_text(key.model_dump_json(indent=2))
+    print(tmp_path)
 
 
 def test_synchronous_loop_switches_and_reproducible_blind_trials(
