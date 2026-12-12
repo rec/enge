@@ -71,11 +71,6 @@ restore halfway through a gesture.
    granulator's scheduling where possible. Let a pedal freeze the source
    while fingers move independently through it. Bound total grain count.
 
-## Audio restoration
-
-Use blind listening on real transfers to catch lost detail that synthetic
-tests miss.
-
 ## Analysis, research and exchange
 
 - **Exchange edits with a DAW.** Start with aligned Broadcast WAV stems,

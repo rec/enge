@@ -26,3 +26,7 @@ Keep playback volume fixed. Ask which cue matches X, then which version
 preserves the brass attacks, percussion and quiet detail best. Record the
 answers before opening `answer.json`. A single trial can reveal a problem
 but cannot establish statistical significance.
+
+The initial listening trial was inconclusive. No A/B choice was scored.
+The measured reduction in lead-in noise does not establish whether the
+repair preserved quiet musical detail.
