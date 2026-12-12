@@ -5,10 +5,11 @@ import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable
 from contextlib import closing
+from io import BufferedReader
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import BinaryIO, Literal
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel
@@ -250,12 +251,16 @@ def render_midi(
         next_progress = 0
         for start in range(0, frames, block_size):
             end = min(frames, start + block_size)
-            output = np.zeros((end - start, 2))
+            output = None
             for i, (renderer, actions) in enumerate(streams):
                 first = cursors[i]
                 while cursors[i] < len(actions) and actions[cursors[i]].tick < end:
                     cursors[i] += 1
-                output += renderer.advance(actions[first : cursors[i]], start, end)
+                audio = renderer.advance(actions[first : cursors[i]], start, end)
+                if output is None:
+                    output = audio
+                else:
+                    output += audio
             if progress and end >= next_progress:
                 print(
                     f"Rendered {end / performance.sample_rate:.1f}/"
@@ -265,7 +270,7 @@ def render_midi(
                     flush=True,
                 )
                 next_progress = end + 10 * performance.sample_rate
-            yield output
+            yield np.zeros((end - start, 2)) if output is None else output
         if any(r.voices for r, _ in streams):
             raise ValueError(
                 "Render ended with active voices. Check releases or raise tail_frames"
@@ -306,19 +311,20 @@ def write_flac(
         with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
             assert encoder.stdin is not None
             for block in blocks:
-                if (
-                    block.ndim != 2
-                    or block.shape[1] != 2
-                    or not np.all(np.isfinite(block))
-                ):
+                if block.ndim != 2 or block.shape[1] != 2:
                     raise ValueError("FLAC input must be finite stereo audio")
-                if block.size:
-                    peak = max(peak, float(np.max(np.abs(block))))
-                if peak > 1:
-                    raise ValueError(f"Audio exceeds PCM headroom: peak {peak}")
-                pcm = np.rint(block * (2**23 - 1)).astype("<i4", order="C")
-                packed = pcm.view(np.uint8).reshape(-1, 4)[:, :3].copy()
-                encoder.stdin.write(packed)
+                # Bound conversion scratch even when the caller provides a whole song.
+                for start in range(0, len(block), 16384):
+                    chunk = block[start : start + 16384]
+                    level = float(np.max(np.abs(chunk)))
+                    if not np.isfinite(level):
+                        raise ValueError("FLAC input must be finite stereo audio")
+                    peak = max(peak, level)
+                    if peak > 1:
+                        raise ValueError(f"Audio exceeds PCM headroom: peak {peak}")
+                    scaled = np.rint(chunk * (2**23 - 1))
+                    pcm = scaled.astype("<i4", order="C")
+                    encoder.stdin.write(pcm.view(np.uint8).reshape(-1, 4)[:, :3].copy())
         if encoder.returncode:
             raise subprocess.CalledProcessError(encoder.returncode, command)
     return peak
@@ -366,7 +372,22 @@ def _render_arrangement_parts(
 ) -> dict[str, Path]:
     files: dict[str, Path] = {}
     samplers: dict[tuple[str, str], sample_instrument.PreparedSampler] = {}
+    candidates: dict[tuple[str, str, int, int, int], str] = {}
     for index, (path, part) in enumerate(plan.instances.items()):
+        # All instances use the same backend, rate, block size and seed. Share
+        # completed audio only after comparing the complete event sequences.
+        identity = (
+            part.origin,
+            part.score,
+            part.window.start,
+            part.window.end,
+            len(part.events),
+        )
+        previous = candidates.get(identity)
+        if previous is not None and plan.instances[previous].events == part.events:
+            files[path] = files[previous]
+            continue
+        candidates[identity] = path
         score = parse_score(part.score, format="json")
         renderer: (
             sample_instrument.OfflineSampler
@@ -416,14 +437,16 @@ def _render_arrangement_parts(
                     cursor += 1
                 block = renderer.advance(actions[first:cursor], start, end)
                 if end > part.window.start:
-                    block[max(0, part.window.start - start) :].tofile(file)
+                    file.write(
+                        np.ascontiguousarray(block[max(0, part.window.start - start) :])
+                    )
     return files
 
 
 def _arrangement_blocks(
     plan: _ArrangementRender, files: dict[str, Path], block_size: int
 ) -> Generator[np.ndarray]:
-    readers: OrderedDict[str, BinaryIO] = OrderedDict()
+    readers: OrderedDict[Path, BufferedReader] = OrderedDict()
     try:
         yield from _mix_blocks(plan, files, block_size, readers)
     finally:
@@ -435,7 +458,7 @@ def _mix_blocks(
     plan: _ArrangementRender,
     files: dict[str, Path],
     block_size: int,
-    readers: OrderedDict[str, BinaryIO],
+    readers: OrderedDict[Path, BufferedReader],
 ) -> Generator[np.ndarray]:
     frame_bytes = np.dtype(np.float64).itemsize * 2
     upcoming = sorted(enumerate(plan.clips), key=lambda x: x[1].start)
@@ -452,35 +475,47 @@ def _mix_blocks(
             if clip.end > start:
                 active[index] = clip
         # Preserve authored summation order even when placement order differs.
+        previous = None
         for index in sorted(active):
             clip = active[index]
             first = max(start, clip.start)
             last = min(end, clip.end)
             window = plan.instances[clip.part].window
             offset = clip.source_start + first - clip.start - window.start
-            if clip.part not in readers:
-                if len(readers) == 16:
-                    readers.popitem(last=False)[1].close()
-                readers[clip.part] = files[clip.part].open("rb")
-            readers.move_to_end(clip.part)
-            file = readers[clip.part]
-            file.seek(offset * frame_bytes)
-            samples = np.fromfile(file, dtype=np.float64, count=(last - first) * 2)
-            if samples.size != (last - first) * 2:
-                raise OSError(
-                    f"Short read for {clip.part} at frame {offset}, "
-                    f"expected {last - first} frames"
-                )
+            path = files[clip.part]
+            region = (path, offset, last - first)
+            if region != previous:
+                if path not in readers:
+                    if len(readers) == 16:
+                        readers.popitem(last=False)[1].close()
+                    readers[path] = path.open("rb")
+                readers.move_to_end(path)
+                file = readers[path]
+                file.seek(offset * frame_bytes)
+                samples = np.empty((last - first, 2))
+                if file.readinto(samples) != samples.nbytes:
+                    raise OSError(
+                        f"Short read for {clip.part} at frame {offset}, "
+                        f"expected {last - first} frames"
+                    )
+                previous = region
             if clip.track not in mixed:
                 mixed[clip.track] = np.zeros(shape)
             mixed[clip.track][first - start : last - start] += (
-                samples.reshape(-1, 2) * clip.gain
+                samples if clip.gain == 1 else samples * clip.gain
             )
         for bus in plan.buses:
             audio = np.zeros(shape)
             for route in bus.routes:
                 if route.source in mixed:
-                    audio += mixed[route.source] * route.gain
-            mixed[bus.name] = audio * bus.gain
+                    source = mixed[route.source]
+                    audio += source if route.gain == 1 else source * route.gain
+            if bus.gain != 1:
+                audio *= bus.gain
+            mixed[bus.name] = audio
         audio = mixed.get(plan.output)
-        yield np.zeros(shape) if audio is None else audio * plan.gain
+        if audio is None:
+            audio = np.zeros(shape)
+        elif plan.gain != 1:
+            audio *= plan.gain
+        yield audio

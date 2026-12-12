@@ -122,7 +122,9 @@ class Patch(BaseModel, frozen=True):
                         "encoding": "float64-le",
                         "content": {
                             "byte_length": audio.nbytes,
-                            "sha256": sha256(audio.astype("<f8").tobytes()).hexdigest(),
+                            "sha256": sha256(
+                                memoryview(audio.astype("<f8", copy=False))
+                            ).hexdigest(),
                         },
                         "audio": {
                             "timebase": "output",

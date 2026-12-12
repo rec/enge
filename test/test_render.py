@@ -142,7 +142,7 @@ def test_arrangement_renders_independent_instances_and_preroll(
                 {"name": "notes", "score": sequence},
                 *[
                     {"name": n, "score": {"path": "leaf.toml", "sha256": "a" * 64}}
-                    for n in ("one", "two")
+                    for n in ("one", "two", "layer")
                 ],
             ],
             "connections": [
@@ -150,7 +150,7 @@ def test_arrangement_renders_independent_instances_and_preroll(
                     "source": {"part": "notes", "output": "events"},
                     "destination": {"part": n, "input": "performance"},
                 }
-                for n in ("one", "two")
+                for n in ("one", "two", "layer")
             ],
             "tracks": [{"name": n, "stream": audio} for n in ("dry", "wet")],
             "buses": [
@@ -181,6 +181,15 @@ def test_arrangement_renders_independent_instances_and_preroll(
                     "timeline_start": 24000,
                 },
                 {
+                    "name": "layered",
+                    "source": {"part": "layer", "output": "audio"},
+                    "track": "dry",
+                    "source_start": 0,
+                    "source_end": 24000,
+                    "timeline_start": 24000,
+                    "gain": 0.25,
+                },
+                {
                     "name": "repeat",
                     "source": {"part": "one", "output": "audio"},
                     "track": "dry",
@@ -205,6 +214,7 @@ def test_arrangement_renders_independent_instances_and_preroll(
     expected = np.zeros((48000, 2))
     expected[:9600] = actual_leaf[7200:16800] * (0.5 * 0.25 * 0.5 * 0.5)
     expected[19200:43200] = actual_leaf * (0.5 * 0.5 * 0.5 * 0.5 * 0.5)
+    expected[19200:43200] += actual_leaf * (0.25 * 0.25 * 0.5 * 0.5)
     expected[40200:42600] += actual_leaf[960:3360] * (0.5 * 0.25 * 0.5 * 0.5)
     expected = np.rint(expected * (2**23 - 1)) / (2**23 - 1)
     prepared_library = library()
@@ -219,7 +229,7 @@ def test_arrangement_renders_independent_instances_and_preroll(
             block_size=size,
             load_samples=load,
         )
-        assert (report.frames, report.sample_rate, report.notes) == (48000, 48000, 2)
+        assert (report.frames, report.sample_rate, report.notes) == (48000, 48000, 3)
         check_audio(destination.with_suffix(".wav"), decode(destination), expected)
     assert loaded == (["music:/leaf.toml"] * 2 if engine == "sampler" else [])
 

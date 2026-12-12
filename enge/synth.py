@@ -2901,10 +2901,16 @@ def render_actions(
     """Shared half-open scheduling; preserve trace order for equal coordinates."""
     if start != frame or end <= start:
         raise EngineError("advance must continue from the current nonempty interval")
+    if not actions:
+        return render(start, end - start)
     ordered = sorted(actions, key=lambda a: (a.tick, a.ordinal))
-    if any(a.tick < start or a.tick >= end for a in ordered):
+    if ordered[0].tick < start or ordered[-1].tick >= end:
         raise EngineError("actions must belong to the rendered interval")
-    output = np.zeros((end - start, channels), dtype=np.float64)
+    if ordered[-1].tick == start:
+        for action in ordered:
+            apply(action)
+        return render(start, end - start)
+    output = np.empty((end - start, channels), dtype=np.float64)
     cursor = start
     for action in ordered:
         if cursor < action.tick:
@@ -2936,11 +2942,12 @@ def processing_parameters(
             start,
             frames,
         )
-    tuning = values.get(
-        ("processing", "tuning_cents"),
-        np.full(frames, settings.processing.tuning_cents, dtype=np.float64),
-    )
-    gains = values.get(("processing", "amplitude"), np.ones(frames))
+    tuning = values.get(("processing", "tuning_cents"))
+    if tuning is None:
+        tuning = np.full(frames, settings.processing.tuning_cents, dtype=np.float64)
+    gains = values.get(("processing", "amplitude"))
+    if gains is None:
+        gains = np.ones(frames)
     filter_values = np.tile(
         np.array([[f.cutoff_hz, f.q] for f in settings.processing.filters]).reshape(
             -1, 2

@@ -71,7 +71,7 @@ def prepare_audio(
             )
         buffers[name] = PreparedSample.immutable_audio(supplied[name])
         digests[name] = sha256(
-            buffers[name].astype("<f8", copy=False).tobytes()
+            memoryview(buffers[name].astype("<f8", copy=False))
         ).hexdigest()
     return buffers, digests
 

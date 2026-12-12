@@ -1395,7 +1395,9 @@ class OfflineSampler:
         )
 
     def _render(self, start: int, frames: int) -> np.ndarray:
-        output = np.zeros((frames, len(self.definition.channels)))
+        if not self.pending:
+            return self._render_voices(start, frames)
+        output = np.empty((frames, len(self.definition.channels)))
         cursor = start
         for at in sorted(
             {a.tick for a in self.pending.values() if a.tick < start + frames}
