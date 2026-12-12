@@ -1,0 +1,27 @@
+# Repair a recording
+
+Use floating-point audio at 48 kHz with one column per channel. Keep the
+original. Listen to the removed sound before accepting a repair.
+
+## Clicks and pops
+
+```pycon
+>>> import numpy as np
+>>> from enge.restoration import find_pops, repair_pops, Span
+>>> original = np.zeros((48000, 2))
+>>> original[1000:1012, 0] = 0.6
+>>> selections = find_pops(original)
+>>> repaired, review = repair_pops(original, selections)
+>>> removed = original - repaired
+>>> len(review)
+0
+
+```
+
+Inspect the selections first. Replace a boundary or mark a missed pop with
+`Span(channel=0, start=1000, stop=1012)`. Channels start at zero and the
+stop frame is excluded. Remove selections that contain musical attacks.
+
+Spans longer than 2 ms or with unreliable predictions stay unchanged in
+`review`. Repaired samples are estimates. For a preview, pass the same
+original and selections with `start_frame` and `stop_frame`.

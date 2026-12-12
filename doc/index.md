@@ -8,6 +8,7 @@ your own audio device.
 - [Render a MIDI file](midi.md) with your own instrument bindings.
 - [Export an arrangement](arrangements.md) or a section of a song.
 - [Apply effects](effects.md) and keep the tail after the input ends.
+- [Repair a recording](restoration.md) and audition the removed sound.
 - [Stream live audio](live.md) and resume from a checkpoint.
 - [Stretch a recording](stretch.md) with optional Rubber Band support.
 - [Use Yamaha voices](yamaha-profile.md) for DX7, TX81Z and WT11 scores.

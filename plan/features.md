@@ -106,9 +106,6 @@ or the ends of notes, the repair is taking too much away.
 
 ### What enge can do today
 
-- [ClickReducer](../enge/click_reducer.py) replaces an isolated one-sample
-  spike with the average of its neighbors when they agree closely. A pop
-  spanning several samples can pass straight through.
 - [SpectralDenoiser](../enge/spectral_denoiser.py) attenuates quiet spectral
   components using one fixed noise magnitude across frequencies. It cannot
   learn the noise spectrum of a particular record or tape.
@@ -117,20 +114,15 @@ or the ends of notes, the repair is taking too much away.
 
 ### Prioritize clicks, pops and surface noise on records
 
-1. **Repair short clicks and longer pops.** Predict the waveform from clean
-   audio on both sides. Mark the full damaged interval per channel, including
-   any short ringing after the spike. Blend forward and backward predictions
-   across short gaps. Send long or uncertain gaps for review. Let the user
-   move the boundaries or mark a missed pop by hand.
-2. **Reduce crackle.** Look for clusters of small impulses against the local
+1. **Reduce crackle.** Look for clusters of small impulses against the local
    background. Give crackle its own sensitivity so a quiet passage can be
    cleaned without lowering the pop threshold for the whole side. Protect
    repeated musical attacks, especially brushes, picks and piano hammers.
-3. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
+2. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
    from a selected lead-in, pause or room-tone interval. Exclude clicks from
    the estimate. Smooth attenuation across time and frequency, cap the cut
    and listen for watery artifacts in quiet decays.
-4. **Recover mono discs from stereo transfers.** Align the channels and
+3. **Recover mono discs from stereo transfers.** Align the channels and
    match their levels. Where one groove wall is damaged, favor the cleaner
    channel with a short crossfade. Require the user to confirm a mono source
    and select the appropriate sum or difference for the groove format.
