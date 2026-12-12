@@ -44,41 +44,9 @@ class Patch(BaseModel, frozen=True):
             "modulation": {"default": 0.5},
             "bend": {"default": 0, "polarity": "bipolar"},
         }
-        document: dict[str, object] = {
-            "name": "midi",
-            "title": "MIDI instrument",
-            "timebases": [
-                {
-                    "name": "output",
-                    "kind": "physical",
-                    "rate": {"numerator": sample_rate},
-                }
-            ],
-            "inputs": [
-                {
-                    "name": "performance",
-                    "binding": {"performance": True},
-                    "stream": {
-                        "family": "event",
-                        "timebase": "output",
-                        "kinds": ["trigger", "release", "control_change"],
-                    },
-                }
-            ],
-            "outputs": [
-                {
-                    "name": "audio",
-                    "binding": {"audio": True},
-                    "stream": {
-                        "family": "sampled",
-                        "quantity": "audio_amplitude",
-                        "unit": "full_scale",
-                        "timebase": "output",
-                        "channels": ["left", "right"],
-                    },
-                }
-            ],
-        }
+        document = instrument_interface(
+            "midi", "MIDI instrument", sample_rate, ["left", "right"]
+        )
         if self.engine == "fm":
             voice["fm"] = {
                 "operators": [
@@ -155,6 +123,47 @@ class Patch(BaseModel, frozen=True):
             kind="synth_instrument", body={"controls": controls, "voices": [voice]}
         )
         return SynthInstrumentScore.model_validate(document), {}
+
+
+def instrument_interface(
+    name: str, title: str, sample_rate: int, channels: list[str]
+) -> dict[str, object]:
+    """Build the common performance input and sampled output of a uFor instrument."""
+    return {
+        "name": name,
+        "title": title,
+        "timebases": [
+            {
+                "name": "output",
+                "kind": "physical",
+                "rate": {"numerator": sample_rate},
+            }
+        ],
+        "inputs": [
+            {
+                "name": "performance",
+                "binding": {"performance": True},
+                "stream": {
+                    "family": "event",
+                    "timebase": "output",
+                    "kinds": ["trigger", "release", "control_change"],
+                },
+            }
+        ],
+        "outputs": [
+            {
+                "name": "audio",
+                "binding": {"audio": True},
+                "stream": {
+                    "family": "sampled",
+                    "quantity": "audio_amplitude",
+                    "unit": "full_scale",
+                    "timebase": "output",
+                    "channels": channels,
+                },
+            }
+        ],
+    }
 
 
 def _settings(engine: str, index: float) -> dict[str, object]:

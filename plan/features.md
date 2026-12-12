@@ -103,10 +103,6 @@ restore halfway through a gesture.
    a single note and retain the residual separately. Let users stretch a
    cymbal decay, retune a bell's partials or isolate a motor whine for
    inspection. Make the reconstruction error audible.
-6. **Measurement source.** Extend the tone and seeded noise sources with
-   calibrated digital levels, multitone bursts, band-limited noise and
-   repeatable channel sequences. Export the exact stimulus with each run for
-   filter testing, listening experiments and loudspeaker comparisons.
 
 ## Effects worth combining
 
