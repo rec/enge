@@ -58,6 +58,20 @@ At the lower limit or when pitch is uncertain, the cuts release.
 
 ```
 
+## Extend a room
+
+Supply a stereo impulse response at the playback rate. This example uses a
+synthetic response. The default crossover runs from 60 to 100 ms. Send mono
+audio and align the dry track by `room.latency_frames` before mixing.
+
+```pycon
+>>> from enge.effect_recipes import hybrid_room
+>>> ir = np.random.default_rng(42).normal(0, 0.003, (4800, 2))
+>>> room = hybrid_room(ir, 48000, decay_seconds=1.5)
+>>> wet = effects.process_audio(room, {"main": lead}, backend="native")
+
+```
+
 ## Keep the tail
 
 `process_audio` returns the input length. For echoes and reverb, use one

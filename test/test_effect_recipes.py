@@ -8,6 +8,33 @@ from ufor import audio_effects
 from enge import effect_recipes, effects
 
 
+def test_room_preserves_reflections_and_overlap_energy_at_both_decays(
+    tmp_path: Path,
+) -> None:
+    response = np.random.default_rng(42).normal(0, 0.003, (4800, 2))
+    response[[100, 430, 805]] = [[0.5, 0.4], [0.1, -0.08], [-0.12, 0.05]]
+    response.setflags(write=False)
+    impulse = np.zeros((48000, 1))
+    impulse[0] = 1
+    inputs = {"main": impulse}
+    tails = []
+    for decay in (0.25, 2):
+        room = effect_recipes.hybrid_room(response, 48000, decay_seconds=decay)
+        actual, replayed, _ = callback_audio(room, inputs, [], split=3981)
+        np.testing.assert_array_equal(actual, replayed)
+        aligned = actual[room.latency_frames :]
+        np.testing.assert_allclose(aligned[:2880], response[:2880], atol=1e-12)
+        np.testing.assert_allclose(
+            np.sum(aligned[2880:4800] ** 2), np.sum(response[2880:] ** 2), rtol=1e-10
+        )
+        tails.append(np.sum(aligned[24000:] ** 2))
+        offline = effects.process_audio(
+            room, inputs, backend="native", block_frames=509
+        )
+        check_audio(tmp_path / f"room-{decay}.wav", actual, offline)
+    assert tails[1] > 100 * tails[0] > 0
+
+
 def test_whistle_and_overtone_follow_pitch_then_release_on_noise(
     tmp_path: Path,
 ) -> None:

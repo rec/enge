@@ -2,9 +2,125 @@
 
 from collections.abc import Sequence
 
-from ufor import audio_effects, modulation
+import numpy as np
+from ufor import assets, audio_effects, modulation
 from ufor.control import Scope
 from ufor.samples import processing
+from ufor.time import Rate, Timebase
+
+from . import effects
+
+
+def hybrid_room(
+    response: np.ndarray,
+    sample_rate: int,
+    *,
+    crossover_seconds: float = 0.06,
+    overlap_seconds: float = 0.04,
+    decay_seconds: float = 2,
+    damping_hz: float = 6000,
+    maximum_block_frames: int = 1024,
+) -> effects.PreparedEffects:
+    """Prepare a wet mono-to-stereo room from a stereo impulse response.
+
+    The first synthetic return arrives at the crossover. Match total stereo
+    energy over the overlap for the requested initial decay and damping.
+    """
+    start = round(crossover_seconds * sample_rate)
+    length = round(overlap_seconds * sample_rate)
+    stop = start + length
+    first = min(audio_effects.reverb_delay_frames(sample_rate))
+    if start < first or length < 2:
+        raise ValueError("Crossover must allow the first reverb return and a fade")
+    if response.ndim != 2 or response.shape[1] != 2 or len(response) < stop:
+        raise ValueError("Supply a stereo response through the end of the overlap")
+    early = np.array(response[:stop], dtype=float, copy=True)
+    if not np.isfinite(early).all():
+        raise ValueError("Expected finite impulse response samples")
+    main = audio_effects.GraphInput(
+        name="main", channels=["mono"], source=audio_effects.MainStream()
+    )
+    late = audio_effects.Reverb(
+        name="late",
+        predelay_seconds=(start - first) / sample_rate,
+        maximum_predelay_seconds=crossover_seconds,
+        decay_seconds=decay_seconds,
+        damping_hz=damping_hz,
+        mix=1,
+    )
+    scope = audio_effects.AttachmentScope.master
+    probe = effects.serial_graph(scope, main, [late], maximum_block_frames)
+    impulse = np.zeros((stop, 1))
+    impulse[0] = 1
+    tail = effects.process_audio(
+        effects.prepare(probe, sample_rate), {"main": impulse}, backend="native"
+    )[start:]
+    # Solve ||faded + gain * tail||² = ||measured||², including correlation.
+    window = early[start:]
+    energy = np.sum(window**2)
+    window *= np.cos(np.linspace(0, np.pi / 2, length))[:, None]
+    lost = energy - np.sum(window**2)
+    if lost <= 0:
+        raise ValueError("Choose an overlap with measurable decay")
+    cross = np.sum(window * tail)
+    power = np.sum(tail**2)
+    gain = (np.sqrt(cross**2 + power * lost) - cross) / power
+    stereo = ["left", "right"]
+    reflections = audio_effects.Convolution(
+        name="reflections",
+        input_channels=main.channels,
+        output_channels=stereo,
+        kernels=[
+            audio_effects.ConvolutionKernel(
+                input_channel="mono", output_channel=c, asset="early", channel=c
+            )
+            for c in stereo
+        ],
+    )
+    mixer = audio_effects.Mixer(
+        name="room",
+        inputs=[
+            audio_effects.MixerInput(name="reflections"),
+            audio_effects.MixerInput(name="late", gain_db=float(20 * np.log10(gain))),
+        ],
+    )
+    connections = []
+    for branch in (reflections, late):
+        connections.extend(
+            [
+                audio_effects.Connection(
+                    processor=branch.name,
+                    port="input",
+                    source=audio_effects.InputSource(input=main.name),
+                ),
+                audio_effects.Connection(
+                    processor=mixer.name,
+                    port=branch.name,
+                    source=audio_effects.ProcessorSource(processor=branch.name),
+                ),
+            ]
+        )
+    graph = audio_effects.EffectGraph(
+        scope=scope,
+        inputs=[main],
+        processors=[reflections, late, mixer],
+        connections=connections,
+        output=audio_effects.ProcessorSource(processor=mixer.name),
+        timebases=[Timebase(name="ir", rate=Rate(numerator=sample_rate))],
+        assets=[
+            assets.AudioAsset(
+                name="early",
+                location=assets.RelativeFileLocation(path="early.wav"),
+                encoding="wav",
+                content=assets.ContentIdentity(),
+                audio=assets.AudioDescription(
+                    timebase="ir", channels=stereo, frames=stop
+                ),
+            )
+        ],
+        maximum_block_frames=maximum_block_frames,
+    )
+    return effects.prepare(graph, sample_rate, audio={"early": early})
 
 
 def pitch_following_resonance(
