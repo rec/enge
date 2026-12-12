@@ -135,6 +135,36 @@ def restored_states(memory: np.ndarray) -> list[FilterState]:
     return [FilterState(integrators=s.tolist()) for s in memory]
 
 
+type StateVariableCoefficients = tuple[float, float, float, float, float, float]
+
+
+def state_variable_coefficients(
+    cutoff: float, q: float, rate: int
+) -> StateVariableCoefficients:
+    """Prepare a trapezoidal stage for one frame across all channels."""
+    g = tan(pi * cutoff / rate)
+    if q < 1:
+        d = q * (1 + g * g) + g
+        a1 = q / d
+    else:
+        d = 1.0
+        a1 = 1 / (1 + g * (g + 1 / q))
+    a2 = g * a1
+    return q, a1, a2, g * a2, d, g / d
+
+
+def state_variable_step(
+    sample: float, s1: float, s2: float, coefficients: StateVariableCoefficients
+) -> tuple[float, float, float, float]:
+    """Return low-pass, normalized band-pass and the two next integrator states."""
+    q, a1, a2, a3, d, scaled_g = coefficients
+    v3 = sample - s2
+    v1 = a1 * s1 + a2 * v3
+    v2 = s2 + a2 * s1 + a3 * v3
+    band = s1 / d + scaled_g * v3 if q < 1 else v1 / q
+    return v2, band, 2 * v1 - s1, 2 * v2 - s2
+
+
 def filter_samples(
     definitions: list[ResonantFilter],
     states: list[FilterState],
@@ -181,37 +211,26 @@ def filter_samples(
             memory[j, :, 0], memory[j, :, 1] = s1, s2
             continue
         # Coefficients change per frame and are shared by all channel states.
-        coefficients: list[tuple[float, float, float, float, float, float]] = []
-        for cutoff, q in values[:, j, :2].tolist():
-            g = tan(pi * cutoff / rate)
-            if q < 1:
-                d = q * (1 + g * g) + g
-                a1 = q / d
-            else:
-                d = 1.0
-                a1 = 1 / (1 + g * (g + 1 / q))
-            a2 = g * a1
-            coefficients.append((q, a1, a2, g * a2, d, g / d))
+        coefficients: list[StateVariableCoefficients] = [
+            state_variable_coefficients(f, q, rate)
+            for f, q in values[:, j, :2].tolist()
+        ]
         for channel, (s1, s2) in zip(
             range(audio.shape[1]), memory[j].tolist(), strict=True
         ):
             column = audio[:, channel]
-            for i, (sample, (q, a1, a2, a3, d, scaled_g)) in enumerate(
+            for i, (sample, c) in enumerate(
                 zip(column.tolist(), coefficients, strict=True)
             ):
-                v3 = sample - s2
-                v1 = a1 * s1 + a2 * v3
-                v2 = s2 + a2 * s1 + a3 * v3
-                band = s1 / d + scaled_g * v3 if q < 1 else v1 / q
+                low, band, s1, s2 = state_variable_step(sample, s1, s2, c)
                 if response == 0:
-                    column[i] = v2
+                    column[i] = low
                 elif response == 1:
-                    column[i] = sample - band - v2
+                    column[i] = sample - band - low
                 elif response == 2:
                     column[i] = band
                 else:
                     column[i] = sample - band
-                s1, s2 = 2 * v1 - s1, 2 * v2 - s2
             memory[j, channel] = s1, s2
     if not np.all(np.isfinite(audio)) or not np.all(np.isfinite(memory)):
         raise ValueError("Non-finite filter output or state")
