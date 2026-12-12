@@ -66,14 +66,31 @@ def process(
             ordered = np.asarray(
                 state.history[state.write :] + state.history[: state.write]
             )
-            state.level = _estimate(ordered, settings)
+            hz, _ = estimate(ordered, settings)
+            state.level = (
+                0.0
+                if hz is None
+                else float(
+                    np.clip(
+                        (hz - settings.minimum_hz)
+                        / (settings.maximum_hz - settings.minimum_hz),
+                        0.0,
+                        1.0,
+                    )
+                )
+            )
     return state.level
 
 
-def _estimate(window: np.ndarray, settings: PitchTrackerSettings) -> float:
+def estimate(
+    window: np.ndarray, settings: PitchTrackerSettings
+) -> tuple[float | None, float]:
+    """Return Hz and periodicity for WINDOW samples at the grouped rate."""
+    if window.shape != (WINDOW,) or not np.isfinite(window).all():
+        raise ValueError("Expected one finite pitch window")
     peak = float(np.max(np.abs(window)))
     if peak < 1e-9:
-        return 0.0
+        return None, 0.0
     window = window / peak
     maximum = settings.maximum_lag + 1
     frame_count = WINDOW - maximum
@@ -85,17 +102,12 @@ def _estimate(window: np.ndarray, settings: PitchTrackerSettings) -> float:
         distance = float(np.dot(diff, diff))
         cumulative += distance
         normalized.append(distance * lag / cumulative if cumulative > 0 else 1.0)
+    confidence = 0.0
     for lag in range(settings.minimum_lag, settings.maximum_lag + 1):
         before, value, after = normalized[lag - 1 : lag + 2]
+        confidence = max(confidence, 1.0 - value)
         if 1.0 - value >= settings.minimum_confidence and before > value <= after:
             offset = 0.5 * (before - after) / (before - 2 * value + after)
             hz = settings.rate / (lag + offset)
-            return float(
-                np.clip(
-                    (hz - settings.minimum_hz)
-                    / (settings.maximum_hz - settings.minimum_hz),
-                    0.0,
-                    1.0,
-                )
-            )
-    return 0.0
+            return float(hz), float(1.0 - value)
+    return None, float(confidence)

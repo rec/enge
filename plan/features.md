@@ -1,41 +1,30 @@
 # Feature proposals for enge
 
-Start with tools people can use on any recording, then turn the results into
-controls, instruments and effects. These are candidates.
+The [analysis guide](../doc/analysis.md) covers the recording tools and
+audio-derived controls available at 48 kHz. The remaining proposals follow.
 
-## First choices
+## Recording tools
 
 ### 1. Check levels and delivery quality
 
-Extend host-side stereo analysis to a whole mix, a live stream or a folder of
-takes. Report integrated, short-term and momentary loudness, loudness range,
-sample and true peaks, DC offset, sustained clipping and silence intervals.
-Give the frame and channel of each problem so an editor can jump straight to it.
-
-Start with a read-only report. Verify loudness and true peak against published
-test signals and check that block size leaves the result unchanged. Keep digital
-levels distinct from sound pressure. Require a calibration reference before
-reporting acoustic levels.
-
-Then offer a two-pass export. Calculate one gain for a track or album, show
-whether it would breach the peak ceiling and let the user choose a lower
-target or explicit limiting. Remeasure the delivered audio. The same meter
-can level-match effect auditions without changing the saved mix.
+[Delivery analysis](../enge/delivery.py) measures a take, a stream of
+blocks or a folder of PCM WAVs. It supports track and album gain, optional
+limiting, remeasured WAV export and level-matched auditions. Measurements
+are digital. See the [meter and export tests](../test/test_delivery.py).
 
 ### 2. Measure a room, cabinet or signal chain and play through it
 
-Generate a swept sine with fades, a timing reference and space for the decay.
-The host plays and records it. Accept a recorded reference channel when
-available. Recover the impulse response by deconvolution and show arrival time,
-frequency response and decay by band.
+[Sweep analysis](../enge/response.py) recovers a mono impulse with or
+without a recorded reference. The host still plays and records the sweep.
+See the [synthetic path and convolution tests](../test/test_response.py).
 
-Keep the raw result. Let the user window out a late reflection, compare mic
-positions or load the response directly into enge's convolution effect.
-Show the noise floor and withhold decay estimates when the usable range is
-too short. Test the round trip through a known delay, filter and synthetic
-reflection before trying real rooms.
+### 3. Extract controls from recordings
 
-### 3. Automate effects and export processed stems
+[Audio features](../enge/features.py) provide frame-indexed tracks with
+explicit gaps and export to uFor control changes. See the
+[filter control example](../test/test_features.py).
+
+## Automate effects and export processed stems
 
 Add pan, effect parameters and named cue ranges. A user should be able
 to export a chorus and hear the same delay repeats as at that point in
@@ -54,7 +43,6 @@ processing. Print the mastered mix separately.
 | --- | --- |
 | Record and replay gestures | Capture a MIDI performance or host knob movements as editable, frame-timed lanes. Replay the take offline with the same ordering for simultaneous events. |
 | Scene morphing | Store selected settings from two patches. Move between them with one pedal, interpolating pitch in cents and gain in dB. Crossfade incompatible processors and let the old tail finish. |
-| Audio-derived control tracks | Save onsets, pitch confidence, band energy and loudness as reusable curves. Use a vocal's phrasing to open a synth filter or mark syllables for review. Keep gaps where pitch is unknown. |
 | Per-note expression across layers | Map pressure to sample brightness and FM index, slide to pan and bend to both pitches. Keep repeated notes distinct through sustain and release. Start with one MPE zone through middy. |
 | Clocked pattern changes | Let arpeg drive several parts with shared accents, independent cycle lengths and a recorded random seed. Queue a variation for the next bar and reproduce it after a seek. |
 
@@ -78,14 +66,7 @@ restore halfway through a gesture.
   Then interpolate moving positions and compare a virtual loudspeaker mix
   with the ordinary stereo fold-down.
 
-## Suggested first release
+## Compare takes
 
-Ship two small host-side tools together. Compare a pair of takes for delay
-and polarity, then measure each take and the aligned difference. Return
-arrays and frame-indexed observations usable in a notebook or editor.
-This gives musicians a mic check, engineers a null test and researchers a
-repeatable comparison before any new score or live engine work.
-
-## Additional work beyond the prompt
-
-None.
+[Compare two transfers](../doc/analysis.md#compare-two-transfers) covers
+delay, polarity and level matching and metering the aligned difference.
