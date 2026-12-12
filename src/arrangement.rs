@@ -406,6 +406,7 @@ pub(crate) fn prepare(
             "start": start,
             "end": end,
             "outputs": stems,
+            "cues": body.cues,
             "instances": instances,
             "clips": clips,
             "nodes": nodes,

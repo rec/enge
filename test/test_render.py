@@ -1,4 +1,5 @@
 import subprocess
+import wave
 from fractions import Fraction
 from json import dumps
 from pathlib import Path
@@ -26,6 +27,7 @@ from ufor.samples.enums import TriggerKind
 from ufor.synth import SynthInstrumentScore
 
 from enge import _native, fm, live, noise, sample_instrument, synth
+from enge.interchange import render_bwf
 from enge.midi import MidiPerformance, read_midi
 from enge.performance import MidiConverter
 from enge.presets import Patch
@@ -47,6 +49,10 @@ def decode(path: Path) -> np.ndarray:
         check=True,
         capture_output=True,
     ).stdout
+    return decode_pcm(raw)
+
+
+def decode_pcm(raw: bytes) -> np.ndarray:
     octets = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
     samples = octets[:, 0] | octets[:, 1] << 8 | octets[:, 2] << 16
     samples = (samples ^ (1 << 23)) - (1 << 23)
@@ -296,6 +302,24 @@ def test_arrangement_renders_independent_instances_and_preroll(
                 atol=1.2e-7,
             )
         assert loaded == ["music:/leaf.toml"] * 2
+        folder = tmp_path / "chorus"
+        manifest = render_bwf(
+            library(),
+            "music:/arrangement.toml",
+            folder,
+            list(paths),
+            start=4800,
+            block_size=2048,
+            load_samples=load,
+        )
+        assert loaded == ["music:/leaf.toml"] * 3
+        assert manifest.time_reference == 4800
+        assert manifest.end - manifest.start == 48000
+        for track in manifest.files:
+            with wave.open(str(folder / track.path)) as wav:
+                np.testing.assert_array_equal(
+                    decode_pcm(wav.readframes(48000)), decode(paths[track.output])
+                )
         originals = {n: p.read_bytes() for n, p in paths.items()}
         with pytest.raises(ValueError, match="distinct"):
             render_stems(

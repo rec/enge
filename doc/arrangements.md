@@ -16,7 +16,7 @@ render_arrangement(
 
 The first frame is included and the end frame is excluded. Notes already
 sounding at the start keep their place. Omit both bounds for a whole song
-with a declared end. Install `flac` before exporting.
+with a declared end. Install `flac` for FLAC export.
 
 ## Export synchronized stems
 
@@ -80,6 +80,56 @@ To let the chorus ring out, add `tail_frames=96000`. This releases held
 notes at the cut, holds the last mix settings and adds two seconds to
 every file. The next section cannot trigger new notes. A lookahead
 processor can therefore change the sound just before the cut.
+
+## Export to a DAW
+
+Use the same chorus and five outputs to write a folder of stereo 24-bit
+Broadcast WAV files. Set the song's origin to one hour on a 48 kHz DAW
+timeline and include two seconds of decay.
+
+```python
+from pathlib import Path
+from enge.interchange import render_bwf
+
+session = render_bwf(
+    Path("library.toml"), "music:/song.toml", Path("chorus"),
+    ["vocal", "backing", "echo", "pre", "mastered"],
+    cue="chorus", origin=3600 * 48000, tail_frames=96000,
+)
+print(session.time_reference, session.summing_set)
+```
+
+Choose a new folder. Import the files at their recorded time references.
+All five should start at 01:00:10 and last ten seconds, including the
+tail. If the DAW ignores the time reference, place each item at
+`session.start` frames from the song's origin. The origin defaults to
+zero. Play the files in `session.summing_set` at unity and mute the
+two references. Omit `tail_frames` for the exact eight-second excerpt.
+
+Move the folder as a unit. Its `manifest.json` contains the renderer's
+output names, routes, roles, relative paths and complete cue ranges,
+plus the project origin, file time reference and peaks before quantisation.
+Only cue starts in the musical interval become WAV markers. A cue at
+second 12 appears two seconds into the file. The next verse's markers
+stay out of the tail. The broadcast description is limited to 256 ASCII
+bytes. Use the manifest for the original spelling of long or non-ASCII names.
+
+If you already have rendered blocks and their `StemManifest`, pass both
+to `write_bwf`. Each block maps every output name to a floating-point
+array with one row per frame and columns for left and right. Supply the
+entire declared interval, including any tail. The writer chooses fresh
+filenames from the output names and leaves the original paths alone.
+
+```python
+from enge.interchange import write_bwf
+
+write_bwf(blocks, Path("chorus-copy"), delivery, origin=3600 * 48000)
+```
+
+If a peak exceeds full scale or a file exceeds the RIFF size limit,
+the export fails before publishing the folder. Reduce the gain before
+export or choose a shorter range. See the
+[REAPER round-trip check](../plan/interchange.md#4-verify-the-exchange).
 
 ## Route tracks and returns
 

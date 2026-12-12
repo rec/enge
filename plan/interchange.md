@@ -9,6 +9,13 @@ Start with aligned Broadcast WAV files. The first round trip should
 establish where the audio goes, which files belong in the mix and
 whether the samples survive export and import.
 
+[Export to a DAW](../doc/arrangements.md#export-to-a-daw) describes the
+implemented workflow. `render_bwf` uses the renderer's cue ranges,
+tails, output roles and summing set. `write_bwf` accepts rendered
+blocks with their stem manifest. The [file tests](../test/test_interchange.py)
+and [arrangement comparison](../test/test_render.py) cover the automated
+checks below. The REAPER round trip remains a manual qualification.
+
 ## 1. Use one render for every destination
 
 Keep [FLAC export](../doc/arrangements.md) working. Feed the WAV writer

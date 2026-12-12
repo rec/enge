@@ -1,6 +1,8 @@
 # Enge
 
 enge renders uFor instruments and arrangements to audio blocks or FLAC.
+Export [Broadcast WAV stems](doc/arrangements.md#export-to-a-daw) to
+place an arrangement on a DAW timeline.
 Hosts supply decoded sample assets and manage transport and device I/O.
 [Choose a rendering or live playback workflow](doc/index.md).
 

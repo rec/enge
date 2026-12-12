@@ -1,4 +1,4 @@
-"""Stream prepared performances and arrangements to offline FLAC."""
+"""Stream prepared performances and arrangements to offline audio files."""
 
 import subprocess
 import sys
@@ -13,9 +13,10 @@ from time import perf_counter
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from reccy.runtime.files import atomic_output
 from ufor import audio_effects, modulation, synth_trace
+from ufor.arrangement import Cue
 from ufor.codec import parse_score
 from ufor.control import TempoMap
 from ufor.events import PerformanceEvent, Release, Trigger
@@ -31,6 +32,7 @@ from ufor.synth import (
 from ufor.time import TickRange
 
 from . import _native, effects, fm, noise, sample_instrument, synth, yamaha_instrument
+from ._pcm import write_pcm24
 from .midi import MidiPerformance
 from .score_library import prepare_library
 
@@ -108,6 +110,7 @@ class _ArrangementRender(BaseModel, frozen=True):
     start: int
     end: int
     outputs: dict[str, _Stem]
+    cues: list[Cue]
     instances: dict[str, _ArrangementPart]
     clips: list[_ArrangementClip]
     nodes: list[_Node]
@@ -131,6 +134,7 @@ class StemFile(BaseModel, frozen=True):
 class StemManifest(BaseModel, frozen=True):
     sample_rate: int
     cue: str | None
+    cues: list[Cue] = Field(default_factory=list)
     start: int
     musical_end: int
     tail_frames: int
@@ -203,44 +207,40 @@ def render_stems(
         if manifest.resolve() in paths:
             raise ValueError("Manifest and stem paths must be distinct")
         paths.add(manifest.resolve())
-    if type(tail_frames) is not int or tail_frames < 0:
-        raise ValueError("Tail length must be a nonnegative frame count")
     if any(p.is_dir() or paths.intersection(p.parents) for p in paths):
         raise ValueError("Stem destinations must be files, not directories")
-    if type(block_size) is not int or block_size <= 0:
-        raise ValueError("Arrangement block size must be a positive integer")
     started = perf_counter()
-    document, gains = prepare_library(library).prepare_arrangement(
-        selector, list(destinations), start, end, cue, tail_frames > 0
+    plan, blocks = _prepare_stems(
+        library,
+        selector,
+        list(destinations),
+        start,
+        end,
+        cue,
+        tail_frames,
+        block_size,
+        backend,
+        load_samples,
     )
-    plan = _ArrangementRender.model_validate_json(document)
-    if plan.end + tail_frames + plan.lookahead > 2**63 - 1:
-        raise ValueError("Arrangement processing interval exceeds frame range")
-    metadata = (
-        _manifest(plan, destinations, manifest, cue, tail_frames) if manifest else None
-    )
+    if manifest:
+        parent = manifest.resolve().parent
+        relative = {
+            n: Path(relpath(p.resolve(), parent)).as_posix()
+            for n, p in destinations.items()
+        }
+        metadata = _manifest(plan, relative, cue, tail_frames)
     notes = sum(
         isinstance(e, Trigger) for p in plan.instances.values() for e in p.events
     )
-    if tail_frames:
-        plan = _release_clips(plan, tail_frames)
-    with (
-        TemporaryDirectory(prefix="enge-arrangement-") as directory,
-        ExitStack() as stack,
-    ):
-        mixer = _Mixer(plan, gains, backend, stack)
-        files = _render_arrangement_parts(
-            plan, Path(directory), block_size, backend, load_samples
-        )
-        with closing(_arrangement_blocks(plan, files, block_size, mixer)) as blocks:
-            peaks = _write_flacs(blocks, destinations, plan.sample_rate)
-    if manifest and metadata:
+    with closing(blocks):
+        peaks = _write_flacs(blocks, destinations, plan.sample_rate)
+    if manifest:
         with atomic_output(manifest) as temporary:
             temporary.write_text(metadata.model_dump_json(indent=2) + "\n")
     elapsed = perf_counter() - started
     return {
         name: RenderReport(
-            frames=plan.end - plan.start,
+            frames=plan.end + tail_frames - plan.start,
             sample_rate=plan.sample_rate,
             notes=notes,
             peak=peak,
@@ -440,21 +440,7 @@ def _write_flacs(
             for name, block in batch.items():
                 encoder = encoders[name]
                 assert encoder.stdin is not None
-                if block.ndim != 2 or block.shape[1] != 2:
-                    raise ValueError("FLAC input must be finite stereo audio")
-                for start in range(0, len(block), 16384):
-                    chunk = block[start : start + 16384]
-                    level = float(np.max(np.abs(chunk)))
-                    if not np.isfinite(level):
-                        raise ValueError("FLAC input must be finite stereo audio")
-                    peaks[name] = max(peaks[name], level)
-                    if level > 1:
-                        raise ValueError(
-                            f"Audio exceeds PCM headroom: peak {level} in {name}"
-                        )
-                    scaled = np.rint(chunk * (2**23 - 1))
-                    pcm = scaled.astype("<i4", order="C")
-                    encoder.stdin.write(pcm.view(np.uint8).reshape(-1, 4)[:, :3].copy())
+                peaks[name] = max(peaks[name], write_pcm24(encoder.stdin, name, block))
         processes.close()
         for encoder in encoders.values():
             if encoder.returncode:
@@ -509,10 +495,50 @@ def _synth_renderer(
     )
 
 
+def _prepare_stems(
+    library: Library | Path | _native.PreparedScoreLibrary,
+    selector: str,
+    outputs: list[str],
+    start: int,
+    end: int | None,
+    cue: str | None,
+    tail_frames: int,
+    block_size: int,
+    backend: Literal["numpy", "native"],
+    load_samples: Callable[
+        [str, instrument.SampleInstrumentScore], dict[str, np.ndarray]
+    ]
+    | None,
+) -> tuple[_ArrangementRender, Generator[dict[str, np.ndarray]]]:
+    if type(tail_frames) is not int or tail_frames < 0:
+        raise ValueError("Tail length must be a nonnegative frame count")
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError("Arrangement block size must be a positive integer")
+    document, gains = prepare_library(library).prepare_arrangement(
+        selector, outputs, start, end, cue, tail_frames > 0
+    )
+    plan = _ArrangementRender.model_validate_json(document)
+    if plan.end + tail_frames + plan.lookahead > 2**63 - 1:
+        raise ValueError("Arrangement processing interval exceeds frame range")
+
+    def blocks() -> Generator[dict[str, np.ndarray]]:
+        job = _release_clips(plan, tail_frames) if tail_frames else plan
+        with (
+            TemporaryDirectory(prefix="enge-arrangement-") as directory,
+            ExitStack() as stack,
+        ):
+            mixer = _Mixer(job, gains, backend, stack)
+            files = _render_arrangement_parts(
+                job, Path(directory), block_size, backend, load_samples
+            )
+            yield from _arrangement_blocks(job, files, block_size, mixer)
+
+    return plan, blocks()
+
+
 def _manifest(
     plan: _ArrangementRender,
-    paths: dict[str, Path],
-    destination: Path,
+    paths: dict[str, str],
     cue: str | None,
     tail: int,
 ) -> StemManifest:
@@ -538,9 +564,7 @@ def _manifest(
             role = "processed"
         files.append(
             StemFile(
-                path=Path(
-                    relpath(path.resolve(), destination.resolve().parent)
-                ).as_posix(),
+                path=path,
                 output=name,
                 source=stem.source,
                 route=stem.route,
@@ -557,6 +581,7 @@ def _manifest(
     return StemManifest(
         sample_rate=plan.sample_rate,
         cue=cue,
+        cues=plan.cues,
         start=plan.start,
         musical_end=plan.end,
         tail_frames=tail,
