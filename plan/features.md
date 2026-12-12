@@ -86,20 +86,15 @@ restore halfway through a gesture.
 
 ## New instruments and extensions
 
-1. **Playable resonant bodies.** Fit a small bank of frequencies, gains and
-   decay times to a struck bell, plate or instrument body. Excite it with a
-   sample attack, a noise burst or a live input. Let key position retune the
-   modes and pressure damp them. Start with hand-entered modes so players can
-   audition the engine before automatic fitting is ready.
-3. **User wavetable synth.** Import a set of single cycles, align their
+1. **User wavetable synth.** Import a set of single cycles, align their
    phases and prepare band-limited versions. Scan between cycles with pressure
    or an envelope. Let a player extract a changing vowel from a recording
    and play chords with it. Preview the loop seam before saving.
-4. **Playable granular sampler.** Give each held note its own read position,
+2. **Playable granular sampler.** Give each held note its own read position,
    pitch and grain envelope over one shared recording. Use the existing
    granulator's scheduling where possible. Let a pedal freeze the source
    while fingers move independently through it. Bound total grain count.
-5. **Partial and noise resynthesis.** Track stable sinusoidal components in
+3. **Partial and noise resynthesis.** Track stable sinusoidal components in
    a single note and retain the residual separately. Let users stretch a
    cymbal decay, retune a bell's partials or isolate a motor whine for
    inspection. Make the reconstruction error audible.

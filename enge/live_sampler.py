@@ -7,7 +7,7 @@ from ufor import audio_effects
 from ufor.envelfo import Patch
 from ufor.samples import instrument, processing
 
-from . import _native, control, effects, filters, synth
+from . import _native, control, effects, filters, modal, synth
 from .sample_instrument import (
     NativeSampleControls,
     NativeSampleGenerators,
@@ -108,6 +108,7 @@ def prepare_slots(
         spatial = sampler.definition.spatial_targets.get(slot.name)
         spatial_indices: list[range] = []
         oscillator_pair_indices = None
+        modal_bank = None
         maps = []
         names = []
         scopes = []
@@ -167,6 +168,12 @@ def prepare_slots(
                 start = len(parameters) // 3 + len(eq_targets)
                 spatial_indices.append(range(start, start + len(spatial.targets)))
                 additional_targets.extend(("processing", n) for n in spatial.targets)
+            if bank := template.processing.modal_bank:
+                modal_bank = (
+                    bank.model_dump_json(),
+                    len(parameters) // 3 + len(additional_targets),
+                )
+                additional_targets.extend(modal.TARGETS)
             pair_targets = []
             if any(
                 p.target.name == "oscillator-pair"
@@ -406,6 +413,7 @@ def prepare_slots(
             ),
             spatial_pair_start=spatial.pair_start if spatial is not None else 0,
             oscillator_pair=oscillator_pair_indices,
+            modal_bank=modal_bank,
             lfo_parameter_count=lfo_parameter_count,
             named_stage_controls=len(named_stage_names),
             callback_controls=callback_controls,

@@ -33,6 +33,7 @@ from . import (
     _native,
     control,
     effects,
+    modal,
     sampler,
     synth,
 )
@@ -984,6 +985,18 @@ class OfflineSampler:
             if slot is None:
                 raise synth.EngineError("Snapshot voice has no prepared sample slot")
             renderer = voice.renderer
+            bank = self.slot_settings[slot.name].processing.modal_bank
+            if (
+                len(renderer.modal_state)
+                != (
+                    len(bank.modes) * len(self.definition.routes[slot.name])
+                    if bank
+                    else 0
+                )
+                or any(len(m) != 2 for m in renderer.modal_state)
+                or (renderer.ringing and not bank)
+            ):
+                raise synth.EngineError("Invalid sampler modal state")
             callback_timing = slot.name in self.callback_envelopes
             has_stages = slot.name in self.stage_envelopes or callback_timing
             if has_stages != bool(renderer.definition.envelope.stage_controls):
@@ -1222,6 +1235,10 @@ class OfflineSampler:
             )
         settings = self.slot_settings[slot.name]
         common = self.common_settings
+        if bank := settings.processing.modal_bank:
+            renderer.modal_state = [
+                [0.0, 0.0] for _ in range(len(bank.modes) * len(definition.routes))
+            ]
         if envelope := self.callback_envelopes.get(slot.name):
             renderer.callback_state = envelope.start()
         if (
@@ -1342,7 +1359,9 @@ class OfflineSampler:
             else common.processing.filter_order,
             "pitch_ratio": ratio,
             "gain": gain,
-            "routes": self.definition.routes[slot.name],
+            "routes": np.eye(len(self.definition.routes[slot.name])).tolist()
+            if settings.processing.modal_bank
+            else self.definition.routes[slot.name],
         }
         if isinstance(slot, instrument.GeneratedSampleSlot):
             definition = sampler.PreparedGeneratedVoice.model_validate(
@@ -1420,13 +1439,14 @@ class OfflineSampler:
         output = np.zeros((frames, len(self.definition.channels)))
         sends = {name: np.zeros((frames, 2)) for name in self.effect_buses}
         for voice in list(self.voices.values()):
-            slot = self.slots[voice.template]
             renderer = voice.renderer
             stages = self.stage_envelopes.get(voice.template)
             callback_envelope = self.callback_envelopes.get(voice.template)
-            count = renderer.active_frames(frames)
+            count = 0 if renderer.ringing else renderer.active_frames(frames)
             common = self.common_settings
             settings = self.slot_settings[voice.template]
+            bank = settings.processing.modal_bank
+            fade = renderer._fade_curve(frames) if bank else None
             spatial = self.definition.spatial_targets.get(voice.template)
             sample = self._window_samples.get(
                 voice.voice_id, self.definition.samples.get(voice.template)
@@ -1578,53 +1598,125 @@ class OfflineSampler:
                             ("oscillator-pair", "depth_scale")
                         ),
                     )
-                if spatial is not None:
-                    pair = rendered[:, spatial.pair_start : spatial.pair_start + 2]
-                    law = self.definition.document.body.pan_law
-                    spatial_values = [
-                        np.broadcast_to(
-                            common_values.get(
-                                ("processing", n), getattr(common.processing, n)
-                            )
-                            - (1 if n == "stereo_width" else 0)
-                            + slot_values.get(
-                                ("processing", n), getattr(settings.processing, n)
-                            ),
-                            (size,),
-                        )
-                        for n in spatial.targets
-                    ]
-                    if spatial.full_matrix:
-                        balance, width, position = spatial_values
-                        matrices = _native.sample_stereo_matrices(
-                            balance, width, position, law
-                        )
-                        pair[:] = np.einsum("ni,nij->nj", pair, matrices)
-                    else:
-                        pair *= _native.sample_pan_gains(
-                            spatial_values[0], law, spatial.stereo
-                        )
-                for send in slot.sends:
-                    if send.gain:
-                        channels = self.effect_buses[send.bus].input_channels
-                        sends[send.bus][offset : offset + size] += (
-                            rendered[:, channels] * send.gain
-                        )
-                if slot.direct_gain != 1.0:
-                    rendered *= slot.direct_gain
-                output[offset : offset + size] += rendered
+                self._mix_voice(
+                    voice,
+                    rendered,
+                    slot_values,
+                    common_values,
+                    offset,
+                    output,
+                    sends,
+                    fade,
+                )
+                offset += size
                 if callback_envelope is not None:
                     renderer.callback_state = callback_state
                     if exhausted:
                         break
-                offset += size
-            if exhausted or renderer.complete:
+            complete = exhausted or renderer.complete
+            if bank:
+                complete = False
+                if offset < frames:
+                    renderer.ringing = True
+                    size = frames - offset
+                    position = start + offset
+                    slot_values = self.controls.values(
+                        settings, voice.slot_sources, position, size
+                    )
+                    common_values = (
+                        self.controls.values(
+                            common, voice.instrument_sources, position, size
+                        )
+                        if spatial
+                        else {}
+                    )
+                    silence = np.zeros((size, len(renderer.definition.routes)))
+                    complete = self._mix_voice(
+                        voice,
+                        silence,
+                        slot_values,
+                        common_values,
+                        offset,
+                        output,
+                        sends,
+                        fade,
+                    )
+                    renderer.frame_count += size
+                if (
+                    renderer.fade_at is not None
+                    and renderer.frame_count - renderer.fade_at >= renderer.fade_frames
+                ):
+                    complete = True
+            if complete:
                 del self.voices[voice.voice_id]
                 self._window_samples.pop(voice.voice_id, None)
                 self.controls.stop(voice.voice_id)
         for name, bus in self.effect_buses.items():
             bus.mix_returns(sends[name], output, start)
         return output
+
+    def _mix_voice(
+        self,
+        voice: SampleVoiceSnapshot,
+        rendered: np.ndarray,
+        slot_values: dict[tuple[str, str], np.ndarray],
+        common_values: dict[tuple[str, str], np.ndarray],
+        offset: int,
+        output: np.ndarray,
+        sends: dict[str, np.ndarray],
+        fade: np.ndarray | None,
+    ) -> bool:
+        slot = self.slots[voice.template]
+        settings = self.slot_settings[voice.template]
+        common = self.common_settings
+        size = len(rendered)
+        spatial = self.definition.spatial_targets.get(voice.template)
+        drained = False
+        if bank := settings.processing.modal_bank:
+            rendered, drained = modal.render_voice(
+                bank,
+                voice.renderer.modal_state,
+                rendered,
+                slot_values,
+                self.definition.sample_rate,
+                0 if voice.renderer.ringing else size,
+                self.backend,
+            )
+            if fade is not None:
+                rendered *= fade[offset : offset + size, None]
+            rendered = synth.route_samples(
+                rendered, self.definition.routes[voice.template]
+            )
+        if spatial is not None:
+            pair = rendered[:, spatial.pair_start : spatial.pair_start + 2]
+            law = self.definition.document.body.pan_law
+            spatial_values = [
+                np.broadcast_to(
+                    common_values.get(("processing", n), getattr(common.processing, n))
+                    - (1 if n == "stereo_width" else 0)
+                    + slot_values.get(
+                        ("processing", n), getattr(settings.processing, n)
+                    ),
+                    (size,),
+                )
+                for n in spatial.targets
+            ]
+            if spatial.full_matrix:
+                balance, width, position = spatial_values
+                matrices = _native.sample_stereo_matrices(balance, width, position, law)
+                pair[:] = np.einsum("ni,nij->nj", pair, matrices)
+            else:
+                pair *= _native.sample_pan_gains(spatial_values[0], law, spatial.stereo)
+        for send in slot.sends:
+            if send.gain:
+                channels = self.effect_buses[send.bus].input_channels
+                sends[send.bus][offset : offset + size] += (
+                    rendered[:, channels] * send.gain
+                )
+        if slot.direct_gain != 1.0:
+            rendered *= slot.direct_gain
+        output[offset : offset + size] += rendered
+        return drained
 
     def _offline_pressure_voices(self, start: int) -> dict[str, CallbackPressureVoice]:
         voices = {}
@@ -2751,6 +2843,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
     if settings.envelope is not None:
         synth.validate_envelope(settings.envelope)
     if settings.processing != processing.Processing(
+        modal_bank=settings.processing.modal_bank,
         volume_db=settings.processing.volume_db,
         tuning_cents=settings.processing.tuning_cents,
         pan=settings.processing.pan,
@@ -2778,6 +2871,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             (p.target.name, p.target.parameter)
             for p in settings.modulation.parameters
             if p.target.name.startswith("eq-")
+            or p.target.name == "modal_bank"
             or p.target.name == "oscillator-pair"
             or p.target.name == "processing"
             and p.target.parameter in ("pan", *STEREO_TARGETS)

@@ -435,6 +435,10 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
     fade_at: int | None = Field(default=None, ge=0)
     fade_frames: float = Field(default=1, gt=0)
     fade_gain: float = Field(default=1, ge=0, le=1)
+    modal_state: list[list[float]] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
+    ringing: bool = Field(default=False, exclude_if=lambda v: not v)
     stage_entry: StageEntryState | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -559,7 +563,7 @@ class _SamplerVoiceRenderer(synth.VoiceEnvelopeRenderer):
         frames = seconds * self.definition.sample_rate
         if not isfinite(frames) or frames <= 0:
             raise EngineError("Fade duration must be finite and positive")
-        if self.complete:
+        if self.complete and not self.modal_state:
             return
         if self.fade_at is not None:
             self.fade_gain *= max(
@@ -783,7 +787,7 @@ class SampleVoiceRenderer(_SamplerVoiceRenderer):
         equalizer_coefficients: np.ndarray | None,
     ) -> np.ndarray:
         count = self.active_frames(frames)
-        fade = self._fade_curve(frames)
+        fade = None if self.modal_state else self._fade_curve(frames)
         values = filters.parameters(
             self.definition.filters,
             self.definition.sample_rate,
@@ -993,7 +997,7 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
             output[:count] = self._process_audio(
                 audio, count, values, gains[:count], equalizer_coefficients
             )
-        if (fade := self._fade_curve(frames)) is not None:
+        if not self.modal_state and (fade := self._fade_curve(frames)) is not None:
             output *= fade[:, None]
         self.frame_count += frames
         return output

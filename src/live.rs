@@ -226,6 +226,9 @@ struct SampleRuntime {
     routes: Array2<f64>,
     spatial: Option<SampleSpatial>,
     oscillator_pair: Option<(usize, usize)>,
+    modal_start: Option<usize>,
+    modal_banks: Vec<crate::modal::Bank>,
+    ringing: Vec<bool>,
     amplitude: SampleAmplitude,
     minimum_hold_frames: f64,
     // Onset ratios for generated slots, scaled by the asset rate for file slots.
@@ -726,7 +729,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, oscillator_pair=None, lfo_parameter_count=0, named_stage_controls=0, callback_controls=None))]
+    #[pyo3(signature = (source, controls, smoothing, parameters, maps, context_capacity, crossfades, filters, equalizer=None, *, spatial=None, spatial_pair_start=0, oscillator_pair=None, modal_bank=None, lfo_parameter_count=0, named_stage_controls=0, callback_controls=None))]
     fn set_sample_controls(
         &mut self,
         source: usize,
@@ -741,6 +744,7 @@ impl LiveRuntime {
         spatial: Option<(&str, Vec<(usize, usize)>)>,
         spatial_pair_start: usize,
         oscillator_pair: Option<(usize, usize)>,
+        modal_bank: Option<(&str, usize)>,
         lfo_parameter_count: usize,
         named_stage_controls: usize,
         callback_controls: Option<Vec<CallbackControlInput>>,
@@ -761,6 +765,7 @@ impl LiveRuntime {
                     + 3 * eq.len()
                     + spatial.as_ref().map_or(0, |(_, indices)| 2 * indices.len())
                     + 2 * usize::from(oscillator_pair.is_some())
+                    + 3 * usize::from(modal_bank.is_some())
                     + crossfades.len(),
             ) != Some(lfo_parameter_count)
             || parameters.iter().any(|v| !v.is_finite())
@@ -772,6 +777,18 @@ impl LiveRuntime {
                 "Invalid live sample parameters or state",
             ));
         }
+        let modal = if let Some((document, start)) = modal_bank {
+            if start < 4 || start > parameters.len() / 3 - 3 {
+                return Err(PyValueError::new_err("Invalid modal parameter positions"));
+            }
+            Some(crate::modal::Bank::prepare(
+                document,
+                runtime.routes.nrows(),
+                runtime.rate,
+            )?)
+        } else {
+            None
+        };
         if oscillator_pair.is_some_and(|(detune, depth)| {
             detune == depth
                 || detune >= parameters.len() / 3
@@ -930,6 +947,8 @@ impl LiveRuntime {
         runtime.parameters = parameters;
         runtime.spatial = spatial;
         runtime.oscillator_pair = oscillator_pair;
+        runtime.modal_start = modal_bank.map(|(_, start)| start);
+        runtime.modal_banks = modal.map_or_else(Vec::new, |bank| vec![bank; runtime.active.len()]);
         runtime.crossfades = crossfades;
         runtime.equalizer_routes = equalizer_routes;
         runtime.filter_routes = filters
@@ -1340,6 +1359,9 @@ impl LiveRuntime {
             routes: routes.as_array().to_owned(),
             spatial: None,
             oscillator_pair: None,
+            modal_start: None,
+            modal_banks: Vec::new(),
+            ringing: vec![false; voices],
             amplitude,
             minimum_hold_frames,
             steps: vec![1.0; voices],
@@ -1514,6 +1536,12 @@ impl SourceRuntime {
                     || runtime.direct_gain != state.direct_gain
                     || runtime.spatial != state.spatial
                     || runtime.oscillator_pair != state.oscillator_pair
+                    || runtime.modal_start != state.modal_start
+                    || runtime
+                        .modal_banks
+                        .iter()
+                        .zip(&state.modal_banks)
+                        .any(|(a, b)| !a.same_definition(b))
                     || runtime.rate != state.rate
                     || runtime.active.len() != state.active.len()
                     || !runtime.signal.same_definition(&state.signal)
@@ -1646,6 +1674,260 @@ impl SampleRuntime {
         Ok(())
     }
 
+    fn excitation(
+        &mut self,
+        voice: usize,
+        frame: usize,
+        source_frame: i64,
+        offset: usize,
+        callback: CallbackFrame<'_>,
+    ) -> NativeResult<Option<f64>> {
+        let age = self.ages[voice] as f64;
+        let terminal_release = if let SampleSignal::File(file) = &mut self.signal {
+            let cursor = &mut file.cursors[voice];
+            if let Some(release_frame) = self.release_frames[voice] {
+                if age >= release_frame.ceil() && !cursor.state().released {
+                    cursor.release();
+                }
+            }
+            cursor.settle(source_frame);
+            if cursor.state().exhausted.is_some() {
+                return Ok(None);
+            }
+            if cursor.state().terminal_at == Some(source_frame) {
+                Some(
+                    file.end_hold_release_time_constant_seconds
+                        .expect("held-end cursor has a prepared release time constant"),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (value, complete) = self.amplitude.observe(
+            voice,
+            source_frame,
+            self.ages[voice],
+            self.release_frames[voice],
+            &self.controls,
+            terminal_release,
+            callback,
+        )?;
+        if terminal_release.is_some() {
+            self.release_frames[voice] =
+                Some(self.release_frames[voice].map_or(age, |previous| previous.min(age)));
+            if let SampleSignal::File(file) = &mut self.signal {
+                file.cursors[voice].release();
+            }
+        }
+        if complete {
+            return Ok(None);
+        }
+        if self.modal_start.is_none() {
+            self.observe_audio_lfos(voice, frame, offset)?;
+            self.observe_route_depths(voice, frame)?;
+        }
+        let mut level =
+            value * self.parameter(voice, 0, frame)? * self.parameter(voice, 2, frame)?;
+        for index in 0..self.crossfades.len() {
+            let position = self.parameter(
+                voice,
+                self.parameters.len() / 3 - self.crossfades.len() + index,
+                frame,
+            )?;
+            let (inward, equal_power) = self.crossfades[index];
+            level *= weight_at_position(position, inward, equal_power);
+        }
+        let step = tuned_pitch_ratio(
+            self.steps[voice],
+            self.parameter(voice, 1, frame)?,
+            self.parameter(voice, 3, frame)?,
+        )
+        .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
+        let (detune_ratio, depth_scale) = match self.oscillator_pair {
+            Some((detune, depth)) => (
+                (self.parameter(voice, detune, frame)? / 1200.0).exp2(),
+                self.parameter(voice, depth, frame)?,
+            ),
+            None => (1.0, 1.0),
+        };
+        let end_gain = match &mut self.signal {
+            SampleSignal::File(file) => {
+                let cursor = &mut file.cursors[voice];
+                // Reject unsupported steps without constructing a cursor error on the heap.
+                if cursor.state().plays_remaining > 0
+                    && file
+                        .repeat_span_frames
+                        .is_some_and(|span| step / cursor.rate() > span as f64)
+                {
+                    return Err(NativeError::Message(
+                        "One output tick cannot advance farther than the explicit repeat span",
+                    ));
+                }
+                let end_gain = cursor.end_gain(source_frame, step);
+                let Some(read) = cursor.read_plan(source_frame) else {
+                    return Ok(None);
+                };
+                for (channel, value) in self.source_values.iter_mut().enumerate() {
+                    *value = read.sample(|index| file.buffer.audio[[index as usize, channel]]);
+                }
+                end_gain
+            }
+            SampleSignal::Oscillator {
+                reference_hz,
+                bank,
+                phases,
+                layout,
+                ..
+            } => {
+                let frequency = step * *reference_hz;
+                match layout {
+                    OscillatorLayout::Single => {
+                        self.source_values[0] = periodic_sample(
+                            *bank,
+                            &mut phases[voice],
+                            frequency,
+                            self.rate,
+                            false,
+                        )?;
+                    }
+                    OscillatorLayout::Unison(components) => {
+                        let start = voice * components.len();
+                        self.source_values.fill(0.0);
+                        for (component, state) in components
+                            .iter()
+                            .zip(&mut phases[start..start + components.len()])
+                        {
+                            let sample = periodic_sample(
+                                *bank,
+                                state,
+                                frequency * component.frequency_ratio,
+                                self.rate,
+                                false,
+                            )?;
+                            for (output, gain) in self.source_values.iter_mut().zip(component.gains)
+                            {
+                                *output += sample * gain;
+                            }
+                        }
+                    }
+                    OscillatorLayout::Pair {
+                        mode,
+                        frequency_ratio,
+                        depth,
+                        ..
+                    } => {
+                        let carrier = voice * 2;
+                        let modulator = periodic_sample(
+                            *bank,
+                            &mut phases[carrier + 1],
+                            frequency * *frequency_ratio * detune_ratio,
+                            self.rate,
+                            false,
+                        )? * (*depth * depth_scale);
+                        let fm = *mode == OscillatorPairMode::Frequency;
+                        let carrier_frequency = if fm {
+                            frequency * (1.0 + modulator)
+                        } else {
+                            frequency
+                        };
+                        let sample = periodic_sample(
+                            *bank,
+                            &mut phases[carrier],
+                            carrier_frequency,
+                            self.rate,
+                            fm,
+                        )?;
+                        self.source_values
+                            .fill(if fm { sample } else { sample * modulator });
+                    }
+                }
+                1.0
+            }
+            SampleSignal::Silence => {
+                self.source_values[0] = 0.0;
+                1.0
+            }
+            SampleSignal::Noise {
+                distribution,
+                peak,
+                keys,
+                ..
+            } => {
+                crate::noise::sampler_frame(
+                    *distribution,
+                    *peak,
+                    keys[voice],
+                    self.ages[voice] as u64,
+                    &mut self.source_values,
+                );
+                1.0
+            }
+        };
+        let amplitude = level * self.gains[voice];
+        if self.filter_after_amplitude {
+            for value in &mut self.source_values {
+                *value *= amplitude;
+            }
+        }
+        for index in 0..self.equalizer_routes.len() {
+            let [f, g, w] = self.equalizer_routes[index].targets;
+            let inputs = [
+                self.parameter(voice, f, frame)?,
+                self.parameter(voice, g, frame)?,
+                self.parameter(voice, w, frame)?,
+            ];
+            let route = &self.equalizer_routes[index];
+            self.filters[voice].update_equalizer(route.band, &route.definition, inputs)?;
+        }
+        if self.filter_routes.is_empty() {
+            self.filters[voice].process(0, &mut self.source_values)?;
+        } else {
+            let mut stage = 0;
+            for index in 0..self.filter_routes.len() {
+                let route = self.filter_routes[index].clone();
+                let cutoff = self.parameter(voice, route.cutoff, frame)?;
+                let q = self.parameter(voice, route.q, frame)?;
+                if q <= 0.0 {
+                    return Err(NativeError::Message("Invalid live sample filter cutoff/Q"));
+                }
+                let cutoff = route
+                    .boundary
+                    .resolve(cutoff, route.minimum, route.maximum)
+                    .ok_or(NativeError::Message("Invalid live sample filter cutoff/Q"))?;
+                for _ in 0..route.stages {
+                    self.filters[voice].process_stage(
+                        self.frame + offset,
+                        stage,
+                        cutoff,
+                        q,
+                        &mut self.source_values,
+                    )?;
+                    stage += 1;
+                }
+            }
+            self.filters[voice].process_equalizer(
+                0,
+                self.frame + offset,
+                &mut self.source_values,
+            )?;
+        }
+        if let SampleSignal::File(file) = &mut self.signal {
+            file.cursors[voice]
+                .advance(step, source_frame + 1)
+                .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
+        }
+        Ok(Some(
+            end_gain
+                * if self.filter_after_amplitude {
+                    1.0
+                } else {
+                    amplitude
+                },
+        ))
+    }
+
     fn render_into(
         &mut self,
         mut output: ArrayViewMut2<'_, f64>,
@@ -1707,7 +1989,6 @@ impl SampleRuntime {
                 if let Some(generators) = &mut self.generators {
                     generators.observe_patch(voice, frame, &self.controls, Some(callback))?;
                 }
-                let age = self.ages[voice] as f64;
                 let fade = self.fade_starts[voice].map_or(1.0, |start| {
                     self.fade_gains[voice]
                         * (1.0 - (self.ages[voice] - start) as f64 / self.fade_frames[voice])
@@ -1719,251 +2000,44 @@ impl SampleRuntime {
                 }
                 let source_frame = i64::try_from(frame)
                     .map_err(|_| NativeError::Message("Live sample frame overflow"))?;
-                let terminal_release = if let SampleSignal::File(file) = &mut self.signal {
-                    let cursor = &mut file.cursors[voice];
-                    if let Some(release_frame) = self.release_frames[voice] {
-                        if age >= release_frame.ceil() && !cursor.state().released {
-                            cursor.release();
+                if self.modal_start.is_some() {
+                    self.observe_audio_lfos(voice, frame, offset)?;
+                    self.observe_route_depths(voice, frame)?;
+                }
+                let excitation = if self.ringing[voice] {
+                    None
+                } else {
+                    self.excitation(voice, frame, source_frame, offset, callback)?
+                };
+                let output_gain = if let Some(index) = self.modal_start {
+                    if let Some(gain) = excitation {
+                        for sample in &mut self.source_values {
+                            *sample *= gain;
                         }
+                    } else {
+                        self.ringing[voice] = true;
+                        self.source_values.fill(0.0);
                     }
-                    cursor.settle(source_frame);
-                    if cursor.state().exhausted.is_some() {
+                    let controls = [
+                        self.parameter(voice, index, frame)?,
+                        self.parameter(voice, index + 1, frame)?,
+                        self.parameter(voice, index + 2, frame)?,
+                    ];
+                    if self.modal_banks[voice].process(
+                        &mut self.source_values,
+                        controls,
+                        self.ringing[voice],
+                    )? {
                         self.active[voice] = false;
                         continue;
                     }
-                    if cursor.state().terminal_at == Some(source_frame) {
-                        Some(
-                            file.end_hold_release_time_constant_seconds
-                                .expect("held-end cursor has a prepared release time constant"),
-                        )
-                    } else {
-                        None
-                    }
+                    fade
+                } else if let Some(gain) = excitation {
+                    fade * gain
                 } else {
-                    None
-                };
-                let (value, complete) = self.amplitude.observe(
-                    voice,
-                    source_frame,
-                    self.ages[voice],
-                    self.release_frames[voice],
-                    &self.controls,
-                    terminal_release,
-                    callback,
-                )?;
-                if terminal_release.is_some() {
-                    self.release_frames[voice] =
-                        Some(self.release_frames[voice].map_or(age, |previous| previous.min(age)));
-                    if let SampleSignal::File(file) = &mut self.signal {
-                        file.cursors[voice].release();
-                    }
-                }
-                if complete {
                     self.active[voice] = false;
                     continue;
-                }
-                self.observe_audio_lfos(voice, frame, offset)?;
-                self.observe_route_depths(voice, frame)?;
-                let mut level =
-                    value * self.parameter(voice, 0, frame)? * self.parameter(voice, 2, frame)?;
-                for index in 0..self.crossfades.len() {
-                    let position = self.parameter(
-                        voice,
-                        self.parameters.len() / 3 - self.crossfades.len() + index,
-                        frame,
-                    )?;
-                    let (inward, equal_power) = self.crossfades[index];
-                    level *= weight_at_position(position, inward, equal_power);
-                }
-                let step = tuned_pitch_ratio(
-                    self.steps[voice],
-                    self.parameter(voice, 1, frame)?,
-                    self.parameter(voice, 3, frame)?,
-                )
-                .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
-                let (detune_ratio, depth_scale) = match self.oscillator_pair {
-                    Some((detune, depth)) => (
-                        (self.parameter(voice, detune, frame)? / 1200.0).exp2(),
-                        self.parameter(voice, depth, frame)?,
-                    ),
-                    None => (1.0, 1.0),
                 };
-                let end_gain = match &mut self.signal {
-                    SampleSignal::File(file) => {
-                        let cursor = &mut file.cursors[voice];
-                        // Reject unsupported steps without constructing a cursor error on the heap.
-                        if cursor.state().plays_remaining > 0
-                            && file
-                                .repeat_span_frames
-                                .is_some_and(|span| step / cursor.rate() > span as f64)
-                        {
-                            return Err(NativeError::Message(
-                                "One output tick cannot advance farther than the explicit repeat span",
-                            ));
-                        }
-                        let end_gain = cursor.end_gain(source_frame, step);
-                        let Some(read) = cursor.read_plan(source_frame) else {
-                            self.active[voice] = false;
-                            continue;
-                        };
-                        for (channel, value) in self.source_values.iter_mut().enumerate() {
-                            *value =
-                                read.sample(|index| file.buffer.audio[[index as usize, channel]]);
-                        }
-                        end_gain
-                    }
-                    SampleSignal::Oscillator {
-                        reference_hz,
-                        bank,
-                        phases,
-                        layout,
-                        ..
-                    } => {
-                        let frequency = step * *reference_hz;
-                        match layout {
-                            OscillatorLayout::Single => {
-                                self.source_values[0] = periodic_sample(
-                                    *bank,
-                                    &mut phases[voice],
-                                    frequency,
-                                    self.rate,
-                                    false,
-                                )?;
-                            }
-                            OscillatorLayout::Unison(components) => {
-                                let start = voice * components.len();
-                                self.source_values.fill(0.0);
-                                for (component, state) in components
-                                    .iter()
-                                    .zip(&mut phases[start..start + components.len()])
-                                {
-                                    let sample = periodic_sample(
-                                        *bank,
-                                        state,
-                                        frequency * component.frequency_ratio,
-                                        self.rate,
-                                        false,
-                                    )?;
-                                    for (output, gain) in
-                                        self.source_values.iter_mut().zip(component.gains)
-                                    {
-                                        *output += sample * gain;
-                                    }
-                                }
-                            }
-                            OscillatorLayout::Pair {
-                                mode,
-                                frequency_ratio,
-                                depth,
-                                ..
-                            } => {
-                                let carrier = voice * 2;
-                                let modulator = periodic_sample(
-                                    *bank,
-                                    &mut phases[carrier + 1],
-                                    frequency * *frequency_ratio * detune_ratio,
-                                    self.rate,
-                                    false,
-                                )? * (*depth * depth_scale);
-                                let fm = *mode == OscillatorPairMode::Frequency;
-                                let carrier_frequency = if fm {
-                                    frequency * (1.0 + modulator)
-                                } else {
-                                    frequency
-                                };
-                                let sample = periodic_sample(
-                                    *bank,
-                                    &mut phases[carrier],
-                                    carrier_frequency,
-                                    self.rate,
-                                    fm,
-                                )?;
-                                self.source_values.fill(if fm {
-                                    sample
-                                } else {
-                                    sample * modulator
-                                });
-                            }
-                        }
-                        1.0
-                    }
-                    SampleSignal::Silence => {
-                        self.source_values[0] = 0.0;
-                        1.0
-                    }
-                    SampleSignal::Noise {
-                        distribution,
-                        peak,
-                        keys,
-                        ..
-                    } => {
-                        crate::noise::sampler_frame(
-                            *distribution,
-                            *peak,
-                            keys[voice],
-                            self.ages[voice] as u64,
-                            &mut self.source_values,
-                        );
-                        1.0
-                    }
-                };
-                let amplitude = level * self.gains[voice];
-                if self.filter_after_amplitude {
-                    for value in &mut self.source_values {
-                        *value *= amplitude;
-                    }
-                }
-                for index in 0..self.equalizer_routes.len() {
-                    let [f, g, w] = self.equalizer_routes[index].targets;
-                    let inputs = [
-                        self.parameter(voice, f, frame)?,
-                        self.parameter(voice, g, frame)?,
-                        self.parameter(voice, w, frame)?,
-                    ];
-                    let route = &self.equalizer_routes[index];
-                    self.filters[voice].update_equalizer(route.band, &route.definition, inputs)?;
-                }
-                if self.filter_routes.is_empty() {
-                    self.filters[voice].process(0, &mut self.source_values)?;
-                } else {
-                    let mut stage = 0;
-                    for index in 0..self.filter_routes.len() {
-                        let route = self.filter_routes[index].clone();
-                        let cutoff = self.parameter(voice, route.cutoff, frame)?;
-                        let q = self.parameter(voice, route.q, frame)?;
-                        if q <= 0.0 {
-                            return Err(NativeError::Message(
-                                "Invalid live sample filter cutoff/Q",
-                            ));
-                        }
-                        let cutoff = route
-                            .boundary
-                            .resolve(cutoff, route.minimum, route.maximum)
-                            .ok_or(NativeError::Message("Invalid live sample filter cutoff/Q"))?;
-                        for _ in 0..route.stages {
-                            self.filters[voice].process_stage(
-                                self.frame + offset,
-                                stage,
-                                cutoff,
-                                q,
-                                &mut self.source_values,
-                            )?;
-                            stage += 1;
-                        }
-                    }
-                    self.filters[voice].process_equalizer(
-                        0,
-                        self.frame + offset,
-                        &mut self.source_values,
-                    )?;
-                }
-                let output_gain = fade
-                    * end_gain
-                    * if self.filter_after_amplitude {
-                        1.0
-                    } else {
-                        amplitude
-                    };
                 if let Some(spatial) = self.spatial {
                     let stereo = self.source_values.len() == 2;
                     let mut resolve = |(common, slot), neutral| -> NativeResult<f64> {
@@ -2011,11 +2085,6 @@ impl SampleRuntime {
                             .sum::<f64>();
                         output[[offset, channel]] += mixed * output_gain;
                     }
-                }
-                if let SampleSignal::File(file) = &mut self.signal {
-                    file.cursors[voice]
-                        .advance(step, source_frame + 1)
-                        .map_err(|_| NativeError::Message("Invalid live sample advance"))?;
                 }
                 self.ages[voice] += 1;
             }
@@ -2111,6 +2180,10 @@ impl SampleRuntime {
                 }
                 self.active[voice] = true;
                 self.generator_active[voice] = false;
+                self.ringing[voice] = false;
+                if let Some(bank) = self.modal_banks.get_mut(voice) {
+                    bank.states.fill(0.0);
+                }
                 match &mut self.signal {
                     SampleSignal::File(file) => {
                         if file.repeat_span_frames.is_some() && offset != 0.0 {

@@ -6,13 +6,15 @@ from test_effects import graph_input
 from test_modulated_multitap import replay_audio
 from test_noise import scalar_noise, score
 from test_rubberband import write_wav
+from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor import audio_effects, synth_trace
-from ufor.events import Release, Trigger
+from ufor.events import ControlChange, Release, Trigger
+from ufor.samples.instrument import SampleInstrumentScore
 from ufor.samples.processing import ModalBankSettings, ModalMode
 from ufor.synth import SynthInstrumentScore
 
-from enge import effects, live, noise
+from enge import effects, live, noise, sample_instrument
 from enge.modal import fit_modes
 
 
@@ -211,3 +213,70 @@ def test_noise_chord_rings_after_release_with_independent_damping(
             end = min(start + block, 48000)
             engine.advance_into({"body": []}, [], start, end, output[start:end])
         check_audio(tmp_path / f"noise-live-{block}.wav", output, expected)
+
+
+def test_stereo_strike_responds_to_pressure_after_sample_end(tmp_path: Path) -> None:
+    raw = sample_score(frames=8).model_dump(mode="json")
+    raw["body"]["settings"]["controls"] = {"pressure": {}}
+    slot = raw["body"]["slots"][0]
+    slot.update(modal_controls())
+    slot["mapping"]["pitch_tracking"] = False
+    score = SampleInstrumentScore.model_validate(raw)
+    sample = np.zeros((8, 2))
+    sample[0] = [0.5, -0.25]
+    prepared = sample_instrument.prepare(score, {"asset": sample})
+    actions = sample_instrument.prepare_trace(
+        prepared,
+        [
+            Trigger(tick=0, ordinal=0, part="main", trigger_id="strike", key=81),
+            ControlChange(
+                tick=2001,
+                ordinal=0,
+                scope="trigger",
+                part="main",
+                trigger_id="strike",
+                control="pressure",
+                value=0.5,
+            ),
+        ],
+        seed=0,
+    ).actions
+    frames = np.arange(48000)
+    # Default control smoothing takes 5 ms, starting at the previous value.
+    pressure = 0.5 * np.clip((frames - 2001) / 240, 0, 1)
+    decay = (np.cumsum(100**pressure) - 1) / 48000
+    expected = (np.cos(2 * np.pi * 880 * frames / 48000) * 0.001 ** (decay / 0.2))[
+        :, None
+    ] * [0.25, -0.0625]
+    split = 1045
+    first = [a for a in actions if a.tick < split]
+    last = [a for a in actions if a.tick >= split]
+    for backend in ("numpy", "native"):
+        player = sample_instrument.OfflineSampler(prepared, backend)
+        head = player.advance(list(first), 0, split)
+        snapshot = sample_instrument.SamplerSnapshot.model_validate_json(
+            player.snapshot().model_dump_json()
+        )
+        player = sample_instrument.OfflineSampler(prepared, backend)
+        player.restore(snapshot)
+        actual = np.vstack([head, player.advance(list(last), split, 48000)])
+        check_audio(tmp_path / f"strike-{backend}.wav", actual, expected)
+        assert not player.snapshot().voices
+    engine = live.NativeLiveEngine(
+        {"body": sample_instrument.PersistentSampler(prepared)}, 2048
+    )
+    result = np.empty_like(expected)
+    engine.advance_into({"body": list(first)}, [], 0, split, result[:split])
+    checkpoint = engine.snapshot()
+    for block in (257, 2048):
+        engine.restore(checkpoint)
+        for start in range(split, 48000, block):
+            end = min(start + block, 48000)
+            engine.advance_into(
+                {"body": [a for a in last if start <= a.tick < end]},
+                [],
+                start,
+                end,
+                result[start:end],
+            )
+        check_audio(tmp_path / f"strike-live-{block}.wav", result, expected)
