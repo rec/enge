@@ -98,15 +98,8 @@ between the original, the repaired copy and the difference at the same
 playback position. If the difference contains snare hits, consonants
 or the ends of notes, the repair is taking too much away.
 
-### What enge can do today
-
-- [High-pass and notch filters](../test/test_restoration.py) can reduce DC,
-  low rumble and steady hum at known frequencies.
-
 ### Further repairs
 
-- **Drifting hum and buzz.** Track a fundamental and its harmonics from a
-  marked noise interval. Hold the estimate when a bass note crosses it.
 - **Tape speed and azimuth.** Estimate wow and flutter from a pilot tone or
   stable reference. Show the speed curve before resampling. Separately
   estimate interchannel delay on shared material and audition mono

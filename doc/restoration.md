@@ -72,6 +72,19 @@ processing the full recording. Lower `maximum_cut_db` if notes sound watery.
 Skip any pass by using its input for the next step. Pass the original
 channel order when reusing a profile.
 
+## Drifting hum and buzz
+
+Select at least half a second of hum without music. Use the mains frequency
+of the original recording. Listen to the removed sound for bass notes.
+
+```pycon
+>>> from enge.hum import remove_hum
+>>> t = np.arange(48000) / 48000
+>>> buzz = np.cos(2 * np.pi * 50.1 * t)[:, None] * 0.02
+>>> quiet = remove_hum(buzz, 0, 24000, mains_hz=50)
+
+```
+
 ## Remove a local whistle
 
 Select the affected channel and frequency range. Leave at least 1,536 clean
