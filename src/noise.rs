@@ -6,12 +6,15 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use ufor::error::Error;
-use ufor::noise::{brown_sample, pink_sample, white_sample};
+use ufor::noise::{Source, white_sample};
 use ufor::samples::source::NoiseDistribution;
 use ufor::synth::NoiseKind;
 
-type RenderedNoise<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>, f64);
+type RenderedNoise<'py> = (
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray3<f64>>,
+    Vec<f64>,
+);
 
 fn sampler_sample(distribution: NoiseDistribution, peak: f64, key: u64, index: u64) -> f64 {
     let value = match distribution {
@@ -72,30 +75,20 @@ pub(crate) fn sampler_noise_samples<'py>(
     Ok(samples.into_pyarray(py))
 }
 
-pub(crate) fn parse_kind(value: &str) -> PyResult<NoiseKind> {
-    serde_json::from_value(serde_json::Value::String(value.to_owned()))
-        .map_err(|error| PyValueError::new_err(error.to_string()))
-}
-
-pub(crate) fn sample(
-    kind: NoiseKind,
-    key: u64,
-    index: u64,
-    rate: f64,
-    previous: &mut f64,
-) -> Result<f64, Error> {
-    Ok(match kind {
-        NoiseKind::White => white_sample(key, index),
-        NoiseKind::Pink => pink_sample(key, index),
-        NoiseKind::Brown => {
-            *previous = brown_sample(key, index, *previous, rate)?;
-            *previous
-        }
-    })
+pub(crate) fn prepare(value: &str, rate: f64) -> PyResult<(Source, bool)> {
+    let kind: NoiseKind = if value.starts_with('{') {
+        serde_json::from_str(value)
+    } else {
+        serde_json::from_value(serde_json::Value::String(value.to_owned()))
+    }
+    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let source =
+        Source::new(kind, rate).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok((source, kind.parameter().is_some()))
 }
 
 #[pyfunction]
-#[pyo3(signature = (key, start, rate, gains, envelope, routes, filter_inputs, filter_after_amplitude=false, *, noise="white", previous=0.0))]
+#[pyo3(signature = (key, start, rate, gains, envelope, routes, filter_inputs, filter_after_amplitude=false, *, noise="white", state=Vec::new(), values=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_noise<'py>(
     py: Python<'py>,
@@ -108,18 +101,27 @@ pub fn render_noise<'py>(
     filter_inputs: filters::Inputs<'py>,
     filter_after_amplitude: bool,
     noise: &str,
-    mut previous: f64,
+    state: Vec<f64>,
+    values: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<RenderedNoise<'py>> {
-    let kind = parse_kind(noise)?;
-    let valid_previous = if kind == NoiseKind::Brown && start != 0 {
-        (-1.0..=1.0).contains(&previous)
-    } else {
-        previous == 0.0
-    };
-    if !valid_previous {
-        return Err(PyValueError::new_err("Invalid noise accumulator"));
+    let (generator, adjustable) = prepare(noise, rate)?;
+    if state.len() != generator.memory_size()
+        || state
+            .iter()
+            .any(|v| !v.is_finite() || (start == 0 && *v != 0.0))
+    {
+        return Err(PyValueError::new_err("Invalid noise state"));
     }
+    let mut history = [0.0; 12];
+    history[..state.len()].copy_from_slice(&state);
     let count = gains.len();
+    if values
+        .as_ref()
+        .is_some_and(|v| !adjustable || v.len() != count)
+    {
+        return Err(PyValueError::new_err("Invalid noise modulation"));
+    }
+    let values = values.map(|v| v.as_array().to_vec());
     let limit = 1_u128 << 64;
     if start > limit
         || count as u128 > limit - start
@@ -135,12 +137,13 @@ pub fn render_noise<'py>(
     let routes: Vec<f64> = routes.as_array().iter().copied().collect();
     let spans = envelope_spans(envelope, count)?;
     let mut bank = filters::FilterBank::new(Some(filter_inputs), rate, count, 1)?;
-    let (audio, memory, previous) = py.detach(move || -> PyResult<_> {
+    let (audio, memory, history) = py.detach(move || -> PyResult<_> {
         let amplitudes = envelope_amplitudes(&spans, count);
         let mut audio = Array2::zeros((count, routes.len()));
         for i in 0..count {
             let index = (start + i as u128) as u64;
-            let mut source = [sample(kind, key, index, rate, &mut previous)
+            let mut source = [generator
+                .sample(key, index, &mut history, values.as_ref().map(|v| v[i]))
                 .map_err(|error| PyValueError::new_err(error.to_string()))?];
             let gain = amplitudes[i] * gains[i];
             if filter_after_amplitude {
@@ -158,7 +161,11 @@ pub fn render_noise<'py>(
         if audio.iter().any(|v| !v.is_finite()) {
             return Err(PyValueError::new_err("Non-finite noise output"));
         }
-        Ok((audio, bank.states, previous))
+        Ok((
+            audio,
+            bank.states,
+            history[..generator.memory_size()].to_vec(),
+        ))
     })?;
-    Ok((audio.into_pyarray(py), memory.into_pyarray(py), previous))
+    Ok((audio.into_pyarray(py), memory.into_pyarray(py), history))
 }

@@ -20,10 +20,10 @@ use ufor::envelfo::Waveform;
 use ufor::fm::FmTopology;
 use ufor::modulation::math::Mapping;
 use ufor::modulation::{Interpolation, Point};
+use ufor::noise::Source;
 use ufor::oscillator::{advance_phase, sample_at_angle};
 use ufor::samples::controls::FrameRamp;
 use ufor::samples::processing::FilterBoundary;
-use ufor::synth::NoiseKind;
 use ufor::synth_pitch;
 
 use generators::GeneratorBank;
@@ -218,7 +218,7 @@ pub struct SynthRuntimeSnapshot {
     rate: f64,
     waveform: Waveform,
     source_kind: u8,
-    noise_kind: NoiseKind,
+    noise_source: Option<(Source, Option<usize>)>,
     modal_banks: Vec<crate::modal::Bank>,
     patches: Vec<crate::modular::ModularPatch>,
     duty: f64,
@@ -263,7 +263,7 @@ pub struct SynthRuntimeSnapshot {
     graph_history: Vec<f64>,
     noise_keys: Vec<u64>,
     noise_counters: Vec<u128>,
-    noise_previous: Vec<f64>,
+    noise_state: Vec<[f64; 12]>,
     gains: Vec<f64>,
     active: Vec<bool>,
     ages: Vec<usize>,
@@ -291,7 +291,7 @@ pub struct SynthRuntime {
     filter_after_amplitude: bool,
     waveform: Waveform,
     source_kind: u8,
-    noise_kind: NoiseKind,
+    noise_source: Option<(Source, Option<usize>)>,
     modal_banks: Vec<crate::modal::Bank>,
     patches: Vec<crate::modular::ModularPatch>,
     patch_inputs: Vec<crate::modular::VoiceInput>,
@@ -321,7 +321,7 @@ pub struct SynthRuntime {
     graph_history: Vec<f64>,
     noise_keys: Vec<u64>,
     noise_counters: Vec<u128>,
-    noise_previous: Vec<f64>,
+    noise_state: Vec<[f64; 12]>,
     gains: Vec<f64>,
     active: Vec<bool>,
     ages: Vec<usize>,
@@ -400,7 +400,7 @@ impl SynthRuntime {
             rate,
             waveform,
             source_kind: 0,
-            noise_kind: NoiseKind::White,
+            noise_source: None,
             modal_banks: Vec::new(),
             patches: Vec::new(),
             patch_inputs: Vec::new(),
@@ -443,7 +443,7 @@ impl SynthRuntime {
             graph_history: Vec::new(),
             noise_keys: vec![0; slots],
             noise_counters: vec![0; slots],
-            noise_previous: vec![0.0; slots],
+            noise_state: Vec::new(),
             gains: vec![0.0; slots],
             active: vec![false; slots],
             ages: vec![0; slots],
@@ -699,7 +699,13 @@ impl SynthRuntime {
             max_records,
         )?;
         runtime.source_kind = 2;
-        runtime.noise_kind = noise::parse_kind(noise)?;
+        let (source, adjustable) = noise::prepare(noise, rate)?;
+        let slot = adjustable.then_some(if modal_bank.is_some() { 4 } else { 1 });
+        if slot.is_some_and(|i| 3 * i >= runtime.parameter_definitions.len()) {
+            return Err(PyValueError::new_err("Missing noise parameter"));
+        }
+        runtime.noise_source = Some((source, slot));
+        runtime.noise_state = vec![[0.0; 12]; runtime.active.len()];
         if let Some(document) = modal_bank {
             if runtime.parameter_definitions.len() < 12 {
                 return Err(PyValueError::new_err("Missing modal parameters"));
@@ -800,7 +806,7 @@ impl SynthRuntime {
             rate: self.rate,
             waveform: self.waveform,
             source_kind: self.source_kind,
-            noise_kind: self.noise_kind,
+            noise_source: self.noise_source,
             modal_banks: self.modal_banks.clone(),
             patches: self.patches.clone(),
             duty: self.duty,
@@ -845,7 +851,7 @@ impl SynthRuntime {
             graph_history: self.graph_history.clone(),
             noise_keys: self.noise_keys.clone(),
             noise_counters: self.noise_counters.clone(),
-            noise_previous: self.noise_previous.clone(),
+            noise_state: self.noise_state.clone(),
             gains: self.gains.clone(),
             active: self.active.clone(),
             ages: self.ages.clone(),
@@ -893,7 +899,7 @@ impl SynthRuntime {
         self.modal_banks.clone_from(&snapshot.modal_banks);
         self.patches.clone_from(&snapshot.patches);
         self.noise_counters.clone_from(&snapshot.noise_counters);
-        self.noise_previous.clone_from(&snapshot.noise_previous);
+        self.noise_state.clone_from(&snapshot.noise_state);
         self.gains.clone_from(&snapshot.gains);
         self.active.clone_from(&snapshot.active);
         self.ages.clone_from(&snapshot.ages);
@@ -958,7 +964,7 @@ impl SynthRuntime {
                 .first()
                 .zip(snapshot.patches.first())
                 .is_some_and(|(a, b)| !a.same_definition(b))
-            || self.noise_kind != snapshot.noise_kind
+            || self.noise_source != snapshot.noise_source
             || self.modal_banks.len() != snapshot.modal_banks.len()
             || self
                 .modal_banks
@@ -1251,14 +1257,20 @@ impl SynthRuntime {
                 } else {
                     let index = u64::try_from(self.noise_counters[voice])
                         .map_err(|_| NativeError::Message("Persistent noise counter exhausted"))?;
-                    let sample = noise::sample(
-                        self.noise_kind,
-                        self.noise_keys[voice],
-                        index,
-                        self.rate,
-                        &mut self.noise_previous[voice],
-                    )
-                    .map_err(|_| NativeError::Message("Invalid persistent noise state"))?;
+                    let slot = self.noise_source.as_ref().and_then(|(_, slot)| *slot);
+                    let value = slot.map(|i| self.parameter(voice, i)).transpose()?;
+                    let (source, _) = self
+                        .noise_source
+                        .as_ref()
+                        .ok_or(NativeError::Message("Missing noise source"))?;
+                    let sample = source
+                        .sample(
+                            self.noise_keys[voice],
+                            index,
+                            &mut self.noise_state[voice],
+                            value,
+                        )
+                        .map_err(|_| NativeError::Message("Invalid persistent noise state"))?;
                     self.noise_counters[voice] += 1;
                     sample
                 };
@@ -1424,7 +1436,7 @@ impl SynthRuntime {
                     }
                     self.noise_keys[voice] = action[3] as u64 | ((action[4] as u64) << 32);
                     self.noise_counters[voice] = 0;
-                    self.noise_previous[voice] = 0.0;
+                    self.noise_state[voice] = [0.0; 12];
                     self.frequencies[voice] = 1.0;
                     self.gains[voice] = action[5];
                 } else {

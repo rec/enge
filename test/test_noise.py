@@ -15,7 +15,29 @@ from ufor.samples.processing import FilterOrder, ResonantFilter
 from ufor.segments import Segment
 from ufor.synth import SynthInstrumentScore
 
-from enge import filters, noise, synth
+from enge import _native, filters, noise, synth
+
+SOURCES: list[str | dict[str, object]] = [
+    "white",
+    "pink",
+    "brown",
+    "blue",
+    "violet",
+    "binary",
+    "gaussian",
+    {"kind": "colored", "slope_db_per_octave": -2.5},
+    {"kind": "colored", "slope_db_per_octave": 4.5},
+    {"kind": "dust", "density_hz": 600},
+    {"kind": "velvet", "density_hz": 3000},
+    {"kind": "stepped", "rate_hz": 1000},
+    {"kind": "interpolated", "rate_hz": 1000},
+    {"kind": "lfsr", "bits": 7},
+    {"kind": "lfsr", "bits": 15},
+    {"kind": "lfsr", "bits": 23},
+    {"kind": "crackle", "chaos": 1.95},
+    {"kind": "band_limited", "low_hz": 400, "high_hz": 3000},
+    {"kind": "pitched", "frequency_hz": 200},
+]
 
 
 def score() -> SynthInstrumentScore:
@@ -197,12 +219,13 @@ def test_noise_dynamic_filter_and_minimum_hold_match_oracle(
 
 
 @pytest.mark.parametrize("order", ["before_amplitude", "after_amplitude"])
-@pytest.mark.parametrize("color", ["white", "pink", "brown"])
+@pytest.mark.parametrize("color", SOURCES)
 def test_noise_backends_match_across_blocks_and_restore(
     tmp_path: Path,
     order: str,
-    color: str,
+    color: str | dict[str, object],
 ) -> None:
+    name = color if isinstance(color, str) else color["kind"]
     raw = score().model_dump()
     voice = raw["body"]["voices"][0]
     voice["noise"] = color
@@ -248,7 +271,7 @@ def test_noise_backends_match_across_blocks_and_restore(
         offline.restore(saved)
         tail = offline.advance([a for a in actions if a.tick >= cursor], cursor, 48000)
         check_audio(
-            tmp_path / f"offline-{color}-{backend}.wav",
+            tmp_path / f"offline-{name}-{backend}.wav",
             np.concatenate([head, tail]),
             expected,
         )
@@ -271,13 +294,159 @@ def test_noise_backends_match_across_blocks_and_restore(
         ]
     )
 
-    check_audio(tmp_path / f"persistent-{color}.wav", actual, expected)
+    check_audio(tmp_path / f"persistent-{name}.wav", actual, expected)
     np.testing.assert_allclose(replay, actual[cursor:], atol=0)
+
+
+@pytest.mark.parametrize("source", SOURCES[3:])
+def test_noise_source_characteristics(
+    tmp_path: Path, source: str | dict[str, object]
+) -> None:
+    prepared = noise.PreparedVoice.model_validate(
+        definition().model_dump() | {"noise": source}
+    )
+    expected = noise.VoiceRenderer.start(prepared, 42).render(48000, np.ones(48000))
+    actual = noise.VoiceRenderer.start(prepared, 42, "native").render(
+        48000, np.ones(48000)
+    )
+    check_audio(tmp_path / "source.wav", actual, expected)
+    x = actual[:, 0]
+    assert np.std(x) > 1e-4
+    kind = source if isinstance(source, str) else source["kind"]
+    if kind in ("blue", "violet", "colored", "band_limited"):
+        power = abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        if kind == "band_limited":
+            assert power[700:1500].mean() > 1000 * max(
+                power[20:100].mean(), power[10000:].mean()
+            )
+            return
+        slope = (
+            {"blue": 3, "violet": 6}[source]
+            if isinstance(source, str)
+            else source["slope_db_per_octave"]
+        )
+        levels = [
+            10 * np.log10(power[i : 2 * i].mean())
+            for i in (125, 250, 500, 1000, 2000, 4000)
+        ]
+        assert np.polyfit(np.arange(6), levels, 1)[0] == pytest.approx(slope, abs=0.6)
+    elif kind == "binary":
+        assert set(x) == {-1, 1}
+    elif kind == "gaussian":
+        assert x.std() == pytest.approx(0.25, abs=0.005)
+        assert np.mean((x / x.std()) ** 4) == pytest.approx(3, abs=0.1)
+    elif kind == "dust":
+        assert 510 < np.count_nonzero(x) < 690
+    elif kind == "velvet":
+        assert np.all(np.sum(abs(x.reshape(-1, 16)), axis=1) == 1)
+    elif kind == "stepped":
+        assert np.count_nonzero(np.diff(x)) == 999
+    elif kind == "interpolated":
+        assert np.max(abs(np.diff(x.reshape(-1, 48), n=2, axis=1))) < 1e-14
+    elif kind == "lfsr":
+        assert isinstance(source, dict) and isinstance(source["bits"], int)
+        period = 2 ** source["bits"] - 1
+        assert set(x) == {-1, 1}
+        if period < len(x):
+            np.testing.assert_array_equal(x[period:], x[:-period])
+    elif kind == "pitched":
+        np.testing.assert_array_equal(x[240:], x[:-240])
+    elif kind == "crackle":
+        assert np.isfinite(x).all() and abs(x.mean()) < 0.001
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "base", "amount"),
+    [
+        ("colored", "slope_db_per_octave", -3, 6),
+        ("stepped", "rate_hz", 500, 1000),
+        ("interpolated", "rate_hz", 500, 1000),
+        ("dust", "density_hz", 300, 3000),
+        ("pitched", "frequency_hz", 200, 300),
+    ],
+)
+def test_noise_control_changes_source_during_note(
+    tmp_path: Path, kind: str, field: str, base: float, amount: float
+) -> None:
+    raw = score().model_dump()
+    voice = raw["body"]["voices"][0]
+    voice["noise"] = {"kind": kind, field: base}
+    voice["processing"] = {}
+    voice["envelope"] = definition().envelope.model_dump()
+    voice["bindings"][0]["smoothing"] = 0
+    target = {"name": "noise", "parameter": field}
+    unit = "db" if kind == "colored" else "hz"
+    voice["modulation"]["parameters"][0].update(
+        target=target, unit=unit, minimum=base, default=base, maximum=base + amount
+    )
+    route = voice["modulation"]["routes"][0]
+    route.update(target=target, unit=unit)
+    route["points"][1]["amount"] = amount
+    document = SynthInstrumentScore.model_validate(raw)
+    actions = synth_trace.prepare(
+        document.body, [trigger(), change(16000, 1)], seed=22
+    ).actions
+    start = next(a for a in actions if isinstance(a, synth_trace.VoiceStart))
+    assert start.noise_key is not None
+    prepared = noise.prepare(_native.PreparedSynthScore(document.model_dump_json()))
+    source = noise.PreparedVoice.model_validate(
+        definition().model_dump() | {"noise": voice["noise"]}
+    )
+    renderer = noise.VoiceRenderer.start(source, start.noise_key)
+    expected = renderer.render(
+        48000,
+        np.ones(48000),
+        source_values=np.where(
+            np.arange(48000) < 16000, float(base), float(base + amount)
+        ),
+    )
+    for engine in (
+        noise.OfflineNoise(prepared),
+        noise.OfflineNoise(prepared, "native"),
+        noise.PersistentNoise(prepared),
+    ):
+        head = engine.advance([a for a in actions if a.tick < 20000], 0, 20000)
+        saved = engine.snapshot()
+        tail = engine.advance([], 20000, 48000)
+        engine.restore(saved)
+        np.testing.assert_array_equal(engine.advance([], 20000, 48000), tail)
+        check_audio(
+            tmp_path / f"control-{kind}.wav", np.concatenate([head, tail]), expected
+        )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"kind": "band_limited", "low_hz": 100, "high_hz": 24000},
+        {"kind": "stepped", "rate_hz": 48001},
+        {"kind": "dust", "density_hz": 48001},
+        {"kind": "pitched", "frequency_hz": 24001},
+    ],
+)
+def test_noise_rejects_sources_outside_the_sample_rate(
+    source: dict[str, object],
+) -> None:
+    raw = score().model_dump()
+    raw["body"]["voices"][0]["noise"] = source
+    with pytest.raises(ValueError, match="Nyquist|sample rate|period"):
+        noise.prepare(SynthInstrumentScore.model_validate(raw))
+
+
+def test_noise_rejects_incomplete_filter_history() -> None:
+    prepared = noise.PreparedVoice.model_validate(
+        definition().model_dump()
+        | {"noise": {"kind": "colored", "slope_db_per_octave": 1}}
+    )
+    state = noise.VoiceRenderer.start(prepared, 42).model_dump()
+    state["source_state"].pop()
+    with pytest.raises(ValueError, match="source state"):
+        noise.VoiceRenderer.model_validate(state)
 
 
 def test_white_noise_reads_snapshots_without_brown_state() -> None:
     old = noise.VoiceRenderer.start(definition(), 0).model_dump(
-        exclude={"brown_previous"}
+        exclude={"brown_previous", "source_state"}
     )
     assert noise.VoiceRenderer.model_validate(old).brown_previous is None
 
@@ -419,8 +588,7 @@ def test_native_noise_has_no_python_dsp_fallback(
         raise AssertionError("Native noise called Python DSP")
 
     monkeypatch.setattr(noise, "noise_samples", forbidden)
-    monkeypatch.setattr(noise, "pink_sample", forbidden)
-    monkeypatch.setattr(noise, "brown_sample", forbidden)
+    monkeypatch.setattr(noise, "sample", forbidden)
     monkeypatch.setattr(synth.VoiceEnvelopeRenderer, "amplitude_samples", forbidden)
     monkeypatch.setattr(synth, "route_samples", forbidden)
     monkeypatch.setattr(filters, "filter_samples", forbidden)
@@ -463,8 +631,9 @@ def test_noise_muting_and_interleaving_preserve_stream(
     assert renderer.frame_count == 48000
 
 
-def test_noise_lfo_amplitude_matches_oracle(
-    tmp_path: Path, backend: Literal["numpy", "native"]
+@pytest.mark.parametrize("color", [False, True])
+def test_noise_lfo_modulates_amplitude_or_color(
+    tmp_path: Path, backend: Literal["numpy", "native"], color: bool
 ) -> None:
     raw = score().model_dump()
     voice = raw["body"]["voices"][0]
@@ -474,26 +643,38 @@ def test_noise_lfo_amplitude_matches_oracle(
         "release": [{"duration": 0, "to": 0}],
     }
     voice["envelfos"] = {"pulse": {"kind": "lfo", "shape": "sine", "rate": 2}}
+    if color:
+        voice["noise"] = {"kind": "colored", "slope_db_per_octave": 0}
+    target = (
+        {"name": "noise", "parameter": "slope_db_per_octave"}
+        if color
+        else {"name": "processing", "parameter": "amplitude"}
+    )
+    unit = "db" if color else "ratio"
+    base, depth = (0, 6) if color else (1, 1)
     voice["modulation"] = {
         "sources": [{"name": "pulse", "scope": "voice", "minimum": -1, "maximum": 1}],
         "parameters": [
             {
-                "target": {"name": "processing", "parameter": "amplitude"},
-                "unit": "ratio",
+                "target": target,
+                "unit": unit,
                 "scope": "voice",
-                "minimum": 0,
-                "maximum": 2,
-                "default": 1,
+                "minimum": base - depth,
+                "maximum": base + depth,
+                "default": base,
             }
         ],
         "routes": [
             {
                 "name": "pulse",
                 "source": "pulse",
-                "target": {"name": "processing", "parameter": "amplitude"},
-                "unit": "ratio",
+                "target": target,
+                "unit": unit,
                 "operation": "add",
-                "points": [{"input": -1, "amount": -1}, {"input": 1, "amount": 1}],
+                "points": [
+                    {"input": -1, "amount": -depth},
+                    {"input": 1, "amount": depth},
+                ],
             }
         ],
     }
@@ -505,8 +686,22 @@ def test_noise_lfo_amplitude_matches_oracle(
     actual = noise.OfflineNoise(noise.prepare(document), backend).advance(
         actions, 0, 48000
     )
-    gain = (1 + np.sin(2 * np.pi * 2 * np.arange(48000) / 48000)) * 10 ** (-12 / 20)
-    expected = scalar_noise(start.noise_key, 0, 48000) * gain[:, None] * [[1, 0.5]]
+    signal = base + depth * np.sin(2 * np.pi * 2 * np.arange(48000) / 48000)
+    if color:
+        prepared = noise.PreparedVoice.model_validate(
+            definition().model_dump() | {"noise": voice["noise"]}
+        )
+        expected = noise.VoiceRenderer.start(prepared, start.noise_key).render(
+            48000, np.full(48000, 10 ** (-12 / 20)), source_values=signal
+        )
+        if backend == "native":
+            live = noise.PersistentNoise(noise.prepare(document)).advance(
+                actions, 0, 48000
+            )
+            check_audio(tmp_path / "live-color-lfo.wav", live, expected)
+    else:
+        gain = signal * 10 ** (-12 / 20)
+        expected = scalar_noise(start.noise_key, 0, 48000) * gain[:, None] * [[1, 0.5]]
     check_audio(tmp_path / "noise-lfo.wav", actual, expected)
 
 

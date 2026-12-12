@@ -321,24 +321,44 @@ with their own operator/envelope models, shared clocks, scoped controls and
 snapshots. See the [supported Yamaha profile and known limits](doc/yamaha-profile.md).
 Further Yamaha fidelity and performance-mode expansion are deferred.
 
-The noise engine in [noise.py](enge/noise.py) accepts uFor `NoiseVoice`
-definitions with `noise: "white"`, `"pink"` or `"brown"` and
-`pitch_tracking: false`. Prepare the score
+The noise engine in [noise.py](enge/noise.py) renders uFor `NoiseVoice`
+definitions. Set `pitch_tracking: false` and choose a source in `noise`.
+Use `"white"`, `"pink"`, `"brown"`, `"blue"`, `"violet"`, `"binary"` or
+`"gaussian"` for a fixed source. To try a configurable source in the
+[noise fixture](conformance/noise-instrument.json), replace the value
+`"white"` of the `noise` field with one of these objects.
+
+| Sound | Value of `noise` |
+|---|---|
+| Adjustable colour, from −6 to +6 dB per octave | `{"kind":"colored","slope_db_per_octave":-2}` |
+| Random impulses averaging 30 per second | `{"kind":"dust","density_hz":30}` |
+| One impulse per half millisecond | `{"kind":"velvet","density_hz":2000}` |
+| Random values held for 10 ms | `{"kind":"stepped","rate_hz":100}` |
+| Linear ramps between random values | `{"kind":"interpolated","rate_hz":100}` |
+| Repeating binary sequence with a 7, 15 or 23 bit register | `{"kind":"lfsr","bits":7}` |
+| Crackle with chaos from 1 to 2 | `{"kind":"crackle","chaos":1.95}` |
+| Filtered white noise between two frequencies | `{"kind":"band_limited","low_hz":300,"high_hz":3000}` |
+| A short loop of noise repeating at 220 Hz | `{"kind":"pitched","frequency_hz":220}` |
+
+Prepare the score
 with `noise.prepare(score)`, construct `noise.OfflineNoise(prepared,
 backend="native")` for Rust or omit the backend for NumPy, then use the same
-`advance`, `snapshot`, and `restore` operations. See the
-[noise fixture](conformance/noise-instrument.json) and
-[portable noise contract](../ufor/doc/noise-synthesis.md).
+`advance`, `snapshot`, and `restore` operations. For live playback use
+`noise.PersistentNoise(prepared)`.
 
 Each prepared note carries its own deterministic stream key derived from the
 performance seed. Block sizes, muting, and snapshot continuation preserve that
 stream. The source is mono. The authored filter order puts resonant filters
 before or after amplitude processing, and channel routes follow both. Cutoff,
-Q, and amplitude support controls and LFOs. Pitch does not affect noise.
+Q, and amplitude support controls and LFOs. You can also modulate colour
+slope, dust density, step or interpolation rate and loop frequency. Target
+`noise` with the field name shown above, using `db` for slope and `hz` for
+rates. Note pitch does not change the source.
 Both offline backends and the persistent native engine use uFor's source
-formulas. Brown noise retains its previous raw sample per active voice in
-snapshots. Offline snapshots restore into their original backend.
-Authored gain sets source level.
+formulas. Snapshots retain each voice's source state. Offline snapshots
+restore into their original backend. Set gain to suit the source. Gaussian
+samples can exceed full scale. See the
+[portable noise contract](https://github.com/rec/ufor/blob/main/doc/noise-synthesis.md).
 
 Run `uv run pytest test/test_noise.py` for shared regressions and the two-second
 filtered-noise demo. Verified 48 kHz WAVs produce listenable

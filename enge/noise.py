@@ -8,7 +8,16 @@ from envelfo import patch
 from pydantic import ConfigDict, Field, model_validator
 from ufor import instrument_trace, modulation
 from ufor.base import Model
-from ufor.noise import brown_sample, pink_sample
+from ufor.noise import (
+    Lfsr,
+    NoiseKind,
+    Pitched,
+    RandomSteps,
+    coefficients,
+    memory_size,
+    parameter,
+    sample,
+)
 from ufor.samples.processing import FilterOrder, Processing, ResonantFilter
 from ufor.synth import NoiseVoice, SynthInstrumentScore
 from ufor.synth_trace import VoiceStart
@@ -17,7 +26,7 @@ from . import _native, filters, modal, native, synth
 
 
 class PreparedVoice(synth.PreparedVoiceEnvelope, frozen=True):
-    noise: Literal["white", "pink", "brown"] = "white"
+    noise: NoiseKind = "white"
     routes: list[list[float]]
     filters: list[ResonantFilter] = Field(default_factory=list)
 
@@ -26,6 +35,7 @@ class PreparedVoice(synth.PreparedVoiceEnvelope, frozen=True):
         if len(self.routes) != 1 or not self.routes[0]:
             raise synth.EngineError("Noise routes require one mono source")
         filters.parameters(self.filters, self.sample_rate, 1)
+        coefficients(self.noise, self.sample_rate)
         return self
 
 
@@ -35,11 +45,13 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
     stream_key: int = Field(strict=True, ge=0, lt=2**64)
     frame_count: int = Field(default=0, strict=True, ge=0, le=2**64)
     brown_previous: float | None = Field(default=None, ge=-1, le=1)
+    source_state: list[float] = Field(default_factory=list)
     filter_states: list[filters.FilterState] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def noise_state(self) -> Self:
-        if self.definition.noise == "brown":
+        source = self.definition.noise
+        if source == "brown":
             if self.brown_previous is None or (
                 self.frame_count == 0 and self.brown_previous != 0
             ):
@@ -48,6 +60,25 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
                 )
         elif self.brown_previous is not None:
             raise ValueError("Only brown noise retains a previous sample")
+        size = 0 if source == "brown" else memory_size(source)
+        if len(self.source_state) != size or (
+            not self.frame_count and any(self.source_state)
+        ):
+            raise ValueError("Invalid noise source state")
+        if (
+            isinstance(source, (Pitched, RandomSteps))
+            and not 0 <= self.source_state[0] < self.definition.sample_rate
+        ):
+            raise ValueError("Invalid noise phase")
+        if (
+            isinstance(source, Lfsr)
+            and self.frame_count
+            and not (
+                self.source_state[0].is_integer()
+                and 0 < self.source_state[0] < 2**source.bits
+            )
+        ):
+            raise ValueError("Invalid noise shift register")
         return self
 
     @classmethod
@@ -62,11 +93,18 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             stream_key=stream_key,
             backend=backend,
             brown_previous=0.0 if definition.noise == "brown" else None,
+            source_state=[]
+            if definition.noise == "brown"
+            else [0.0] * memory_size(definition.noise),
             filter_states=filters.initial_states(definition.filters, 1),
         )
 
     def render(
-        self, frames: int, gains: np.ndarray, filter_values: np.ndarray | None = None
+        self,
+        frames: int,
+        gains: np.ndarray,
+        filter_values: np.ndarray | None = None,
+        source_values: np.ndarray | None = None,
     ) -> np.ndarray:
         if frames < 0:
             raise synth.EngineError("Noise frame count must be nonnegative")
@@ -85,6 +123,19 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
         if count == 0:
             return output
         definition = self.definition
+        if source_values is not None:
+            low, high = _bounds(definition.noise, definition.sample_rate)
+            if (
+                parameter(definition.noise) is None
+                or source_values.shape != (count,)
+                or not np.all((source_values >= low) & (source_values <= high))
+            ):
+                raise synth.EngineError("Invalid noise modulation")
+        history = (
+            self.source_state.copy()
+            if self.brown_previous is None
+            else [self.brown_previous]
+        )
         values = filters.parameters(
             definition.filters,
             definition.sample_rate,
@@ -94,7 +145,7 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
             backend=self.backend,
         )
         if self.backend == "native":
-            audio, memory, previous = _native.render_noise(
+            audio, memory, history = _native.render_noise(
                 self.stream_key,
                 self.frame_count,
                 definition.sample_rate,
@@ -108,12 +159,13 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
                     definition.sample_rate,
                 ),
                 definition.filter_order == FilterOrder.after_amplitude,
-                noise=definition.noise,
-                previous=0.0 if self.brown_previous is None else self.brown_previous,
+                noise=_document(definition.noise),
+                state=history,
+                values=source_values,
             )
             states = filters.restored_states(memory)
         else:
-            audio, previous = self._source_samples(count)
+            audio = self._source_samples(count, history, source_values)
             amplitudes = self.amplitude_samples(count) * gains
             if definition.filter_order == FilterOrder.after_amplitude:
                 audio *= amplitudes[:, None]
@@ -132,35 +184,32 @@ class VoiceRenderer(synth.VoiceEnvelopeRenderer):
         output[:count] = audio
         self.filter_states = states
         if definition.noise == "brown":
-            self.brown_previous = previous
+            self.brown_previous = history[0]
+        else:
+            self.source_state = history
         self.frame_count += count
         return output
 
-    def _source_samples(self, count: int) -> tuple[np.ndarray, float]:
+    def _source_samples(
+        self, count: int, history: list[float], values: np.ndarray | None
+    ) -> np.ndarray:
         if self.definition.noise == "white":
-            return noise_samples(self.stream_key, self.frame_count, count), 0.0
-        if self.definition.noise == "pink":
-            samples = np.fromiter(
-                (
-                    pink_sample(self.stream_key, self.frame_count + i)
-                    for i in range(count)
-                ),
-                dtype=np.float64,
-                count=count,
-            )
-            return samples[:, None], 0.0
-        previous = self.brown_previous
-        assert previous is not None
+            return noise_samples(self.stream_key, self.frame_count, count)
+        source = self.definition.noise
+        rate = self.definition.sample_rate
+        constants = coefficients(source, rate)
         samples = np.empty((count, 1))
         for i in range(count):
-            previous = brown_sample(
+            samples[i, 0] = sample(
+                source,
                 self.stream_key,
                 self.frame_count + i,
-                previous,
-                self.definition.sample_rate,
+                rate,
+                constants,
+                history,
+                None if values is None else float(values[i]),
             )
-            samples[i, 0] = previous
-        return samples, previous
+        return samples
 
 
 class PreparedNoise(Model, frozen=True):
@@ -381,10 +430,13 @@ class OfflineNoise:
                 count,
                 backend=self.backend,
             )
+            p = parameter(template.noise)
+            source_values = values.get(("noise", p[0])) if p else None
             audio = renderer.render(
                 frames,
                 gains * 10 ** (template.processing.volume_db / 20),
                 filter_values,
+                None if source_values is None else source_values[:count],
             )
             if bank:
                 audio, complete = modal.render_voice(
@@ -451,7 +503,11 @@ class PersistentNoise(synth.PersistentSynth):
             channels=definition.channels,
             instrument=definition.score.body,
         )
-        source_parameters = [
+        source_parameters: list[
+            tuple[
+                tuple[str, str], int, modulation.Operation, float | None, float, float
+            ]
+        ] = [
             (
                 ("processing", "amplitude"),
                 0,
@@ -468,6 +524,16 @@ class PersistentNoise(synth.PersistentSynth):
                 source_parameters.append(
                     (target, index, modulation.Operation.add, None, low, high)
                 )
+        if p := parameter(template.noise):
+            source_parameters.append(
+                (
+                    ("noise", p[0]),
+                    len(source_parameters),
+                    modulation.Operation.add,
+                    p[2],
+                    *_bounds(template.noise, rate),
+                )
+            )
         self.definition = definition.model_copy(deep=True)
         self.instrument = self.definition.score.body
         self.template = template
@@ -530,7 +596,7 @@ class PersistentNoise(synth.PersistentSynth):
             parameters,
             context_capacity,
             template.processing.filter_order == FilterOrder.after_amplitude,
-            noise=template.noise,
+            noise=_document(template.noise),
             modal_bank=bank.model_dump_json() if bank else None,
         )
         for kind, mappings in enumerate(route_maps):
@@ -623,11 +689,33 @@ def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> Prepare
         if any(c.mode == "fade" for c in voice.chokes):
             raise synth.EngineError("Fade retirement is not implemented")
         synth.validate_envelope(voice.envelope)
-        synth.validate_modulation(
-            voice, modal.TARGETS if voice.processing.modal_bank else ()
-        )
+        coefficients(voice.noise, rate)
+        targets = modal.TARGETS if voice.processing.modal_bank else ()
+        if p := parameter(voice.noise):
+            targets = (*targets, ("noise", p[0]))
+            low, high = _bounds(voice.noise, rate)
+            if any(
+                m.target.name == "noise" and (m.minimum < low or m.maximum > high)
+                for m in voice.modulation.parameters
+            ):
+                raise synth.EngineError("Noise modulation exceeds source range")
+        synth.validate_modulation(voice, targets)
         filters.parameters(voice.processing.filters, rate, 1)
     return PreparedNoise(sample_rate=rate, channels=channels, score=score)
+
+
+def _document(source: NoiseKind) -> str:
+    return source if isinstance(source, str) else source.model_dump_json()
+
+
+def _bounds(source: NoiseKind, rate: int) -> tuple[float, float]:
+    if isinstance(source, Pitched):
+        return float(np.nextafter(0.0, 1.0)), rate / 2
+    if isinstance(source, RandomSteps) or (
+        not isinstance(source, str) and source.kind == "dust"
+    ):
+        return float(np.nextafter(0.0, 1.0)), float(rate)
+    return -6.0, 6.0
 
 
 def noise_samples(stream_key: int, start: int, frames: int) -> np.ndarray:

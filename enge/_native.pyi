@@ -983,5 +983,6 @@ def render_noise(
     filter_after_amplitude: bool = False,
     *,
     noise: str = "white",
-    previous: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, float]: ...
+    state: list[float] = ...,
+    values: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[float]]: ...
