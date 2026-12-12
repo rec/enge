@@ -121,8 +121,77 @@ restore halfway through a gesture.
 | Pitch-following resonance control | Feed the pitch tracker into narrow dynamic EQ bands at selected harmonics. Fade correction out on uncertain estimates. | A moving whistle subsides without dulling unpitched attacks. |
 | Hybrid room | Use a measured response for early reflections and a tunable reverb for late decay. Match energy around the crossover in time. | The room keeps its apparent size as the tail grows longer. |
 | Rhythmic spectral capture | Capture a spectrum on selected onsets, transpose held bands to a chord and send alternating bands to tempo delays. | A drum loop generates a pitched accompaniment that changes on cue. |
-| Adaptive hum removal | Track a drifting fundamental and related harmonics from a marked noise interval. Preview the removed signal and freeze the estimate during wanted tones. | A sustained bass note near the hum remains intact. |
-| Local spectral repair | Mark a time and frequency region and interpolate from neighboring frames or the other channel. Crossfade only at its edges. | A squeak disappears while samples outside the edit remain unchanged. |
+
+## Audio restoration
+
+Start with records, tape transfers and field recordings. Let users switch
+between the original, the repaired copy and the difference at the same
+playback position. If the difference contains snare hits, consonants
+or the ends of notes, the repair is taking too much away.
+
+### What enge can do today
+
+- [ClickReducer](../enge/click_reducer.py) replaces an isolated one-sample
+  spike with the average of its neighbors when they agree closely. A pop
+  spanning several samples can pass straight through.
+- [SpectralDenoiser](../enge/spectral_denoiser.py) attenuates quiet spectral
+  components using one fixed noise magnitude across frequencies. It cannot
+  learn the noise spectrum of a particular record or tape.
+- [High-pass and notch filters](../test/test_restoration.py) can reduce DC,
+  low rumble and steady hum at known frequencies.
+
+### Prioritize clicks, pops and surface noise on records
+
+1. **Repair short clicks and longer pops.** Predict the waveform from clean
+   audio on both sides. Mark the full damaged interval per channel, including
+   any short ringing after the spike. Blend forward and backward predictions
+   across short gaps. Send long or uncertain gaps for review. Let the user
+   move the boundaries or mark a missed pop by hand.
+2. **Reduce crackle.** Look for clusters of small impulses against the local
+   background. Give crackle its own sensitivity so a quiet passage can be
+   cleaned without lowering the pop threshold for the whole side. Protect
+   repeated musical attacks, especially brushes, picks and piano hammers.
+3. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
+   from a selected lead-in, pause or room-tone interval. Exclude clicks from
+   the estimate. Smooth attenuation across time and frequency, cap the cut
+   and listen for watery artifacts in quiet decays.
+4. **Recover mono discs from stereo transfers.** Align the channels and
+   match their levels. Where one groove wall is damaged, favor the cleaner
+   channel with a short crossfade. Require the user to confirm a mono source
+   and select the appropriate sum or difference for the groove format.
+
+For a first offline workflow, remove isolated damage, estimate the remaining
+noise from a user selection, then preview a quiet passage and a loud one
+before processing the whole side. Allow each pass to be bypassed separately.
+
+### Further repairs
+
+- **Drifting hum and buzz.** Track a fundamental and its harmonics from a
+  marked noise interval. Hold the estimate when a bass note crosses it.
+- **Local spectral repair.** Mark a squeak or whistle in time and frequency.
+  Interpolate from surrounding audio or an aligned second channel. Preserve
+  samples outside the selected interval and its visible crossfades.
+- **Clipping and dropouts.** Mark flat peaks and missing spans separately.
+  Estimate short clipped peaks from their slopes. For longer gaps, offer an
+  aligned alternate transfer and flag gaps with no credible replacement.
+- **Tape speed and azimuth.** Estimate wow and flutter from a pilot tone or
+  stable reference. Show the speed curve before resampling. Separately
+  estimate interchannel delay on shared material and audition mono
+  compatibility before applying a tape-head alignment correction.
+
+### Verify and document each repair
+
+Keep the original untouched. Export the repaired copy with the processing
+record described below. Include source frame ranges, channels, noise-profile
+selections and which spans were reconstructed. Distinguish observed defects
+from estimated replacement audio in any forensic report.
+
+Test on clean speech, percussion and sustained music with known defects
+added. Measure missed defects, false detections and error against the clean
+recording. Check local repairs leave unselected samples unchanged after
+latency compensation. Put a pop across a block boundary and restore mid-pop.
+Compare the result with uninterrupted rendering. Use blind listening on real
+transfers to catch lost detail that synthetic tests miss.
 
 ## Analysis, research and exchange
 
