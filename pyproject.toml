@@ -15,7 +15,7 @@ dependencies = [
     "numpy>=2.4.1",
     "pint>=0.25.3",
     "pydantic>=2.13.4",
-    "reccy>=0.1.0",
+    "reccy>=0.2.2",
     "tyro>=1.0.16",
     "ufor",
 ]
