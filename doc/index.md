@@ -6,6 +6,7 @@ your own audio device.
 
 - [Play your first note](first-note.md) with a built-in instrument.
 - [Render a MIDI file](midi.md) with your own instrument bindings.
+- [Record and replay gestures](gestures.md) and punch in a new control lane.
 - [Export an arrangement](arrangements.md) or a section of a song.
 - [Apply effects](effects.md) and keep the tail after the input ends.
 - [Play a modular patch](modular.md) or process a recording.

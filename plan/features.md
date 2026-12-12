@@ -33,16 +33,18 @@ See the [sidechain and stem tests](../test/test_arrangement_effects.py).
 
 ## Controls that connect engines
 
+[Gesture recording](../doc/gestures.md) captures resolved MIDI events
+and host controls in an editable take. Replay the original performance,
+punch a lane or choose a loop pass. The [gesture tests](../test/test_gestures.py)
+compare playback at different block sizes and restore during a bend.
+
 | Proposal | First useful application |
 | --- | --- |
-| Record and replay gestures | Capture a MIDI performance or host knob movements as editable, frame-timed lanes. Replay the take offline with the same ordering for simultaneous events. |
 | Per-note expression across layers | Map pressure to sample brightness and FM index, slide to pan and bend to both pitches. Keep repeated notes distinct through sustain and release. Start with one MPE zone through middy. |
 | Clocked pattern changes | Let arpeg drive several parts with shared accents, independent cycle lengths and a recorded random seed. Queue a variation for the next bar and reproduce it after a seek. |
 
 Use uFor for portable declarations and enveLFO for shared modulation behavior.
-Keep device timestamps and transport in the host. A useful first integration
-test is to capture a phrase live, replay it in different block sizes and
-restore halfway through a gesture.
+Keep device timestamps and transport in the host.
 
 ## Analysis, research and exchange
 

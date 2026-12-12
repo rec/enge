@@ -1,5 +1,9 @@
 # Record and replay gestures
 
+See the [recording guide](../doc/gestures.md) for the implemented
+`Recorder` and `Take` workflow. The [regression tests](../test/test_gestures.py)
+cover capture, edits, replay and checkpoint recovery.
+
 Hold a chord, open a filter with a pedal and bend the last note as you
 release the chord. Record the phrase once. Play it back, replace just the
 pedal movement and listen again with the original notes and bend.
