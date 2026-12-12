@@ -81,6 +81,7 @@ from . import (
     filters,
     modular,
     native,
+    synthesis,
 )
 from .lfo import lfo_samples, parabolic_wave
 
@@ -2160,7 +2161,10 @@ class OfflineSynth:
         }
         self.native_patches = {
             v.name: _native.ModularPatch(
-                v.modular.model_dump_json(), definition.sample_rate, 0
+                v.modular.model_dump_json(),
+                definition.sample_rate,
+                0,
+                synthesis.tables(v.modular),
             )
             for v in self.templates.values()
             if isinstance(v, ModularVoice) and backend == "native"
@@ -2557,7 +2561,9 @@ class PersistentSynth:
         self.runtime.set_route_maps(4, transform_maps)
         self.runtime.set_route_order(prepared[23])
         if isinstance(template, ModularVoice):
-            self.runtime.set_modular(template.modular.model_dump_json())
+            self.runtime.set_modular(
+                template.modular.model_dump_json(), synthesis.tables(template.modular)
+            )
 
     def advance(
         self, actions: list[instrument_trace.TraceAction], start: int, end: int

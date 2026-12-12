@@ -24,6 +24,9 @@ mod queue;
 mod runtime;
 mod sampler;
 mod score_library;
+mod spectral_voice;
+mod synthesis;
+mod waveguide;
 mod yamaha;
 
 use numpy::ndarray::Array2;

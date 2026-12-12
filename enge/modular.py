@@ -8,7 +8,7 @@ from typing import Literal
 
 import numpy as np
 from envelfo import runtime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from ufor import envelfo, modular, modulation
 from ufor.base import Model
 from ufor.control import Polarity, Scope
@@ -17,7 +17,8 @@ from ufor.samples.controls import ControlDeclaration
 from ufor.samples.processing import ControlBinding
 from ufor.synth import ModularVoice, frequency
 
-from . import _native, filters
+from . import _native, filters, synthesis
+from .granular import GrainVoice
 
 
 class PatchState(Model, frozen=True):
@@ -29,6 +30,8 @@ class PatchState(Model, frozen=True):
     second: list[float]
     gates: list[bool]
     pending: list[int]
+    sounds: dict[int, list[float]] = Field(default_factory=dict)
+    grains: dict[int, GrainVoice] = Field(default_factory=dict)
     fault: str | None = None
     fault_frame: int | None = None
 
@@ -77,7 +80,9 @@ class StreamPlayer:
             self.state = self.reference.initial()
         elif backend == "native":
             document = body.model_dump_json(include={"modules", "outputs"})
-            self.state = _native.ModularPatch(document, sample_rate, 0)
+            self.state = _native.ModularPatch(
+                document, sample_rate, 0, synthesis.tables(body)
+            )
             self._inputs = np.empty((maximum_block_frames, len(self.sources)))
             self._outputs = np.empty((maximum_block_frames, len(self.names)))
         else:
@@ -325,6 +330,17 @@ class ReferencePatch:
         self.rate = sample_rate
         self.modules = patch.modules
         self.schedule = patch.prepare(sample_rate)
+        self.tables = synthesis.tables(patch)
+        self.samples = {
+            i: np.asarray(m.samples)
+            for i, m in enumerate(self.modules)
+            if isinstance(m, modular.Granular)
+        }
+        self.jacks = {
+            i: [self.schedule.inputs[i][k] for k in synthesis.JACKS[m.kind]]
+            for i, m in enumerate(self.modules)
+            if m.kind in synthesis.JACKS
+        }
         self.seconds = Fraction(1, sample_rate)
         self.thresholds = {
             i: envelfo.Threshold(input=m.name, lower=m.lower, upper=m.upper)
@@ -351,6 +367,10 @@ class ReferencePatch:
             second=[0.0] * n,
             gates=[False] * n,
             pending=[0] * n,
+            sounds={
+                i: synthesis.initial(self.modules[i], self.rate) for i in self.jacks
+            },
+            grains={i: GrainVoice() for i in self.samples},
         )
 
     def render(
@@ -365,6 +385,8 @@ class ReferencePatch:
         values = state.values.copy()
         first, second = state.first.copy(), state.second.copy()
         gates, pending = state.gates.copy(), state.pending.copy()
+        sounds = {i: s.copy() for i, s in state.sounds.items()}
+        grains = {i: g.model_copy(deep=True) for i, g in state.grains.items()}
         fault = state.fault
         fault_frame = state.fault_frame
 
@@ -393,6 +415,50 @@ class ReferencePatch:
                     value = float(inputs[m.name][offset])
                 elif isinstance(m, modular.Noise):
                     value = white_sample(key ^ i, age)
+                elif i in sounds:
+                    value = synthesis.step(
+                        m,
+                        self.rate,
+                        sounds[i],
+                        [read(k) for k in self.jacks[i]],
+                        key ^ i,
+                        age,
+                        self.tables.get(i),
+                    )
+                elif isinstance(m, modular.Granular):
+                    hz, position, freeze, duration, density = (
+                        read(j[k])
+                        for k in (
+                            "frequency_hz",
+                            "position",
+                            "freeze",
+                            "duration_seconds",
+                            "density_hz",
+                        )
+                    )
+                    pitch = hz / m.reference_hz
+                    if not (
+                        0 < hz < self.rate / 2
+                        and isfinite(pitch)
+                        and pitch > 0
+                        and 0 <= position <= 1
+                        and 0 <= freeze <= 1
+                        and 0.001 <= duration <= 2
+                        and 0.1 <= density <= min(self.rate, 1000)
+                    ):
+                        fault = m.name
+                        break
+                    value = grains[i].sample(
+                        self.samples[i],
+                        1.0,
+                        self.rate,
+                        pitch,
+                        position,
+                        freeze,
+                        duration,
+                        density,
+                        2001,
+                    )
                 elif isinstance(m, modular.ModularOscillator):
                     hz = read(j["frequency_hz"])
                     if not 0 <= hz < self.rate / 2:
@@ -495,6 +561,8 @@ class ReferencePatch:
             second=second,
             gates=gates,
             pending=pending,
+            sounds=sounds,
+            grains=grains,
             fault=fault,
             fault_frame=fault_frame,
         )

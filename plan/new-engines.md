@@ -5,6 +5,63 @@ Hit a saucepan, measure its resonances and play a chord. Dampen one note
 while the others ring. Then use the same instrument with a short burst of
 noise for a softer attack or a continuous scrape for a sustained sound.
 
+## Implementation
+
+Start with the [playable scores](../doc/instruments.md). The measured
+strike uses the noise player. The remaining keyboard instruments are
+modular voices. The [coupled strings](../doc/waveguide.md) share a
+soundboard in a continuous patch with two independently driven strings.
+All sample data for the modular examples lives in the saved score.
+
+The [uFor definitions](https://github.com/rec/ufor/blob/fbe9558/doc/modular.md)
+specify the jacks, ranges and stored data. The [reference renderer](../enge/modular.py)
+and [native renderer](../src/modular.rs) run the same patch schedule.
+The [callback benchmark](../test/test_instrument_benchmark.py) compares
+the live output with native offline playback and reports the slowest
+block for each instrument. Run it on an idle machine after building enge.
+
+```sh
+uv run --no-sync pytest -s -n 0 -m release_qualification test/test_instrument_benchmark.py
+```
+
+### Playback measurements
+
+On an Apple M1 Max running macOS 14.5, the allocation-audit build
+rendered 188 blocks of 256 frames per take at 48 kHz. Each block had
+5.33 ms to finish. The table gives median and worst elapsed times in
+milliseconds. All the live recordings matched their native offline
+renders and the native callbacks allocated no heap memory.
+
+| Sound | One voice, median / worst | Eight voices, median / worst |
+| --- | ---: | ---: |
+| Measured strike | 0.13 / 0.30 | 0.80 / 5.09 |
+| Bell | 0.16 / 4.88 | 1.21 / 22.06 |
+| Four sines | 0.13 / 16.43 | 0.95 / 22.17 |
+| Vector with samples | 0.13 / 6.41 | 1.05 / 6.06 |
+| Pluck | 0.13 / 0.30 | 1.01 / 12.73 |
+| Bow | 0.17 / 6.94 | 1.32 / 7.08 |
+| Reed | 0.17 / 1.31 | 1.31 / 4.79 |
+| Flute | 0.17 / 12.94 | 1.30 / 4.60 |
+| Brass | 0.17 / 1.25 | 1.31 / 81.40 |
+| Drawbars | 0.14 / 1.56 | 0.98 / 14.28 |
+| Four partials | 0.18 / 2.19 | 1.27 / 76.77 |
+| Sixteen partials | 0.41 / 2.02 | 2.94 / 123.82 |
+| Vowel | 0.29 / 1.14 | 2.22 / 82.65 |
+| Phase distortion | 0.14 / 0.27 | 1.01 / 103.13 |
+| Stochastic | 0.10 / 0.55 | 0.70 / 67.16 |
+| Frozen spectrum | 0.11 / 8.07 | 0.87 / 72.46 |
+| Scanned ring | 0.10 / 1.44 | 0.71 / 66.57 |
+
+The two coupled strings took 0.10 ms at the median and 27.22 ms at
+worst. The spectral example reached 60 dB below its peak after 15 frames
+with one voice and 14 with eight. The other examples took zero or one
+frame. These are signal onsets in memory and exclude device latency.
+
+Other builds and tests were running on the machine. Several instruments
+missed deadlines even with one voice. Live timing qualification remains
+open for those configurations. Use the benchmark on the target machine
+before choosing a voice count and buffer size.
+
 ## What to build first
 
 Start with two playable scores using existing facilities. Then tackle

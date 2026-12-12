@@ -461,13 +461,17 @@ impl SynthRuntime {
 
 #[pymethods]
 impl SynthRuntime {
-    fn set_modular(&mut self, document: &str) -> PyResult<()> {
+    fn set_modular(
+        &mut self,
+        document: &str,
+        tables: std::collections::BTreeMap<usize, PyRef<'_, crate::band_limited::Wavetable>>,
+    ) -> PyResult<()> {
         if self.frame != 0 || self.source_kind != 0 || self.parameter_definitions.len() < 6 {
             return Err(PyValueError::new_err(
                 "Expected a fresh synth for modular playback",
             ));
         }
-        let patch = crate::modular::ModularPatch::new(document, self.rate as i64, 0)?;
+        let patch = crate::modular::ModularPatch::new(document, self.rate as i64, 0, tables)?;
         self.patch_inputs = patch.voice_inputs(self.parameter_definitions.len() / 3)?;
         self.patch_values = vec![0.0; self.patch_inputs.len()];
         self.patches = vec![patch; self.active.len()];

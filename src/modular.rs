@@ -1,5 +1,7 @@
 //! One indexed, sample-synchronous program for voice and stream patches.
+use crate::band_limited::Wavetable;
 use crate::filters::Coefficients;
+use crate::synthesis::Sound;
 use engelfo::{signal::Operator, time::Time};
 use numpy::{PyReadonlyArray2, PyReadwriteArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -23,6 +25,7 @@ struct Program {
 }
 
 enum Step {
+    Sound(usize, Box<[Input]>),
     External,
     NoteOn,
     Noise,
@@ -42,11 +45,16 @@ enum Step {
 }
 
 impl Program {
-    fn prepare(patch: Patch, rate: i64) -> PyResult<Self> {
+    fn prepare(
+        patch: Patch,
+        rate: i64,
+        tables: BTreeMap<usize, PyRef<'_, Wavetable>>,
+    ) -> PyResult<(Self, Vec<Sound>)> {
         let schedule = patch
             .prepare(Some(rate))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let mut inputs = Vec::new();
+        let mut sounds = Vec::new();
         let mut steps = Vec::with_capacity(schedule.order.len());
         for i in schedule.order {
             let j = &schedule.inputs[i];
@@ -104,6 +112,13 @@ impl Program {
                     subdivisions,
                 } => Step::Clock(*period_frames, *subdivisions),
                 Delay { .. } => unreachable!("delays have a separate schedule"),
+                op => {
+                    let (sound, names) =
+                        Sound::prepare(op, rate as f64, tables.get(&i).map(|w| &**w))?;
+                    let index = sounds.len();
+                    sounds.push(sound);
+                    Step::Sound(index, names.iter().map(|name| j[*name]).collect())
+                }
             };
             steps.push((i, step));
         }
@@ -114,15 +129,18 @@ impl Program {
             .map(|&i| (i, schedule.inputs[i]["input"]))
             .collect();
         let outputs = schedule.outputs.into_values().collect();
-        Ok(Self {
-            patch,
-            rate: rate as f64,
-            steps,
-            inputs,
-            outputs,
-            delays,
-            interval: Time::new(1, rate).map_err(|e| PyValueError::new_err(e.to_string()))?,
-        })
+        Ok((
+            Self {
+                patch,
+                rate: rate as f64,
+                steps,
+                inputs,
+                outputs,
+                delays,
+                interval: Time::new(1, rate).map_err(|e| PyValueError::new_err(e.to_string()))?,
+            },
+            sounds,
+        ))
     }
 }
 
@@ -154,6 +172,7 @@ pub(crate) enum VoiceInput {
 pub(crate) struct ModularPatch {
     program: Arc<Program>,
     memory: Vec<Memory>,
+    sounds: Vec<Sound>,
     values: Vec<f64>,
     // enveLFO accepts a map of named signals. Reuse one input for unary operators.
     signal: BTreeMap<String, f64>,
@@ -187,6 +206,9 @@ impl ModularPatch {
         self.key = key;
         self.fault = None;
         self.memory.fill(Memory::default());
+        for sound in &mut self.sounds {
+            sound.reset();
+        }
         self.values.fill(0.0);
     }
 
@@ -210,6 +232,19 @@ impl ModularPatch {
             };
             let m = &mut self.memory[i];
             let value = match *step {
+                Step::Sound(index, ref jacks) => {
+                    let mut inputs = [0.; 7];
+                    for (dst, &src) in inputs.iter_mut().zip(jacks.iter()) {
+                        *dst = read(src);
+                    }
+                    self.sounds[index].step(
+                        &p.patch.modules[i].operation,
+                        p.rate,
+                        &inputs[..jacks.len()],
+                        self.key ^ i as u64,
+                        self.age,
+                    )
+                }
                 Step::External => self.values[i],
                 Step::NoteOn => f64::from(self.age == 0),
                 Step::Noise => white_sample(self.key ^ i as u64, self.age),
@@ -302,13 +337,20 @@ impl ModularPatch {
 #[pymethods]
 impl ModularPatch {
     #[new]
-    pub(crate) fn new(document: &str, rate: i64, key: u64) -> PyResult<Self> {
+    pub(crate) fn new(
+        document: &str,
+        rate: i64,
+        key: u64,
+        tables: BTreeMap<usize, PyRef<'_, Wavetable>>,
+    ) -> PyResult<Self> {
         let patch: Patch =
             serde_json::from_str(document).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let program = Arc::new(Program::prepare(patch, rate)?);
+        let (program, sounds) = Program::prepare(patch, rate, tables)?;
+        let program = Arc::new(program);
         let n = program.patch.modules.len();
         Ok(Self {
             program,
+            sounds,
             memory: vec![Memory::default(); n],
             values: vec![0.0; n],
             signal: BTreeMap::from([("input".into(), 0.0)]),

@@ -84,37 +84,60 @@ class GrainVoice(BaseModel):
         for i, (pitch, position, freeze, duration, density) in enumerate(
             controls.tolist()
         ):
-            if self.phase == 1:
-                launch, self.phase = True, 0.0
-            else:
-                launch, self.phase = audio_effects.grain_launches(
-                    self.phase, density, sample_rate
-                )
-            if launch and len(self.grains) < capacity:
-                self.grains.append(
-                    Grain(
-                        position=(self.cursor + position * span) % span,
-                        age=0,
-                        length=max(2, round(duration * sample_rate)),
-                        gain=audio_effects.grain_gain(density, duration),
-                    )
-                )
-            if freeze < 0.5:
-                self.cursor = (self.cursor + speed) % span
-            for grain in self.grains:
-                left = int(grain.position)
-                fraction = grain.position - left
-                value = audio[left] + fraction * (
-                    audio[(left + 1) % span] - audio[left]
-                )
-                result[i] += (
-                    value
-                    * audio_effects.grain_window(grain.age, grain.length)
-                    * grain.gain
-                )
-                grain.position = (grain.position + pitch * speed) % span
-                grain.age += 1
-            self.grains = [g for g in self.grains if g.age < g.length]
+            result[i] = self.sample(
+                audio,
+                speed,
+                sample_rate,
+                pitch,
+                position,
+                freeze,
+                duration,
+                density,
+                capacity,
+            )
         return result
+
+    def sample(
+        self,
+        audio: np.ndarray,
+        speed: float,
+        sample_rate: int,
+        pitch: float,
+        position: float,
+        freeze: float,
+        duration: float,
+        density: float,
+        capacity: int,
+    ) -> float:
+        span = len(audio)
+        output = 0.0
+        if self.phase == 1:
+            launch, self.phase = True, 0.0
+        else:
+            launch, self.phase = audio_effects.grain_launches(
+                self.phase, density, sample_rate
+            )
+        if launch and len(self.grains) < capacity:
+            self.grains.append(
+                Grain(
+                    position=(self.cursor + position * span) % span,
+                    age=0,
+                    length=max(2, round(duration * sample_rate)),
+                    gain=audio_effects.grain_gain(density, duration),
+                )
+            )
+        if freeze < 0.5:
+            self.cursor = (self.cursor + speed) % span
+        for grain in self.grains:
+            left = int(grain.position)
+            fraction = grain.position - left
+            value = audio[left] + fraction * (audio[(left + 1) % span] - audio[left])
+            output += (
+                value * audio_effects.grain_window(grain.age, grain.length) * grain.gain
+            )
+            grain.position = (grain.position + pitch * speed) % span
+            grain.age += 1
+        self.grains = [g for g in self.grains if g.age < g.length]
+        return output
 
     model_config = ConfigDict(allow_inf_nan=False)

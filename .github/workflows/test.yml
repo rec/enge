@@ -100,3 +100,5 @@ jobs:
           uv run --no-sync pytest -q -n 2 --require-callback-no-allocations
           test/test_midi.py test/test_live_midi.py test/test_modulation_preparation.py
           test/test_render.py test/test_sample_instrument.py test/test_sample_lfo_modulation.py
+          test/test_instruments.py test/test_additive.py test/test_resonators.py
+          test/test_waveguide.py test/test_spectral_voice.py

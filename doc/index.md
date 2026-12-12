@@ -9,6 +9,7 @@ your own audio device.
 - [Export an arrangement](arrangements.md) or a section of a song.
 - [Apply effects](effects.md) and keep the tail after the input ends.
 - [Play a modular patch](modular.md) or process a recording.
+- [Try the synth instruments](instruments.md), from a measured bell to a bowed string.
 - [Repair a recording](restoration.md) and audition the removed sound.
 - [Measure a recording](analysis.md), capture a room response or drive an instrument from audio.
 - [Stream live audio](live.md) and resume from a checkpoint.
