@@ -56,3 +56,23 @@ processing the full recording. Lower `maximum_cut_db` if notes sound watery.
 
 Skip any pass by using its input for the next step. Pass the original
 channel order when reusing a profile.
+
+## Recover a mono disc
+
+Confirm the disc is mono and choose `"sum"` for a lateral groove or
+`"difference"` for a vertical groove. Estimate the offset on a passage
+with clear shared sound. Mark damage in the original stereo transfer.
+
+```pycon
+>>> from enge.alignment import estimate_alignment
+>>> from enge.restoration import recover_mono
+>>> left = np.random.default_rng(42).normal(0, 0.1, 48000)
+>>> transfer = np.column_stack([left, 0.8 * np.roll(left, 3)])
+>>> match = estimate_alignment(*transfer[:12000].T)
+>>> mono = recover_mono(transfer, match, confirmed_mono=True, groove="sum",
+...                     damage=[Span(channel=1, start=23000, stop=23050)])
+
+```
+
+The output follows the left channel's timing and level. If the measured
+polarity disagrees with the groove, check the transfer wiring and selection.

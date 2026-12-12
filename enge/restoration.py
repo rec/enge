@@ -1,12 +1,13 @@
 """Non-destructive repair of 48 kHz recordings, indexed in source frames."""
 
 from collections.abc import Sequence
-from typing import Self
+from typing import Literal, Self
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ufor.audio_effects import SPECTRAL_FREEZE_HOP_FRAMES
 
+from .alignment import Alignment
 from .spectral_denoiser import subtraction_gain
 from .spectral_transform import WINDOW
 
@@ -268,6 +269,56 @@ def reduce_noise(
                 :, a - frame : b - frame
             ].T
     return output
+
+
+def recover_mono(
+    audio: np.ndarray,
+    alignment: Alignment,
+    *,
+    confirmed_mono: bool,
+    groove: Literal["sum", "difference"],
+    damage: Sequence[Span] = (),
+) -> np.ndarray:
+    """Fold a confirmed mono disc onto the left channel's timeline and level.
+
+    Estimate alignment with left as reference. Supply damage in the original
+    stereo coordinates. Crossfade over 1 ms around each marked defect.
+    """
+    _check_audio(audio)
+    if confirmed_mono is not True or audio.shape[1] != 2:
+        raise ValueError("Confirm a mono disc transferred to two channels")
+    if groove not in ("sum", "difference") or alignment.inverted != (
+        groove == "difference"
+    ):
+        raise ValueError("Groove selection must match the measured polarity")
+    left = audio[:, 0]
+    right = alignment.align(audio[:, 1])
+    delay = alignment.delay_frames
+    margin = 32 if delay != round(delay) else 0
+    first = max(0, margin - round(delay))
+    stop = min(len(audio), len(audio) - margin - round(delay))
+    if first >= stop:
+        raise ValueError("No overlapping groove audio")
+    weight = np.full(len(audio), 0.5)
+    fade = np.arange(48) / 48
+    for span in damage:
+        if span.channel > 1 or span.stop > len(audio):
+            raise ValueError("Damage selection outside the stereo recording")
+        shift = round(delay) if span.channel else 0
+        pad = margin if span.channel else 0
+        a = max(0, span.start - shift - pad)
+        b = min(len(audio), span.stop - shift + pad)
+        if a >= b:
+            continue
+        # A damaged left wall adds right weight. Opposing marks cancel.
+        amount = 0.5 if span.channel == 0 else -0.5
+        weight[a:b] += amount
+        weight[max(a - 48, 0) : a] += amount * fade[max(48 - a, 0) :]
+        weight[b : b + 48] += amount * fade[::-1][: len(audio) - b]
+    np.clip(weight, 0, 1, out=weight)
+    weight[:first] = 0
+    weight[stop:] = 0
+    return (left * (1 - weight) + right * weight)[:, None]
 
 
 def _check_audio(audio: np.ndarray) -> None:

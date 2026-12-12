@@ -103,13 +103,6 @@ or the ends of notes, the repair is taking too much away.
 - [High-pass and notch filters](../test/test_restoration.py) can reduce DC,
   low rumble and steady hum at known frequencies.
 
-### Prioritize clicks, pops and surface noise on records
-
-- **Recover mono discs from stereo transfers.** Align the channels and
-   match their levels. Where one groove wall is damaged, favor the cleaner
-   channel with a short crossfade. Require the user to confirm a mono source
-   and select the appropriate sum or difference for the groove format.
-
 ### Further repairs
 
 - **Drifting hum and buzz.** Track a fundamental and its harmonics from a
