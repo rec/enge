@@ -6,6 +6,7 @@ pub(super) fn parameters(processor: &Value) -> BTreeMap<String, usize> {
     let kind = processor["kind"].as_str().unwrap_or_default();
     let fields: &[(&str, usize)] = match kind {
         "gain" => &[("gain_db", 0)],
+        "modal_bank" => &[("transpose_cents", 0), ("damping", 3)],
         "frequency_shifter" => &[("shift_hz", 0)],
         "crossfader" | "captured_buffer" => &[("position", 0)],
         "highpass" => &[("cutoff_hz", 0)],

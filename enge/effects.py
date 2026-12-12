@@ -34,6 +34,7 @@ from . import (
     lofi,
     looper,
     mixer,
+    modal,
     multiband,
     octave,
     oversampled_compressor,
@@ -217,6 +218,9 @@ class ProcessorState(BaseModel):
         default=None, exclude_if=lambda v: v is None
     )
     oversampled_compressor: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    modal_bank: list[list[float]] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
     sympathetic_strings: list[list[float]] | None = Field(
@@ -1537,6 +1541,19 @@ class OfflineEffects:
                 np.zeros_like(dry) if drained else _mix(dry, np.asarray(wet), mix),
                 drained,
             )
+        if isinstance(processor, audio_effects.ModalBank):
+            dry = ports["input"]
+            assert state.modal_bank is not None
+            wet, drained = modal.process(
+                processor.bank,
+                state.modal_bank,
+                dry,
+                self.definition.sample_rate,
+                self._value(processor, "transpose_cents", frame),
+                self._value(processor, "damping", frame),
+                ended["input"],
+            )
+            return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.SympatheticStrings):
             dry = ports["input"]
             assert state.sympathetic_strings is not None
@@ -2250,7 +2267,9 @@ def native_live_graph(
     ]
     connections = {(c.processor, c.port): c.source for c in graph.connections}
     widths = [
-        3 + 3 * len(p.bands)
+        7 + 3 * len(p.bank.modes)
+        if isinstance(p, audio_effects.ModalBank)
+        else 3 + 3 * len(p.bands)
         if isinstance(p, (audio_effects.Equalizer, audio_effects.SpectralDelay))
         else 10
         if isinstance(p, audio_effects.DynamicEQ)
@@ -2375,6 +2394,8 @@ def native_live_graph(
                     audio_effects.MultibandCompressor,
                 ),
             )
+            else processor.bank.mix
+            if isinstance(processor, audio_effects.ModalBank)
             else processor.mix,
             1,
         ]
@@ -2685,6 +2706,22 @@ def native_live_graph(
                 processor.depth,
                 processor.tone,
             ]
+        elif isinstance(processor, audio_effects.ModalBank):
+            kinds.append(39)
+            bank = processor.bank
+            parameters[node, [0, 3, 4, 5, 6]] = [
+                bank.transpose_cents,
+                bank.damping,
+                bank.tail_threshold,
+                bank.state_floor,
+                len(bank.modes),
+            ]
+            for i, mode in enumerate(bank.modes):
+                parameters[node, 7 + 3 * i : 10 + 3 * i] = [
+                    mode.frequency_hz,
+                    mode.gain,
+                    mode.decay_seconds,
+                ]
         elif isinstance(processor, audio_effects.SympatheticStrings):
             kinds.append(36)
             parameters[node, [0, 3]] = [processor.count, processor.wet]
@@ -2931,6 +2968,12 @@ def _initial_state(
                 audio_effects.MultibandCompressor,
             ),
         )
+        else {
+            "mix": processor.bank.mix,
+            "transpose_cents": processor.bank.transpose_cents,
+            "damping": processor.bank.damping,
+        }
+        if isinstance(processor, audio_effects.ModalBank)
         else {"mix": processor.mix}
     )
     filter_states: list[filters.FilterState] = []
@@ -3124,6 +3167,9 @@ def _initial_state(
         if isinstance(processor, audio_effects.Lofi)
         else None,
         auto_pan_phase=0.0 if isinstance(processor, audio_effects.AutoPan) else None,
+        modal_bank=[[0.0, 0.0] for _ in range(channels * len(processor.bank.modes))]
+        if isinstance(processor, audio_effects.ModalBank)
+        else None,
         sympathetic_strings=[
             [0.0] * sympathetic_strings.STATE_WIDTH
             for _ in range(processor.count if processor.wet else 0)

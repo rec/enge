@@ -14,6 +14,7 @@ mod fm;
 mod heap_audit;
 mod lfo;
 mod live;
+mod modal;
 mod modulation;
 mod noise;
 mod performance;

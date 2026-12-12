@@ -1,30 +1,22 @@
 """Measure well-separated resonances in a mono recording of a single strike."""
 
+from math import cos, exp, hypot, log, sin, tau
+
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
-
-
-class FittedMode(BaseModel, frozen=True):
-    """Peak amplitude extrapolated to frame zero and time to decay by 60 dB."""
-
-    frequency_hz: float = Field(gt=0)
-    gain: float = Field(gt=0)
-    decay_seconds: float = Field(gt=0)
-
-    model_config = ConfigDict(allow_inf_nan=False)
+from ufor.samples.processing import ModalBankSettings, ModalMode
 
 
 def fit_modes(
     strike: np.ndarray, sample_rate: int = 48000, maximum_modes: int = 8
-) -> list[FittedMode]:
+) -> list[ModalMode]:
     """Fit the strongest decaying modes, starting at the attack without pre-roll.
 
     Use at least 150 ms. Modes closer than three analysis bins may merge.
     Silence and sustained tones need not yield any modes.
     """
     signal = np.asarray(strike, dtype=np.float64)
-    if sample_rate <= 0 or maximum_modes < 1:
-        raise ValueError("Expected positive sample rate and mode count")
+    if sample_rate <= 0 or not 1 <= maximum_modes <= 64:
+        raise ValueError("Expected positive sample rate and 1 to 64 modes")
     if signal.ndim != 1 or not np.isfinite(signal).all():
         raise ValueError("Expected a finite mono strike")
     size = min(sample_rate // 10, len(signal) // 3)
@@ -67,10 +59,47 @@ def fit_modes(
             continue
         gain = 2 * np.exp(intercept) / np.dot(taper, np.exp(slope * time))
         modes.append(
-            FittedMode(
+            ModalMode(
                 frequency_hz=frequency, gain=gain, decay_seconds=-np.log(1000) / slope
             )
         )
         if len(modes) == maximum_modes:
             break
     return modes
+
+
+def process(
+    bank: ModalBankSettings,
+    states: list[list[float]],
+    dry: np.ndarray,
+    sample_rate: int,
+    cents: float,
+    damping: float,
+    ended: bool,
+) -> tuple[np.ndarray, bool]:
+    """Excite independent channel resonators and return the wet frame."""
+    wet = np.zeros_like(dry)
+    ratio = 2 ** (cents / 1200)
+    loss = -log(1000) * 100**damping / sample_rate
+    drained = ended
+    for i, mode in enumerate(bank.modes):
+        radius = exp(loss / mode.decay_seconds)
+        if radius >= 1:
+            raise ValueError("Unrepresentable modal decay")
+        hz = mode.frequency_hz * ratio
+        if hz >= sample_rate / 2:
+            a = b = gain = 0.0
+        else:
+            angle = tau * (hz / sample_rate)
+            a, b, gain = radius * cos(angle), radius * sin(angle), mode.gain
+        for channel, sample in enumerate(dry):
+            memory = states[channel * len(bank.modes) + i]
+            x, y = memory
+            x, y = a * x - b * y + gain * float(sample), b * x + a * y
+            magnitude = hypot(x, y)
+            if magnitude < bank.state_floor:
+                x = y = 0.0
+            memory[:] = [x, y]
+            drained &= magnitude < bank.tail_threshold
+            wet[channel] += x
+    return wet, drained

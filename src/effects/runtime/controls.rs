@@ -92,6 +92,7 @@ impl Controls {
                 || (kinds.get(*node) == Some(&25) && *parameter > 9)
                 || (matches!(kinds.get(*node), Some(40 | 41 | 43 | 44)) && *parameter != 1)
                 || (kinds.get(*node) == Some(&42) && *parameter > 1)
+                || (kinds.get(*node) == Some(&39) && !matches!(*parameter, 0 | 1 | 3))
                 || (kinds.get(*node) == Some(&27)
                     && (*parameter > 2 || (*parameter == 0 && parameters[[*node, 3]] != 1.0)))
                 || *parameter >= parameters.ncols()

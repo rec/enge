@@ -67,6 +67,15 @@ def validate_snapshot(
                 or any(len(row) != rectifier.STATE_WIDTH for row in memory)
             ):
                 raise EngineError("Invalid rectifier snapshot")
+        if isinstance(processor, audio_effects.ModalBank):
+            memory = snapshot.processors[processor.name].modal_bank
+            if (
+                memory is None
+                or len(memory)
+                != len(layouts[processor.name]) * len(processor.bank.modes)
+                or any(len(m) != 2 for m in memory)
+            ):
+                raise EngineError("Invalid modal bank snapshot")
         if isinstance(processor, audio_effects.SympatheticStrings):
             memory = snapshot.processors[processor.name].sympathetic_strings
             if (

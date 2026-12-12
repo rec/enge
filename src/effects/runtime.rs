@@ -126,6 +126,7 @@ pub(crate) struct EffectRuntime {
     oversampled_gates: Vec<Option<OversampledGate>>,
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
+    modal_banks: Vec<Option<crate::modal::Bank>>,
     hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
     plate_reverbs: Vec<Option<PlateReverb>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
@@ -263,6 +264,7 @@ pub(crate) struct EffectSnapshot {
     oversampled_gates: Vec<Option<OversampledGate>>,
     oversampled_compressors: Vec<Option<OversampledCompressor>>,
     sympathetic_strings: Vec<Option<SympatheticStrings>>,
+    modal_banks: Vec<Option<crate::modal::Bank>>,
     hysteresis_distortions: Vec<Option<HysteresisDistortion>>,
     plate_reverbs: Vec<Option<PlateReverb>>,
     frequency_shifters: Vec<Option<FrequencyShifter>>,
@@ -654,7 +656,7 @@ impl EffectRuntime {
         let inputs = input_routes.len();
         let channels = widths.iter().copied().max().unwrap_or(0);
         let maximum_ports = port_names.iter().map(Vec::len).max().unwrap_or(0).max(2);
-        if kinds.iter().any(|v| !matches!(*v, 0..=38 | 40..=45))
+        if kinds.iter().any(|v| *v > 45)
             || !rate.is_finite()
             || rate <= 0.0
             || maximum_block_frames == 0
@@ -810,10 +812,31 @@ impl EffectRuntime {
         let mut oversampled_gates = vec![None; nodes];
         let mut oversampled_compressors = vec![None; nodes];
         let mut sympathetic_strings = vec![None; nodes];
+        let mut modal_banks = vec![None; nodes];
         let mut hysteresis_distortions = vec![None; nodes];
         let mut plate_reverbs = vec![None; nodes];
         let mut frequency_shifters = (0..nodes).map(|_| None).collect::<Vec<_>>();
         for (node, kind) in kinds.iter().enumerate() {
+            if *kind == 39 {
+                let values = parameters.as_array();
+                let count = values.get((node, 6)).copied().unwrap_or_default();
+                if !(1.0..=64.0).contains(&count)
+                    || count.fract() != 0.0
+                    || values.ncols() < 7 + 3 * count as usize
+                {
+                    return Err(PyValueError::new_err("Invalid modal bank size"));
+                }
+                let modes = (0..count as usize)
+                    .map(|i| [7, 8, 9].map(|column| values[[node, 3 * i + column]]))
+                    .collect();
+                modal_banks[node] = Some(crate::modal::Bank::new(
+                    modes,
+                    widths[node + inputs],
+                    rate,
+                    values[[node, 4]],
+                    values[[node, 5]],
+                )?);
+            }
             if *kind == 38 {
                 if widths[node + inputs] != 2 || parameters.shape()[1] < 12 {
                     return Err(PyValueError::new_err(
@@ -1794,7 +1817,7 @@ impl EffectRuntime {
                                     15 => matches!(parameter, 0 | 3..=6),
                                     16 => matches!(parameter, 0 | 3..=5),
                                     18 => parameter == 3,
-                                    20 => matches!(parameter, 0 | 3),
+                                    20 | 39 => matches!(parameter, 0 | 3),
                                     21 => matches!(parameter, 0 | 3 | 4),
                                     22 => matches!(parameter, 0 | 3),
                                     23 => matches!(parameter, 0 | 3),
@@ -1848,6 +1871,7 @@ impl EffectRuntime {
             oversampled_gates,
             oversampled_compressors,
             sympathetic_strings,
+            modal_banks,
             hysteresis_distortions,
             plate_reverbs,
             frequency_shifters,
@@ -2172,6 +2196,17 @@ impl EffectRuntime {
                             &mut self.wet[..channels],
                             self.port_ended[[node, 0]],
                             callback_start,
+                        )?;
+                }
+                39 => {
+                    buffered_drained = self.modal_banks[node]
+                        .as_mut()
+                        .expect("prepared modal bank")
+                        .process(
+                            &mut self.wet[..channels],
+                            self.resolved[[node, 0]],
+                            self.resolved[[node, 3]],
+                            self.port_ended[[node, 0]],
                         )?;
                 }
                 36 => {
@@ -2596,7 +2631,7 @@ impl EffectRuntime {
                         3 => granulator_drained,
                         4 => waveshaper_drained,
                         26 => frequency_shifter_drained,
-                        27..=31 | 33..=38 | 40..=44 => buffered_drained,
+                        27..=31 | 33..=44 => buffered_drained,
                         14 => self.follower_levels[node] < self.tail_thresholds[node],
                         19 => convolution_drained,
                         20 => bitcrusher_drained,
@@ -2803,6 +2838,9 @@ impl EffectRuntime {
             return Err(NativeError::Message(
                 "Invalid buffered effect parameter action",
             ));
+        }
+        if self.kinds[node] == 39 && parameter > 3 {
+            return Err(NativeError::Message("Invalid modal parameter action"));
         }
         if self.kinds[node] == 42
             && (parameter > 2 || (parameter == 0 && !(0.0..=1.0).contains(&action[4])))

@@ -50,6 +50,7 @@ impl EffectRuntime {
             oversampled_gates: self.oversampled_gates.clone(),
             oversampled_compressors: self.oversampled_compressors.clone(),
             sympathetic_strings: self.sympathetic_strings.clone(),
+            modal_banks: self.modal_banks.clone(),
             hysteresis_distortions: self.hysteresis_distortions.clone(),
             plate_reverbs: self.plate_reverbs.clone(),
             frequency_shifters: self.frequency_shifters.clone(),
@@ -192,6 +193,15 @@ impl EffectRuntime {
                 .hysteresis_distortions
                 .iter()
                 .zip(&snapshot.hysteresis_distortions)
+                .any(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => !a.same_definition(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .modal_banks
+                .iter()
+                .zip(&snapshot.modal_banks)
                 .any(|(a, b)| match (a, b) {
                     (Some(a), Some(b)) => !a.same_definition(b),
                     (None, None) => false,
@@ -416,6 +426,7 @@ impl EffectRuntime {
             .clone_from(&snapshot.oversampled_gates);
         self.oversampled_compressors
             .clone_from(&snapshot.oversampled_compressors);
+        self.modal_banks.clone_from(&snapshot.modal_banks);
         self.sympathetic_strings
             .clone_from(&snapshot.sympathetic_strings);
         self.hysteresis_distortions
@@ -895,6 +906,12 @@ impl EffectRuntime {
                         .as_ref()
                         .expect("prepared oversampled compressor");
                     value.set_item("oversampled_compressor", rows(compressor.states.view()))?;
+                }
+                39 => {
+                    let bank = self.modal_banks[node]
+                        .as_ref()
+                        .expect("prepared modal bank");
+                    value.set_item("modal_bank", rows(bank.states.view()))?;
                 }
                 36 => {
                     let strings = self.sympathetic_strings[node]
@@ -1749,6 +1766,15 @@ impl EffectRuntime {
                     restore_rows(
                         compressor.states.view_mut(),
                         field(value, "oversampled_compressor")?.extract()?,
+                    )?;
+                }
+                39 => {
+                    let bank = snapshot.modal_banks[node]
+                        .as_mut()
+                        .expect("prepared modal bank");
+                    restore_rows(
+                        bank.states.view_mut(),
+                        field(value, "modal_bank")?.extract()?,
                     )?;
                 }
                 36 => {
