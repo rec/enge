@@ -40,6 +40,14 @@ def waveshaper_graph(maximum_block_frames: int = 48000) -> audio_effects.EffectG
     )
 
 
+def test_effect_preparation_checks_skip_modulation_after_invalid_rate() -> None:
+    from reccy.checks import Outcome
+
+    assert effects.preparation_report(gain_graph(), 48000).ok
+    report = effects.preparation_report(gain_graph(), 0)
+    assert [r.outcome for r in report.failures] == [Outcome.failed, Outcome.skipped]
+
+
 def test_waveshaper_matches_native_and_automates_drive(tmp_path: Path) -> None:
     prepared = effects.prepare(waveshaper_graph(), 48000)
     input_end = 6000

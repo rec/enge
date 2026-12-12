@@ -9,6 +9,7 @@ from typing import Literal
 import numpy as np
 from envelfo import patch
 from pydantic import BaseModel, ConfigDict, Field
+from reccy.checks import Outcome, Report, Result
 from ufor import audio_effects, instrument_trace, modulation
 from ufor.control import TempoMap
 from ufor.oscillator import Waveform
@@ -26,6 +27,7 @@ from . import (
     dynamic_eq,
     dynamics,
     effect_controls,
+    envelfo_graph,
     filters,
     follower,
     frequency_shifter,
@@ -2105,6 +2107,47 @@ def process_audio(
             end,
         )
     return output
+
+
+def preparation_report(
+    definition: audio_effects.EffectGraph,
+    sample_rate: int,
+    tempo_map: TempoMap | None = None,
+    audio: dict[str, np.ndarray] | None = None,
+) -> Report:
+    """Probe effect and modulation preparation without rendering audio."""
+    try:
+        prepared = prepare(definition, sample_rate, tempo_map, audio)
+    except ValueError as error:
+        graph = Result(
+            key="effects",
+            outcome=Outcome.failed,
+            detail=str(error) or "Invalid effect graph",
+        )
+        generators = Result(
+            key="envelfo", outcome=Outcome.skipped, detail="Effect preparation failed"
+        )
+    else:
+        graph = Result(
+            key="effects",
+            outcome=Outcome.passed,
+            detail=f"Prepared at {sample_rate} Hz",
+        )
+        try:
+            envelfo_graph.prepare_graph(prepared.definition)
+        except ValueError as error:
+            generators = Result(
+                key="envelfo",
+                outcome=Outcome.failed,
+                detail=str(error) or "Invalid modulation graph",
+            )
+        else:
+            generators = Result(
+                key="envelfo",
+                outcome=Outcome.passed,
+                detail="Modulation graph prepared",
+            )
+    return Report(required=["effects", "envelfo"], results=[graph, generators])
 
 
 def prepare(
