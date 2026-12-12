@@ -4,18 +4,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from enge import _native
 from enge.rubberband import RealtimeRubberBand
 from enge.synth import EngineError
-
-
-@pytest.fixture
-def rubberband(request: pytest.FixtureRequest) -> object:
-    if not hasattr(_native, "rubberband_stretch"):
-        if request.config.getoption("--require-rubberband"):
-            pytest.fail("Rubber Band tests require the rubberband build feature")
-        pytest.skip("build with maturin develop --features rubberband")
-    return _native
 
 
 def audio(frames: int = 48000, channels: int = 2) -> np.ndarray:

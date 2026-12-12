@@ -91,11 +91,6 @@ restore halfway through a gesture.
    sample attack, a noise burst or a live input. Let key position retune the
    modes and pressure damp them. Start with hand-entered modes so players can
    audition the engine before automatic fitting is ready.
-2. **Slice and stretch sampler.** Suggest editable transient markers, map
-   slices to keys and reuse captured sample windows. Offer beat-locked
-   stretching with independent pitch through optional Rubber Band processing.
-   Preserve attacks by stretching the material between them. Start offline
-   with one drum loop and a tempo change.
 3. **User wavetable synth.** Import a set of single cycles, align their
    phases and prepare band-limited versions. Scan between cycles with pressure
    or an envelope. Let a player extract a changing vowel from a recording

@@ -32,6 +32,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+@pytest.fixture
+def rubberband(request: pytest.FixtureRequest) -> object:
+    if not hasattr(_native, "rubberband_stretch"):
+        if request.config.getoption("--require-rubberband"):
+            pytest.fail("Rubber Band tests require the rubberband build feature")
+        pytest.skip("build with maturin develop --features rubberband")
+    return _native
+
+
 @pytest.fixture(autouse=True)
 def callback_heap_audit(request: pytest.FixtureRequest) -> Iterator[None]:
     if not request.config.getoption("--require-callback-no-allocations"):
