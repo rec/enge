@@ -2,18 +2,20 @@
 
 import subprocess
 import sys
-import wave
-from collections.abc import Callable, Iterable
+from collections import OrderedDict
+from collections.abc import Callable, Generator, Iterable
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Literal
+from typing import BinaryIO, Literal
 
 import numpy as np
 from pydantic import BaseModel
 from reccy.runtime.files import atomic_output
 from ufor import synth_trace
 from ufor.codec import parse_score
+from ufor.control import TempoMap
 from ufor.events import PerformanceEvent, Trigger
 from ufor.instrument_trace import TraceAction
 from ufor.library import Library
@@ -24,7 +26,7 @@ from ufor.synth import (
     SynthInstrumentScore,
     YamahaVoiceTemplate,
 )
-from ufor.time import Rate, TickRange
+from ufor.time import TickRange
 
 from . import _native, fm, noise, sample_instrument, synth, yamaha_instrument
 from .midi import MidiPerformance
@@ -42,8 +44,6 @@ class RenderReport(BaseModel, frozen=True):
 class _ArrangementPart(BaseModel, frozen=True):
     origin: str
     score: str
-    input: str
-    input_rate: Rate
     window: TickRange
     events: list[PerformanceEvent]
 
@@ -112,9 +112,8 @@ def render_arrangement(
         files = _render_arrangement_parts(
             plan, Path(directory), block_size, backend, load_samples
         )
-        peak = write_flac(
-            _arrangement_blocks(plan, files, block_size), destination, plan.sample_rate
-        )
+        with closing(_arrangement_blocks(plan, files, block_size)) as blocks:
+            peak = write_flac(blocks, destination, plan.sample_rate)
     return RenderReport(
         frames=plan.end - plan.start,
         sample_rate=plan.sample_rate,
@@ -140,14 +139,25 @@ def render_midi(
     backend: Literal["numpy", "native"] = "numpy",
     progress: bool = False,
     control_interval: int = 1,
+    *,
+    tail_frames: int | None = None,
 ) -> RenderReport:
-    """Render resolved named parts with 250ms after the file or last sampler start.
+    """Render named parts with a tail after the file or last sampler start.
 
-    Native selection applies to oscillator, sampler, and FM engines.
+    The default tail is 250 ms. Include any desired effect decay in tail_frames.
+    Native selection applies to oscillator, sampler, noise and FM engines.
     Runtime includes preparation, rendering, and FLAC encoding. No normalization
     is applied; a non-finite or overloaded mix fails before replacing output.
     """
-    if block_size <= 0 or performance.parts.keys() != instruments.keys():
+    if tail_frames is None:
+        tail_frames = round(performance.sample_rate / 4)
+    if type(tail_frames) is not int or tail_frames < 0:
+        raise ValueError("tail_frames must be a nonnegative integer")
+    if (
+        type(block_size) is not int
+        or block_size <= 0
+        or performance.parts.keys() != instruments.keys()
+    ):
         raise ValueError(
             "Positive block size and one instrument per named part required"
         )
@@ -206,11 +216,25 @@ def render_midi(
                 if backend == "native" or yamaha
                 else score
             )
-            renderer = _synth_renderer(score, synth_score, backend, control_interval)
+            renderer = _synth_renderer(
+                score, synth_score, backend, control_interval, performance.tempo_map
+            )
             if isinstance(synth_score, _native.PreparedSynthScore):
-                actions = synth.prepare_trace(synth_score, events, seed=0).actions
+                actions = synth.prepare_trace(
+                    synth_score,
+                    events,
+                    seed=0,
+                    tempo_map=performance.tempo_map,
+                    sample_rate=performance.sample_rate,
+                ).actions
             else:
-                actions = synth_trace.prepare(score.body, events, seed=0).actions
+                actions = synth_trace.prepare(
+                    score.body,
+                    events,
+                    seed=0,
+                    tempo_map=performance.tempo_map,
+                    sample_rate=performance.sample_rate,
+                ).actions
         if (
             renderer.definition.sample_rate != performance.sample_rate
             or renderer.definition.channels != ["left", "right"]
@@ -219,7 +243,7 @@ def render_midi(
                 "Instruments must match the performance rate and stereo layout"
             )
         streams.append((renderer, list(actions)))
-    frames = end_frame + round(performance.sample_rate / 4)
+    frames = end_frame + tail_frames
 
     def blocks() -> Iterable[np.ndarray]:
         cursors = [0] * len(streams)
@@ -243,7 +267,9 @@ def render_midi(
                 next_progress = end + 10 * performance.sample_rate
             yield output
         if any(r.voices for r, _ in streams):
-            raise ValueError("Render ended with active voices")
+            raise ValueError(
+                "Render ended with active voices. Check releases or raise tail_frames"
+            )
 
     peak = write_flac(blocks(), destination, performance.sample_rate)
     return RenderReport(
@@ -262,12 +288,23 @@ def write_flac(
 ) -> float:
     """Encode float64 stereo blocks as lossless 24-bit PCM; return pre-PCM peak."""
     peak = 0.0
-    with TemporaryDirectory(prefix="enge-render-") as directory:
-        wav = Path(directory) / "render.wav"
-        with wave.open(str(wav), "wb") as output:
-            output.setnchannels(2)
-            output.setsampwidth(3)
-            output.setframerate(sample_rate)
+    with atomic_output(destination) as temporary:
+        command = [
+            "flac",
+            "--silent",
+            "--force",
+            "--force-raw-format",
+            "--endian=little",
+            "--sign=signed",
+            "--channels=2",
+            "--bps=24",
+            f"--sample-rate={sample_rate}",
+            "--output-name",
+            str(temporary),
+            "-",
+        ]
+        with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+            assert encoder.stdin is not None
             for block in blocks:
                 if (
                     block.ndim != 2
@@ -279,21 +316,11 @@ def write_flac(
                     peak = max(peak, float(np.max(np.abs(block))))
                 if peak > 1:
                     raise ValueError(f"Audio exceeds PCM headroom: peak {peak}")
-                pcm = np.rint(block * (2**23 - 1)).astype("<i4")
+                pcm = np.rint(block * (2**23 - 1)).astype("<i4", order="C")
                 packed = pcm.view(np.uint8).reshape(-1, 4)[:, :3].copy()
-                output.writeframes(packed.tobytes())
-        with atomic_output(destination) as temporary:
-            subprocess.run(
-                [
-                    "flac",
-                    "--silent",
-                    "--force",
-                    "--output-name",
-                    str(temporary),
-                    str(wav),
-                ],
-                check=True,
-            )
+                encoder.stdin.write(packed)
+        if encoder.returncode:
+            raise subprocess.CalledProcessError(encoder.returncode, command)
     return peak
 
 
@@ -302,6 +329,7 @@ def _synth_renderer(
     prepared: SynthInstrumentScore | _native.PreparedSynthScore,
     backend: Literal["numpy", "native"],
     control_interval: int,
+    tempo_map: TempoMap | None = None,
 ) -> (
     synth.OfflineSynth
     | fm.OfflineFM
@@ -314,12 +342,16 @@ def _synth_renderer(
             raise synth.EngineError(
                 "Yamaha instruments support only offline NumPy rendering"
             )
-        return yamaha_instrument.OfflineYamaha(yamaha_instrument.prepare(prepared))
+        return yamaha_instrument.OfflineYamaha(
+            yamaha_instrument.prepare(prepared), tempo_map
+        )
     if isinstance(voice, FMVoice):
         return fm.OfflineFM(fm.prepare(prepared), backend, control_interval)
     if isinstance(voice, NoiseVoice):
         return noise.OfflineNoise(noise.prepare(prepared), backend, control_interval)
-    return synth.OfflineSynth(synth.prepare(prepared), backend, control_interval)
+    return synth.OfflineSynth(
+        synth.prepare(prepared), backend, control_interval, tempo_map
+    )
 
 
 def _render_arrangement_parts(
@@ -390,22 +422,55 @@ def _render_arrangement_parts(
 
 def _arrangement_blocks(
     plan: _ArrangementRender, files: dict[str, Path], block_size: int
-) -> Iterable[np.ndarray]:
+) -> Generator[np.ndarray]:
+    readers: OrderedDict[str, BinaryIO] = OrderedDict()
+    try:
+        yield from _mix_blocks(plan, files, block_size, readers)
+    finally:
+        for reader in readers.values():
+            reader.close()
+
+
+def _mix_blocks(
+    plan: _ArrangementRender,
+    files: dict[str, Path],
+    block_size: int,
+    readers: OrderedDict[str, BinaryIO],
+) -> Generator[np.ndarray]:
     frame_bytes = np.dtype(np.float64).itemsize * 2
+    upcoming = sorted(enumerate(plan.clips), key=lambda x: x[1].start)
+    cursor = 0
+    active: dict[int, _ArrangementClip] = {}
     for start in range(plan.start, plan.end, block_size):
         end = min(start + block_size, plan.end)
         shape = (end - start, 2)
         mixed: dict[str, np.ndarray] = {}
-        for clip in plan.clips:
+        active = {i: c for i, c in active.items() if c.end > start}
+        while cursor < len(upcoming) and upcoming[cursor][1].start < end:
+            index, clip = upcoming[cursor]
+            cursor += 1
+            if clip.end > start:
+                active[index] = clip
+        # Preserve authored summation order even when placement order differs.
+        for index in sorted(active):
+            clip = active[index]
             first = max(start, clip.start)
             last = min(end, clip.end)
-            if first >= last:
-                continue
             window = plan.instances[clip.part].window
             offset = clip.source_start + first - clip.start - window.start
-            with files[clip.part].open("rb") as file:
-                file.seek(offset * frame_bytes)
-                samples = np.fromfile(file, dtype=np.float64, count=(last - first) * 2)
+            if clip.part not in readers:
+                if len(readers) == 16:
+                    readers.popitem(last=False)[1].close()
+                readers[clip.part] = files[clip.part].open("rb")
+            readers.move_to_end(clip.part)
+            file = readers[clip.part]
+            file.seek(offset * frame_bytes)
+            samples = np.fromfile(file, dtype=np.float64, count=(last - first) * 2)
+            if samples.size != (last - first) * 2:
+                raise OSError(
+                    f"Short read for {clip.part} at frame {offset}, "
+                    f"expected {last - first} frames"
+                )
             if clip.track not in mixed:
                 mixed[clip.track] = np.zeros(shape)
             mixed[clip.track][first - start : last - start] += (

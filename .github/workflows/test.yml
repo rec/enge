@@ -75,7 +75,13 @@ jobs:
         run: |
           "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build and install
-        run: uv sync --frozen ${{ inputs.port_qualification && '--no-editable --config-settings-package enge:build-args=--features=allocation-audit' || matrix.profile == 'rubberband' && '--config-settings-package enge:build-args=--features=rubberband' || '' }}
+        run: uv sync --frozen --no-editable ${{ inputs.port_qualification && '--config-settings-package enge:build-args=--features=allocation-audit' || matrix.profile == 'rubberband' && '--config-settings-package enge:build-args=--features=rubberband' || '' }}
+      - name: Check installed wheel outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: >-
+          uv run --no-sync --project "$GITHUB_WORKSPACE" python -I
+          "$GITHUB_WORKSPACE/scripts/check_install.py"
+          ${{ matrix.profile == 'rubberband' && '--rubberband' || '' }}
       - name: Check Rust
         run: |
           cargo fmt --all --check

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import test_synth
 from middy import messages, smf
+from test_lfo_instrument import lfo_score, tempo_with_pause_and_seek
 from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor import performance_binding, synth_trace
@@ -22,6 +23,7 @@ from ufor.instrument_trace import (
 )
 from ufor.samples import instrument, trace
 from ufor.samples.enums import TriggerKind
+from ufor.synth import SynthInstrumentScore
 
 from enge import _native, fm, live, noise, sample_instrument, synth
 from enge.midi import MidiPerformance, read_midi
@@ -487,6 +489,54 @@ def test_midi_sampler_starts_on_grid_after_exact_tempo_change(
     # Beat two is at 60,001.056 frames. Both backends start on the next frame.
     expected[60002:60018] = np.rint(np.array([0.2, 0.15]) * (2**23 - 1)) / (2**23 - 1)
     check_audio(tmp_path / "grid.wav", decode(output), expected)
+
+
+def test_midi_beat_clock_and_extended_release(
+    tmp_path: Path, backend: Literal["numpy", "native"]
+) -> None:
+    raw = lfo_score("synth").model_dump(mode="json")
+    voice = raw["body"]["voices"][0]
+    voice["envelfos"]["envelfo"] = {"kind": "lfo", "clock": "beats", "rate": "1"}
+    voice["envelope"]["release"][0]["duration"] = "1/2 s"
+    score = SynthInstrumentScore.model_validate(raw)
+    performance = MidiPerformance(
+        sample_rate=48000,
+        frames=24001,
+        tempo_map=tempo_with_pause_and_seek(),
+        parts={
+            "main": [
+                Trigger(
+                    tick=0,
+                    ordinal=0,
+                    part="main",
+                    trigger_id="note",
+                    pitch_hz=0.1,
+                    key=69,
+                ),
+                Release(tick=24000, ordinal=1, part="main", trigger_id="note"),
+            ]
+        },
+    )
+    path = tmp_path / "tail.flac"
+    instruments = {"main": (score, {})}
+    with pytest.raises(ValueError, match="active voices"):
+        render_midi(performance, instruments, path, backend=backend)
+    report = render_midi(
+        performance, instruments, path, backend=backend, tail_frames=24000
+    )
+    assert report.frames == 48001
+    expected = synth.OfflineSynth(
+        synth.prepare(score), tempo_map=performance.tempo_map
+    ).advance(
+        synth_trace.prepare(score.body, performance.parts["main"], seed=0).actions,
+        0,
+        report.frames,
+    )
+    check_audio(
+        tmp_path / "tail.wav",
+        decode(path),
+        np.rint(expected * (2**23 - 1)) / (2**23 - 1),
+    )
 
 
 @pytest.mark.parametrize("filename", ["audio.flac", "output with spaces/café.flac"])

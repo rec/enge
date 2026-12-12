@@ -2902,9 +2902,10 @@ def render_actions(
     output = np.zeros((end - start, channels), dtype=np.float64)
     cursor = start
     for action in ordered:
-        output[cursor - start : action.tick - start] = render(
-            cursor, action.tick - cursor
-        )
+        if cursor < action.tick:
+            output[cursor - start : action.tick - start] = render(
+                cursor, action.tick - cursor
+            )
         apply(action)
         cursor = action.tick
     output[cursor - start :] = render(cursor, end - cursor)

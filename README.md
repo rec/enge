@@ -1,37 +1,24 @@
 # Enge
 
-Enge is the shared synth and sampler engine for Ufor instruments. Hosts supply
-prepared Ufor actions, advance the engine at exact output-frame boundaries, and
-own transport, device I/O, MIDI/OSC, GUI, output files, and encoding. Sample
-decoding and preparation can belong to the engine's sampler preparation.
+enge renders uFor instruments and arrangements to audio blocks or FLAC.
+Hosts supply decoded sample assets and manage transport and device I/O.
+[Choose a rendering or live playback workflow](doc/index.md).
 
 Authored uFor quantities accept Pint unit strings through reccy's shared parser,
 for example `"48 kHz"` for an output rate, `"20 ms"` for a duration,
 `"1 semitone"` for a cents offset, and `"-6 dB"` for effect gain. Bare numbers
 retain their documented canonical units. Exact Envelfo timing stays rational;
 beats, seconds, frames, and ticks are not implicitly interchangeable. See
-[uFor's unit contract](../ufor/doc/units.md). Preparation and native rendering
-continue to use numerical values, not Pint Quantity objects. Unit strings do
-not enable processing features that an engine otherwise rejects.
+[uFor's unit contract](https://github.com/rec/ufor/blob/main/doc/units.md).
 Pint expressions such as `"1 ms / 3"` are supported. Angles, dB, and pitch
 intervals are not implicitly interchangeable with dimensionless controls.
 Patch signals remain dimensionless; their physical-unit extension is deferred.
 
-Envelopes and LFOs share the Envelfo control model. Its Python types use
-`Envelfo`, its score kind and bindings use `envelfo`, and its generator collections
-use `envelfos`. This is a breaking rename: update existing documents and imports;
-old spellings and compatibility aliases are not supported.
+## Envelopes and modulation
 
-The periodic Envelfo body is named `LFO` and uses `kind = "lfo"`. Update the
-former `Cycle` spelling in authored documents and imports; there is no alias.
-The `cycle` output event still denotes a completed loop traversal.
-
-The general-purpose Envelfo envelope is `ufor.envelfo.Envelope`, with
-`kind = "envelope"` and state `EnvelopeState`, replacing `Contour` with no aliases.
-`ufor.envelfo.Envelope` is also the voice-amplitude envelope model. Generators
-inherit clock and scope from `EnveLFO` without a `body` wrapper; Patch and Stage
-children inherit those settings from their parent. Library references use
-`EnveLFOReference`. The `envelope` field name is unchanged.
+Use `ufor.envelfo.Envelope` for voice amplitude or named control envelopes
+and `LFO` for periodic modulation. Patch and Stage children inherit the
+clock and scope of their parent.
 
 General Envelopes can contain indefinite segments (`duration: null` in JSON,
 an empty segment table in TOML). They hold their incoming value until `advance`
@@ -52,54 +39,13 @@ segments, an explicit release, and once playback without markers. Finite segment
 support the shared normalized exponential curve in NumPy, native block rendering
 and persistent runtimes; zero-duration segments remain instantaneous.
 
-Persistent LFOs, named Envelopes, Stages and Patch graphs execute through
-`engelfo`.
-Their prepared timing, beat-clock observations and routed event queues use
-checked rational times, including cues between audio frames and fractional
-delays. Snapshots retain that exact continuation. enge still owns audio routing,
-voice lifetime, observation scheduling and per-child clock mapping. The core
-owns retained operators, connection gates and exact delayed delivery. LFO
-commands, activation fades and transport-position signals use shared exact
-playback state, and marker routing follows that state across commands and
-restoration.
+Snapshots preserve generator timing, pending events and activation fades.
+Use the same backend and prepared definition when restoring. Common and
+slot sampler generators can share a name while keeping separate routes
+and command targets. See the [callback audit](doc/live-callback-audit.md)
+for real-time limits.
 
-The native Patch host retains prepared transaction storage for every voice slot.
-Observation, commands, settling and voice reset use the shared bounded API;
-retirement keeps the slot storage for reuse. Live-source construction prepares
-these buffers before rendering, and snapshot restoration rebuilds them outside
-rendering. This removes Patch-host temporary input/release lists and allocating
-graph calls. The instrumented callback suite measures zero Rust heap operations
-on successful and failed calls. Native errors retain fixed-size payloads; Python
-exceptions are constructed after processing returns. See the
-[callback audit](doc/live-callback-audit.md) for coverage and the remaining limits.
-
-Generator definitions, clocks, prepared slots and modulation evaluation now live
-in the shared native `GeneratorBank`, independently of oscillator/FM/noise state.
-Generated sources and the native sampler adapter use that bank. Common and slot
-sampler generators retain separate routes and command targets, including when
-their names match. Existing native snapshot fields and route evaluation order are
-preserved.
-
-Native modulation preparation uses Rust uFor's validated declarations to compile
-the existing indexed routes, scoped controls, exact smoothing and event slots.
-Rust uFor resolves authored amplitude, tuning, filter, and FM target defaults.
-Rust also compiles effect control routes and checks all effect modulation targets
-against their authored processor definitions through uFor.
-Effect preparation uses uFor's processor order, named channel layouts, and
-latency alignment for both offline and live rendering.
-Enge owns runtime slots and sample-rate filter bounds. Mapping and
-accurate summation share uFor's allocation-free kernels with fixed-size errors;
-enge retains its existing contribution category order and activation weighting.
-Nonfinite intermediate arithmetic fails explicitly. See the
-[integration record](doc/rust-ufor-integration.md) for the preparation budget and
-the remaining policy differences from uFor's scalar reference evaluator.
-
-Python graph playback now uses the standalone `envelfo.patch` scheduler too.
-enge prepares bindings, supplies host-owned signals, samples event-free spans
-and retains voice-release policy; it no longer maintains separate Patch queues,
-connection gates or retained operators. Python synth, FM, noise and sampler
-snapshots store shared execution state under `graphs`. This replaces the old
-per-source snapshot layout, without a backwards reader.
+## Rendering voices
 
 The NumPy reference and Rust backend render held envelope voices with
 live amplitude and tuning control routes. It consumes uFor trigger contexts,
@@ -591,11 +537,17 @@ binding policy and are ignored. A failed read invalidates all participants;
 success finishes them. There are no partial results or implicit restarts.
 
 `MidiPerformance.parts` now uses binding names, replacing numeric channel keys.
-Prepare instruments once with `Patch.prepare_score()` and supply the same
+Prepare instruments once with `enge.presets.Patch.prepare_score()` and supply the same
 resolved `(score, assets)` pairs both to converter setup and to `render_midi()`,
 keyed by those part names. Rendering requires the performance's sample rate and
 stereo `left`/`right` layout. Presets use `Trigger.velocity` directly. See the
 [Bach example](scripts/bach.py) for explicit four-instrument configuration.
+
+`render_midi()` includes 250 ms after the file or the last sampler onset,
+whichever comes later. Set `tail_frames` to cover longer releases and bus
+decay. A voice still active at the boundary prevents publication. The render
+report counts input triggers, including pre-roll in arrangements. A trigger
+can start multiple voices.
 
 middy's default reader limits apply: 1 MiB per record, 128 tracks and 8 MiB of
 merge lookahead. These bound parser working data, not the returned performance,

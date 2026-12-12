@@ -356,7 +356,7 @@ def prepare(
     digests: dict[str, str] = {}
     for name in native_rates:
         decoded[name] = sampler.PreparedSample.immutable_audio(audio[name])
-        digests[name] = sha256(decoded[name].tobytes()).hexdigest()
+        digests[name] = sha256(memoryview(decoded[name])).hexdigest()
 
     authored_settings = score.body.settings
     score = score.model_copy(
@@ -2145,7 +2145,8 @@ class PersistentSampler(OfflineSampler):
                 raise synth.EngineError(
                     f"Sampler effect bus {bus.name} supports static gain, filter, "
                     "equalizer, rectifier, LoFi, auto-pan, peak follower limiter, "
-                    "oversampled gate and compressor, sympathetic strings, tap delay, "
+                    "oversampled gate and compressor, sympathetic strings, hysteresis "
+                    "distortion, plate reverb, tap delay, "
                     "and channel matrices"
                 )
         common = self.common_settings

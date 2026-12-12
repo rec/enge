@@ -13,6 +13,16 @@ that revision. Follow-up verification is recorded below.
   [test_live.py](../test/test_live.py).
 - 3. Live owners require checkpoint recovery after a processing failure.
   The offline effects case remains open.
+- 10 through 15. MIDI dispatch now carries the performance clock and accepts
+  an explicit tail in frames. FLAC receives raw PCM directly. Arrangement
+  mixing tracks active clips and keeps at most 16 readers open. The shared
+  scheduler skips empty spans and decoded assets are hashed through a view.
+  The arrangement projection also drops its unused input fields.
+- 19 through 21. The workflow index distinguishes host responsibilities,
+  sampler layers and Patch types. The README drops migration and callback
+  history from the introduction. The manual matrix now checks installed
+  modules, license files, feature selection and score preparation outside
+  the checkout. The core smoke check passed locally.
 
 ## Fix first
 
