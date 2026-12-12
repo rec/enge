@@ -118,27 +118,75 @@ class Losses(BaseModel, frozen=True):
 
 def find_losses(audio: np.ndarray, *, minimum_peak: float = 0.98) -> Losses:
     """Locate high flat extrema and digital silence of four frames or more."""
-    _check_audio(audio)
-    if not np.isfinite(minimum_peak) or minimum_peak <= 0:
-        raise ValueError("Expected a finite positive peak threshold")
-    clipping = []
-    dropouts = []
-    for channel, samples in enumerate(audio.T):
-        equal = samples[1:] == samples[:-1]
-        edges = np.flatnonzero(np.diff(equal, prepend=False, append=False))
-        for a, b in edges.reshape(-1, 2):
-            start, stop = int(a), int(b) + 1
-            level = samples[start]
-            if level == 0 and stop - start >= 4:
-                dropouts.append(Span(channel=channel, start=start, stop=stop))
-            elif abs(level) >= minimum_peak:
-                sign = np.sign(level)
-                if start and sign * samples[start - 1] > abs(level):
-                    continue
-                if stop < len(samples) and sign * samples[stop] > abs(level):
-                    continue
-                clipping.append(Span(channel=channel, start=start, stop=stop))
-    return Losses(clipping=clipping, dropouts=dropouts)
+    return LossScanner(minimum_peak).feed(audio, final=True)
+
+
+class LossScanner:
+    """Defer each channel's last run until its right neighbor is known."""
+
+    def __init__(self, minimum_peak: float = 0.98) -> None:
+        if not np.isfinite(minimum_peak) or minimum_peak <= 0:
+            raise ValueError("Expected a finite positive peak threshold")
+        self.minimum_peak = minimum_peak
+        self.frame = 0
+        self.pending: list[tuple[int, float, float]] = []
+
+    def feed(self, audio: np.ndarray, *, final: bool = False) -> Losses:
+        """Return completed source selections. Mark the last block final."""
+        _check_audio(audio)
+        if self.pending and len(self.pending) != audio.shape[1]:
+            raise ValueError("Channel count changed during loss detection")
+        losses = Losses()
+        trailing = []
+        for channel, samples in enumerate(audio.T):
+            # Represent a pending run by a pair, even for one pending sample.
+            # Use its actual start to test the length when the run closes.
+            origin = self.frame
+            start, left = origin, 0.0
+            if self.pending:
+                start, level, left = self.pending[channel]
+                samples = np.concatenate(([level, level], samples))
+                origin -= 2
+            equal = samples[1:] == samples[:-1]
+            edges = np.flatnonzero(np.diff(equal, prepend=False, append=False))
+            last = len(samples) - 1
+            for a, b in edges.reshape(-1, 2):
+                first, end = int(a), int(b) + 1
+                if end == len(samples) and not final:
+                    last = first
+                    break
+                self._record(
+                    losses,
+                    channel,
+                    origin + first if first else start,
+                    origin + end,
+                    samples[first],
+                    samples[first - 1] if first else left,
+                    samples[end] if end < len(samples) else 0,
+                )
+            if last:
+                start, left = origin + last, float(samples[last - 1])
+            trailing.append((start, float(samples[-1]), left))
+        self.frame = 0 if final else self.frame + len(audio)
+        self.pending = [] if final else trailing
+        return losses
+
+    def _record(
+        self,
+        losses: Losses,
+        channel: int,
+        start: int,
+        stop: int,
+        level: float,
+        left: float,
+        right: float,
+    ) -> None:
+        if level == 0 and stop - start >= 4:
+            losses.dropouts.append(Span(channel=channel, start=start, stop=stop))
+        elif stop - start >= 2 and abs(level) >= self.minimum_peak:
+            sign = np.sign(level)
+            if max(sign * left, sign * right) <= abs(level):
+                losses.clipping.append(Span(channel=channel, start=start, stop=stop))
 
 
 def repair_losses(

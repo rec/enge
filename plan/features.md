@@ -84,11 +84,6 @@ transfers to catch lost detail that synthetic tests miss.
 
 ## Analysis, research and exchange
 
-- **Review long recordings.** Build a multiresolution waveform and
-  spectrogram index in one bounded-memory pass. Link dropout, clipping,
-  abrupt spectral change and repeated-audio candidates to original frame
-  ranges. Let reviewers annotate, reject and export observations. A flagged
-  discontinuity alone cannot establish that a recording was edited.
 - **Exchange edits with a DAW.** Start with aligned Broadcast WAV stems,
   time references and cue markers. Round-trip a session through REAPER and
   check the imported starts against the original frame positions. Add an
