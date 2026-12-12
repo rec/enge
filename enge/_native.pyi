@@ -306,6 +306,7 @@ class LiveRuntime:
         wavetable: Wavetable | None = None,
         scan_target: int | None = None,
         residual: tuple[np.ndarray, int] | None = None,
+        grains: tuple[np.ndarray, int, int, int] | None = None,
     ) -> int: ...
     def submit(self, source: int, actions: np.ndarray) -> None: ...
     def process_into(

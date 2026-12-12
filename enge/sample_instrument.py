@@ -70,6 +70,7 @@ class PreparedSampler(Model, frozen=True):
     samples: dict[str, sampler.PreparedSample]
     wavetables: dict[str, _native.Wavetable] = Field(exclude=True)
     residuals: dict[str, tuple[np.ndarray, int]] = Field(exclude=True)
+    grain_recordings: dict[str, tuple[np.ndarray, int]] = Field(exclude=True)
     settings: dict[str, processing.SamplerSoundSettings]
     routes: dict[str, list[list[float]]]
     spatial_targets: dict[str, PreparedSpatial] = Field(default_factory=dict)
@@ -376,6 +377,7 @@ def prepare(
     samples: dict[str, sampler.PreparedSample] = {}
     wavetables: dict[str, _native.Wavetable] = {}
     residuals: dict[str, tuple[np.ndarray, int]] = {}
+    grain_recordings: dict[str, tuple[np.ndarray, int]] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
     settings: dict[str, processing.SamplerSoundSettings] = {}
     authored_slot_settings: dict[str, processing.SamplerSoundSettings] = {}
@@ -451,7 +453,15 @@ def prepare(
                         native_rates[region.asset],
                     )
             elif isinstance(slot.source, GranularSource):
-                raise synth.EngineError("Unsupported generated sampler source")
+                if grain_recordings:
+                    raise synth.EngineError(
+                        "Only one granular slot per sampler is supported"
+                    )
+                region = slices[slot.source.slice]
+                grain_recordings[slot.name] = (
+                    decoded[region.asset][region.start_frame : region.end_frame, 0],
+                    native_rates[region.asset],
+                )
             continue
         assert isinstance(slot, instrument.SampleSlot)
         resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
@@ -494,6 +504,7 @@ def prepare(
         samples=samples,
         wavetables=wavetables,
         residuals=residuals,
+        grain_recordings=grain_recordings,
         settings=settings,
         routes=routes,
         spatial_targets=spatial_targets,
@@ -1005,11 +1016,26 @@ class OfflineSampler:
             raise synth.EngineError(
                 "Snapshot has incompatible modulation envelope callback state"
             )
+        grains = 0
         for voice in snapshot.voices:
             slot = self.slots.get(voice.template)
             if slot is None:
                 raise synth.EngineError("Snapshot voice has no prepared sample slot")
             renderer = voice.renderer
+            if (
+                isinstance(renderer, sampler.GeneratedVoiceRenderer)
+                and renderer.grain_voice is not None
+            ):
+                state = renderer.grain_voice
+                grains += len(state.grains)
+                recording = self.definition.grain_recordings.get(voice.template)
+                if (
+                    recording is None
+                    or grains > self.definition.document.body.maximum_grains
+                    or state.cursor >= len(recording[0])
+                    or any(g.position >= len(recording[0]) for g in state.grains)
+                ):
+                    raise synth.EngineError("Invalid sampler grain snapshot")
             bank = self.slot_settings[slot.name].processing.modal_bank
             if (
                 len(renderer.modal_state)
@@ -1461,6 +1487,40 @@ class OfflineSampler:
                 self._start_voice(action)
 
     def _render_voices(self, start: int, frames: int) -> np.ndarray:
+        if not self.definition.grain_recordings:
+            return self._render_span(start, frames)
+        output = np.empty((frames, len(self.definition.channels)))
+        offset = 0
+        while offset < frames:
+            states = [
+                v.renderer.grain_voice
+                for v in self.voices.values()
+                if isinstance(v.renderer, sampler.GeneratedVoiceRenderer)
+                and v.renderer.grain_voice is not None
+                and not v.renderer.ringing
+            ]
+            free = self.definition.document.body.maximum_grains - sum(
+                len(s.grains) for s in states
+            )
+            size = frames - offset
+            if len(states) > 1:
+                # Even at maximum density each voice can launch at most once
+                # per interval. Isolate contenders when space is tight.
+                interval = self.definition.sample_rate / 1000
+                if free >= len(states):
+                    size = min(size, max(1, int(interval) * (free // len(states))))
+                else:
+                    until = int((1 - max(s.phase for s in states)) * interval)
+                    size = min(size, max(1, until - 1))
+            output[offset : offset + size] = self._render_span(
+                start + offset, size, free if size == 1 else None
+            )
+            offset += size
+        return output
+
+    def _render_span(
+        self, start: int, frames: int, free: int | None = None
+    ) -> np.ndarray:
         output = np.zeros((frames, len(self.definition.channels)))
         sends = {name: np.zeros((frames, 2)) for name in self.effect_buses}
         for voice in list(self.voices.values()):
@@ -1610,6 +1670,7 @@ class OfflineSampler:
                         sample, size, ratios, voice_gains, filter_values, equalizer
                     )
                 else:
+                    state = renderer.grain_voice
                     rendered = renderer.render(
                         size,
                         ratios,
@@ -1621,11 +1682,25 @@ class OfflineSampler:
                         ),
                         bank=self.definition.wavetables.get(voice.template),
                         residual=self.definition.residuals.get(voice.template),
+                        grain_recording=self.definition.grain_recordings.get(
+                            voice.template
+                        ),
+                        grain_values=slot_values,
+                        grain_capacity=self.definition.document.body.maximum_grains
+                        if free is None or state is None
+                        else free + len(state.grains),
                         scan=slot_values.get(("wavetable", "scan")),
                         pair_depth_scale=slot_values.get(
                             ("oscillator-pair", "depth_scale")
                         ),
                     )
+                    if (
+                        free is not None
+                        and state is not None
+                        and state.grains
+                        and state.grains[-1].age == 1
+                    ):
+                        free -= 1
                 self._mix_voice(
                     voice,
                     rendered,
@@ -2902,6 +2977,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             or p.target.name == "modal_bank"
             or p.target.name == "oscillator-pair"
             or p.target.name == "wavetable"
+            or p.target.name == "granular"
             or p.target.name == "processing"
             and p.target.parameter in ("pan", *STEREO_TARGETS)
             or p.target.is_lfo_parameter()

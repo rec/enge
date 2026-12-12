@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 from test_sample_instrument import sample_score
 from test_synth import check_audio
-from ufor.events import ControlChange, PerformanceEvent, Trigger
+from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
 from enge import live, partials, sample_instrument, sampler
@@ -104,6 +104,112 @@ def check_source(
                 {"source": list(batch)}, [], start, end, output[start:end]
             )
         check_audio(tmp_path / f"live-{block}.wav", output, expected, atol=1e-8)
+
+
+def test_grain_limit_and_pedal_freeze_across_notes(tmp_path: Path) -> None:
+    recording = np.linspace(-0.4, 0.4, 256)
+    raw = sample_score(frames=len(recording)).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["maximum_grains"] = 1
+    names = {"pedal": "freeze", "slide": "position"}
+    body["settings"]["controls"] = {n: {} for n in names}
+    body["slots"] = [
+        {
+            "name": "cloud",
+            "source": {
+                "kind": "granular",
+                "slice": "slice",
+                "duration_seconds": 0.016,
+                "density_hz": 46.875,
+            },
+            "mapping": body["slots"][0]["mapping"],
+            "channels": [{"input": "mono", "output": "left", "gain": 1}],
+            "envelope": {
+                "initial": 1,
+                "segments": [{"duration": 0, "to": 1}],
+                "release": [{"duration": 0, "to": 0}],
+            },
+            "bindings": [
+                {"kind": "control", "name": n, "control": n, "smoothing": "0"}
+                for n in names
+            ],
+            "modulation": {
+                "sources": [
+                    {
+                        "name": n,
+                        "scope": "part" if n == "pedal" else "trigger",
+                        "minimum": 0,
+                        "maximum": 1,
+                    }
+                    for n in names
+                ],
+                "parameters": [
+                    {
+                        "target": {"name": "granular", "parameter": v},
+                        "unit": "ratio",
+                        "scope": "voice",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "default": 0,
+                    }
+                    for v in names.values()
+                ],
+                "routes": [
+                    {
+                        "name": n,
+                        "target": {"name": "granular", "parameter": v},
+                        "source": n,
+                        "operation": "add",
+                        "unit": "ratio",
+                        "points": [
+                            {"input": 0, "amount": 0},
+                            {"input": 1, "amount": 1},
+                        ],
+                    }
+                    for n, v in names.items()
+                ],
+            },
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw), {"asset": recording[:, None]}
+    )
+    expected = np.zeros((48000, 2))
+    # Only the lower note fits at 500 and 1524. The pedal stops both
+    # cursors at 800, even though the second note has yet to sound.
+    for start in [0, 1024, *range(2548, 48000, 1024)]:
+        age = np.arange(min(768, 48000 - start))
+        position = (
+            (0 if start == 0 else 800) + age if start < 2000 else 300 + 64 + 2 * age
+        )
+        expected[start : start + len(age), 0] = (
+            recording[position % 256] * np.sin(np.pi * age / 768) ** 2
+        )
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0, ordinal=0, part="main", trigger_id="low", key=69, pitch_hz=440
+            ),
+            Trigger(
+                tick=500,
+                ordinal=0,
+                part="main",
+                trigger_id="high",
+                key=81,
+                pitch_hz=880,
+                controls={"slide": 0.25},
+            ),
+            ControlChange(
+                tick=800, ordinal=0, scope="part", part="main", control="pedal", value=1
+            ),
+            Release(tick=1900, ordinal=0, part="main", trigger_id="low"),
+        ],
+        expected,
+        1237,
+    )
 
 
 def test_analyzed_note_round_trips_through_portable_partials(tmp_path: Path) -> None:

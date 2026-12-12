@@ -6,8 +6,9 @@ import numpy as np
 from ufor import audio_effects
 from ufor.envelfo import Patch
 from ufor.samples import instrument, processing
+from ufor.samples.source import GranularSource
 
-from . import _native, control, effects, filters, modal, synth
+from . import _native, control, effects, filters, granular, modal, synth
 from .sample_instrument import (
     NativeSampleControls,
     NativeSampleGenerators,
@@ -109,6 +110,7 @@ def prepare_slots(
         spatial_indices: list[range] = []
         oscillator_pair_indices = None
         scan_target = None
+        grain_start = None
         modal_bank = None
         maps = []
         names = []
@@ -176,7 +178,16 @@ def prepare_slots(
                 )
                 additional_targets.extend(modal.TARGETS)
             source_targets = []
-            if "wavetable" in owners:
+            if (
+                group == 1
+                and isinstance(slot, instrument.GeneratedSampleSlot)
+                and isinstance(slot.source, GranularSource)
+            ):
+                grain_start = len(parameters) // 3 + len(additional_targets)
+                source_targets = [
+                    (n, p, getattr(slot.source, p)) for n, p in granular.TARGETS
+                ]
+            elif "wavetable" in owners:
                 scan_target = len(parameters) // 3 + len(additional_targets)
                 source_targets = [
                     (p.target.name, p.target.parameter, p.default)
@@ -388,6 +399,13 @@ def prepare_slots(
                 wavetable=sampler.definition.wavetables.get(slot.name),
                 scan_target=scan_target,
                 residual=sampler.definition.residuals.get(slot.name),
+                grains=(
+                    *sampler.definition.grain_recordings[slot.name],
+                    grain_start,
+                    sampler.definition.document.body.maximum_grains,
+                )
+                if grain_start is not None
+                else None,
             )
         else:
             assert sample is not None

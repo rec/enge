@@ -114,6 +114,7 @@ impl OscillatorLayout {
 #[derive(Clone)]
 enum SampleSignal {
     File(FileSignal),
+    Granular(crate::granular::Slot),
     Oscillator {
         reference_hz: f64,
         initial_phase: f64,
@@ -133,6 +134,7 @@ enum SampleSignal {
 impl SampleSignal {
     fn same_definition(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Granular(a), Self::Granular(b)) => a.same_definition(b),
             (Self::File(a), Self::File(b)) => {
                 a.initial_cursor == b.initial_cursor
                     && a.end_hold_release_time_constant_seconds
@@ -608,7 +610,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None, wavetable=None, scan_target=None, residual=None))]
+    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None, wavetable=None, scan_target=None, residual=None, grains=None))]
     fn add_generated_sample(
         &mut self,
         source: &str,
@@ -625,6 +627,7 @@ impl LiveRuntime {
         wavetable: Option<&band_limited::Wavetable>,
         scan_target: Option<usize>,
         residual: Option<(PyReadonlyArray1<'_, f64>, u64)>,
+        grains: Option<(PyReadonlyArray1<'_, f64>, u32, usize, usize)>,
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -693,9 +696,15 @@ impl LiveRuntime {
                 )?
             }
             GeneratedSource::Granular { .. } => {
-                return Err(PyValueError::new_err(
-                    "Unsupported generated sampler source",
-                ));
+                let (samples, native, start, limit) =
+                    grains.ok_or_else(|| PyValueError::new_err("Missing granular recording"))?;
+                SampleSignal::Granular(crate::granular::Slot::prepare(
+                    samples.as_slice()?,
+                    native as f64 / self.rate,
+                    start,
+                    limit,
+                    voices,
+                )?)
             }
             GeneratedSource::Sine { phase_cycles } => {
                 oscillator(phase_cycles, None, OscillatorLayout::Single)?
@@ -833,6 +842,10 @@ impl LiveRuntime {
             return Err(PyValueError::new_err("Invalid live sample source"));
         };
         let eq = equalizer.unwrap_or_default();
+        let granular = match &runtime.signal {
+            SampleSignal::Granular(slot) => Some(slot.start),
+            _ => None,
+        };
         let scan = match &runtime.signal {
             SampleSignal::Oscillator {
                 layout: OscillatorLayout::Wavetable { target, .. },
@@ -842,6 +855,7 @@ impl LiveRuntime {
         };
         if self.frame != 0
             || scan.is_some_and(|i| i < 4 || i >= parameters.len() / 3)
+            || granular.is_some_and(|i| i < 4 || i > (parameters.len() / 3).saturating_sub(4))
             || (spatial.is_none() && spatial_pair_start != 0)
             || parameters.len() % 3 != 0
             || (parameters.len() / 3).checked_sub(
@@ -850,6 +864,7 @@ impl LiveRuntime {
                     + spatial.as_ref().map_or(0, |(_, indices)| 2 * indices.len())
                     + 2 * usize::from(oscillator_pair.is_some())
                     + usize::from(scan.is_some())
+                    + 4 * usize::from(granular.is_some())
                     + 3 * usize::from(modal_bank.is_some())
                     + crossfades.len(),
             ) != Some(lfo_parameter_count)
@@ -1417,7 +1432,7 @@ impl LiveRuntime {
                     .ok_or_else(|| PyValueError::new_err("Live oscillator count overflow"))?;
                 phases.resize(count, (*initial_phase, 0.0));
             }
-            SampleSignal::Silence => {}
+            SampleSignal::Silence | SampleSignal::Granular(_) => {}
             SampleSignal::Noise { keys, .. } => keys.resize(voices, 0),
         }
         let runtime = SampleRuntime {
@@ -1847,7 +1862,25 @@ impl SampleRuntime {
             } => Some(self.parameter(voice, *i, frame)?),
             _ => None,
         };
+        let grain_parameters = if let SampleSignal::Granular(slot) = &self.signal {
+            let start = slot.start;
+            if start > (self.parameters.len() / 3).saturating_sub(4) || start < 4 {
+                return Err(NativeError::Message("Missing granular controls"));
+            }
+            [
+                self.parameter(voice, start, frame)?,
+                self.parameter(voice, start + 1, frame)?,
+                self.parameter(voice, start + 2, frame)?,
+                self.parameter(voice, start + 3, frame)?,
+            ]
+        } else {
+            [0.0; 4]
+        };
         let end_gain = match &mut self.signal {
+            SampleSignal::Granular(slot) => {
+                self.source_values[0] = slot.sample(voice, self.rate, step, grain_parameters)?;
+                1.0
+            }
             SampleSignal::File(file) => {
                 let cursor = &mut file.cursors[voice];
                 // Reject unsupported steps without constructing a cursor error on the heap.
@@ -2112,7 +2145,14 @@ impl SampleRuntime {
             if let Some(generators) = &mut self.generators {
                 generators.settle_patches(&self.generator_active, frame, true)?;
             }
-            for voice in 0..self.active.len() {
+            if let SampleSignal::Granular(slot) = &mut self.signal {
+                slot.begin_frame(&self.active, &self.ringing);
+            }
+            for index in 0..self.active.len() {
+                let voice = match &self.signal {
+                    SampleSignal::Granular(slot) => slot.order[index],
+                    _ => index,
+                };
                 if !self.active[voice] {
                     continue;
                 }
@@ -2311,7 +2351,9 @@ impl SampleRuntime {
                         offset.fract() == 0.0 && offset.abs() <= 9007199254740992.0
                     }
                     SampleSignal::Oscillator { .. } => (0.0..1.0).contains(&offset),
-                    SampleSignal::Silence | SampleSignal::Noise { .. } => offset == 0.0,
+                    SampleSignal::Silence
+                    | SampleSignal::Noise { .. }
+                    | SampleSignal::Granular(_) => offset == 0.0,
                 };
                 if !valid_offset {
                     return Err(NativeError::Message("Invalid live sample offset"));
@@ -2323,6 +2365,7 @@ impl SampleRuntime {
                     bank.states.fill(0.0);
                 }
                 match &mut self.signal {
+                    SampleSignal::Granular(slot) => slot.reset(voice),
                     SampleSignal::File(file) => {
                         if file.repeat_span_frames.is_some() && offset != 0.0 {
                             return Err(NativeError::Message(

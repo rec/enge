@@ -4,7 +4,99 @@ use crate::error::{NativeError, NativeResult};
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::sync::Arc;
 use ufor::effects::granular;
+
+#[derive(Clone)]
+pub(crate) struct Slot {
+    audio: Arc<[f64]>,
+    speed: f64,
+    capacity: usize,
+    voices: Vec<Voice>,
+    free: usize,
+    pub(crate) start: usize,
+    pub(crate) order: Vec<usize>,
+}
+
+impl Slot {
+    pub(crate) fn prepare(
+        audio: &[f64],
+        speed: f64,
+        start: usize,
+        capacity: usize,
+        voices: usize,
+    ) -> PyResult<Self> {
+        if !(1..=4096).contains(&capacity)
+            || audio.is_empty()
+            || speed <= 0.0
+            || !audio.iter().all(|v| v.is_finite())
+        {
+            return Err(PyValueError::new_err("Invalid granular recording or limit"));
+        }
+        Ok(Self {
+            audio: audio.into(),
+            speed,
+            start,
+            capacity,
+            voices: (0..voices)
+                .map(|_| Voice {
+                    cursor: 0.0,
+                    phase: 1.0,
+                    grains: Vec::with_capacity(capacity),
+                })
+                .collect(),
+            free: capacity,
+            order: (0..voices).collect(),
+        })
+    }
+
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        self.audio == other.audio
+            && self.speed == other.speed
+            && self.start == other.start
+            && self.capacity == other.capacity
+            && self.voices.len() == other.voices.len()
+    }
+
+    pub(crate) fn reset(&mut self, voice: usize) {
+        let state = &mut self.voices[voice];
+        state.cursor = 0.0;
+        state.phase = 1.0;
+        state.grains.clear();
+        let i = self
+            .order
+            .iter()
+            .position(|v| *v == voice)
+            .expect("prepared voice");
+        self.order[i..].rotate_left(1);
+    }
+
+    pub(crate) fn begin_frame(&mut self, active: &[bool], ringing: &[bool]) {
+        self.free = self.capacity;
+        for (i, voice) in self.voices.iter().enumerate() {
+            if active[i] && !ringing[i] {
+                self.free -= voice.grains.len();
+            }
+        }
+    }
+
+    pub(crate) fn sample(
+        &mut self,
+        voice: usize,
+        rate: f64,
+        pitch: f64,
+        parameters: [f64; 4],
+    ) -> NativeResult<f64> {
+        let state = &mut self.voices[voice];
+        let limit = self.free + state.grains.len();
+        let value = state.sample(&self.audio, rate, self.speed, pitch, parameters, limit)?;
+        // A grain finishing on this frame still occupies its slot until the next.
+        if state.grains.last().is_some_and(|g| g.age == 1) {
+            self.free -= 1;
+        }
+        Ok(value)
+    }
+}
 
 type GrainState = (f64, usize, usize, f64);
 type VoiceState = (f64, f64, Vec<GrainState>);
@@ -21,6 +113,19 @@ pub(crate) struct Voice {
     cursor: f64,
     phase: f64,
     grains: Vec<Grain>,
+}
+
+// Keep the full reservation through snapshot restore, even for idle voices.
+impl Clone for Voice {
+    fn clone(&self) -> Self {
+        let mut grains = Vec::with_capacity(self.grains.capacity());
+        grains.extend_from_slice(&self.grains);
+        Self {
+            cursor: self.cursor,
+            phase: self.phase,
+            grains,
+        }
+    }
 }
 
 impl Voice {
