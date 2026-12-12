@@ -942,6 +942,13 @@ def render_graph_fm(
     history: np.ndarray,
     carrier_amplitude: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+def render_granular(
+    audio: np.ndarray,
+    rates: tuple[int, int],
+    state: tuple[float, float, list[tuple[float, int, int, float]]],
+    controls: np.ndarray,
+    capacity: int,
+) -> tuple[np.ndarray, tuple[float, float, list[tuple[float, int, int, float]]]]: ...
 def render_modal(
     document: str,
     rate: float,

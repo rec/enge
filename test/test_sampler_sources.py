@@ -6,7 +6,69 @@ from test_synth import check_audio
 from ufor.events import ControlChange, PerformanceEvent, Trigger
 from ufor.samples.instrument import SampleInstrumentScore
 
-from enge import live, partials, sample_instrument
+from enge import live, partials, sample_instrument, sampler
+
+
+def test_frozen_grain_launches_wrap_and_skip_at_capacity(tmp_path: Path) -> None:
+    definition = sampler.PreparedGeneratedVoice.model_validate(
+        {
+            "sample_rate": 48000,
+            "reference_pitch_hz": 440,
+            "routes": [[1]],
+            "generator": {
+                "kind": "granular",
+                "slice": "sound",
+                "density_hz": 750,
+                "duration_seconds": 0.002,
+            },
+            "envelope": {
+                "initial": 1,
+                "segments": [{"duration": 0, "to": 1}],
+                "release": [{"duration": 0, "to": 0}],
+            },
+        }
+    )
+    recording = np.linspace(-0.5, 0.5, 71)
+    frames = np.arange(48000)
+    controls = {
+        ("granular", "freeze"): np.where(frames >= 111, 0.5, 0.0),
+        ("granular", "position"): np.where(frames >= 499, 0.75, 0.0),
+    }
+    # A 96-frame grain is still playing when the next launch falls due
+    # after 64 frames. The skipped launch must not shift later ones.
+    expected = np.zeros(48000)
+    for start in range(0, len(expected), 128):
+        cursor = min(start, 111) / 2
+        offset = 0.75 * len(recording) if start >= 499 else 0
+        age = np.arange(min(96, len(expected) - start))
+        values = np.interp(
+            cursor + offset + age * 0.75,
+            np.arange(len(recording)),
+            recording,
+            period=len(recording),
+        )
+        expected[start : start + len(age)] = (
+            values * np.sin(np.pi * age / 96) ** 2 / np.sqrt(1.5)
+        )
+    for backend in ("numpy", "native"):
+        voice = sampler.GeneratedVoiceRenderer.start(definition, backend)
+        actual = np.empty((48000, 1))
+        for start, end in ((0, 77), (77, 531), (531, 48000)):
+            count = end - start
+            actual[start:end] = voice.render(
+                count,
+                np.full(count, 1.5),
+                np.ones(count),
+                np.empty((count, 0, 2)),
+                None,
+                grain_recording=(recording, 24000),
+                grain_values={k: v[start:end] for k, v in controls.items()},
+                grain_capacity=1,
+            )
+            voice = sampler.GeneratedVoiceRenderer.model_validate_json(
+                voice.model_dump_json()
+            )
+        check_audio(tmp_path / f"grains-{backend}.wav", actual, expected[:, None])
 
 
 def check_source(

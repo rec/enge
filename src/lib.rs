@@ -10,6 +10,7 @@ mod error;
 mod fft;
 mod filters;
 mod fm;
+mod granular;
 #[cfg(feature = "allocation-audit")]
 mod heap_audit;
 mod lfo;
@@ -210,6 +211,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(fm::render_graph_fm, module)?)?;
     module.add_function(wrap_pyfunction!(noise::render_noise, module)?)?;
     module.add_function(wrap_pyfunction!(modal::render_modal, module)?)?;
+    module.add_function(wrap_pyfunction!(granular::render_granular, module)?)?;
     module.add_function(wrap_pyfunction!(noise::sampler_noise_samples, module)?)?;
     module.add_function(wrap_pyfunction!(
         runtime::preparation::modulation::prepare_modulation,

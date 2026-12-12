@@ -22,6 +22,7 @@ from ufor.samples.processing import BiquadCoefficients, FilterOrder, ResonantFil
 from ufor.samples.source import (
     BandLimitedSource,
     GeneratedSource,
+    GranularSource,
     NoiseSource,
     OscillatorPairSource,
     PartialsSource,
@@ -33,7 +34,7 @@ from ufor.samples.source import (
 )
 from ufor.segments import Segment
 
-from . import _native, filters, native, synth
+from . import _native, filters, granular, native, synth
 from .synth import EngineError
 
 if TYPE_CHECKING:
@@ -874,6 +875,9 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
 
     definition: PreparedGeneratedVoice
     oscillator: synth.OscillatorState
+    grain_voice: granular.GrainVoice | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     unison_oscillators: list[synth.OscillatorState] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
@@ -887,6 +891,8 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
     @model_validator(mode="after")
     def oscillator_count(self) -> Self:
         source = self.definition.generator
+        if (self.grain_voice is not None) != isinstance(source, GranularSource):
+            raise EngineError("Granular state does not match the voice source")
         count = len(source.voices) - 1 if isinstance(source, UnisonSource) else 0
         partial_count = (
             len(source.partials) - 1 if isinstance(source, PartialsSource) else 0
@@ -917,6 +923,9 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         return cls(
             definition=definition,
             oscillator=synth.OscillatorState(position=position),
+            grain_voice=granular.GrainVoice()
+            if isinstance(generator, GranularSource)
+            else None,
             partial_oscillators=[
                 synth.OscillatorState(position=p.phase_cycles * definition.sample_rate)
                 for p in generator.partials[1:]
@@ -950,6 +959,9 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         bank: _native.Wavetable | None = None,
         scan: np.ndarray | None = None,
         residual: tuple[np.ndarray, int] | None = None,
+        grain_recording: tuple[np.ndarray, int] | None = None,
+        grain_values: dict[tuple[str, str], np.ndarray] | None = None,
+        grain_capacity: int = 0,
     ) -> np.ndarray:
         count = self.active_frames(frames)
         output = np.zeros((frames, len(self.definition.routes[0])))
@@ -1013,6 +1025,18 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                         waveform, self.oscillator, frequencies, rate, self.backend
                     )
                     audio = samples[:, None]
+            elif isinstance(generator, GranularSource):
+                if self.grain_voice is None or grain_recording is None:
+                    raise EngineError("Missing granular voice or recording")
+                audio = self.grain_voice.render(
+                    generator,
+                    grain_recording,
+                    rate,
+                    pitch_ratios[:count],
+                    grain_values or {},
+                    grain_capacity,
+                    self.backend,
+                )[:, None]
             elif isinstance(generator, PartialsSource):
                 audio = self._partials(generator, pitch_ratios[:count], residual)
             elif isinstance(generator, NoiseSource):
