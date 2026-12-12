@@ -44,6 +44,20 @@ can cut its matching backing band by up to 6 dB. Mix the lead back in once.
 
 ```
 
+## Tame a moving whistle
+
+Use a single pitched source audible in the stereo average. Choose harmonic
+numbers starting at 1 for the fundamental. The tracker covers 55 to 1800 Hz.
+At the lower limit or when pitch is uncertain, the cuts release.
+
+```pycon
+>>> from enge.effect_recipes import pitch_following_resonance
+>>> eq = effects.prepare(pitch_following_resonance([1, 2]), 48000)
+>>> stereo = np.repeat(lead, 2, axis=1)
+>>> softer = effects.process_audio(eq, {"main": stereo}, backend="native")
+
+```
+
 ## Keep the tail
 
 `process_audio` returns the input length. For echoes and reverb, use one

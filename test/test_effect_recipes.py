@@ -8,6 +8,34 @@ from ufor import audio_effects
 from enge import effect_recipes, effects
 
 
+def test_whistle_and_overtone_follow_pitch_then_release_on_noise(
+    tmp_path: Path,
+) -> None:
+    graph = effect_recipes.pitch_following_resonance()
+    prepared = effects.prepare(
+        audio_effects.EffectGraph.model_validate_json(graph.model_dump_json()), 48000
+    )
+    time = np.arange(48000) / 48000
+    phase = 2 * np.pi * time * np.where(time < 0.3, 400, 600)
+    tone = 0.4 * np.sin(phase) + 0.2 * np.sin(2 * phase) + 0.05 * np.sin(4 * phase)
+    signal = tone[:, None] * [1, 0.5]
+    signal[28800:] = np.random.default_rng(42).uniform(-0.4, 0.4, (19200, 2))
+    inputs = {"main": signal}
+    live, replayed, _ = callback_audio(prepared, inputs, [], split=14513)
+    np.testing.assert_array_equal(live, replayed)
+    for stop, hz in ((14400, 400), (28800, 600)):
+        window = live[stop - 4800 : stop, 0]
+        bins = np.array([1, 2, 4]) * (hz // 10)
+        levels = np.abs(np.fft.rfft(window))[bins] / 2400
+        cuts = 20 * np.log10(levels / [0.4, 0.2, 0.05])
+        np.testing.assert_allclose(cuts, [-9, -9, 0], atol=0.5)
+    np.testing.assert_allclose(live[-4800:], signal[-4800:], atol=1e-7)
+    offline = effects.process_audio(
+        prepared, inputs, backend="native", block_frames=509
+    )
+    check_audio(tmp_path / "whistle.wav", live, offline)
+
+
 def test_lead_ducks_only_the_matching_backing_band(tmp_path: Path) -> None:
     graph = effect_recipes.frequency_selective_ducking(
         [500, 4000], q=4, threshold_db=-24, maximum_cut_db=6, release_seconds=0.02

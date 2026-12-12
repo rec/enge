@@ -7,6 +7,118 @@ from ufor.control import Scope
 from ufor.samples import processing
 
 
+def pitch_following_resonance(
+    harmonics: Sequence[int] = (1, 2),
+    *,
+    q: float = 10,
+    threshold_db: float = -30,
+    maximum_cut_db: float = 9,
+    minimum_confidence: float = 0.85,
+    maximum_block_frames: int = 1024,
+) -> audio_effects.EffectGraph:
+    """Reduce loud harmonics of a single pitched source in the stereo average.
+
+    The tracker reports zero for uncertain pitch and at its lower limit.
+    Return to unity ratio there so existing cuts decay with the EQ release.
+    """
+    if not harmonics or any(type(h) is not int or h < 1 for h in harmonics):
+        raise ValueError("Select one or more positive integer harmonics")
+    if len(set(harmonics)) != len(harmonics):
+        raise ValueError("Select each harmonic only once")
+    main = audio_effects.GraphInput(
+        name="main", channels=["left", "right"], source=audio_effects.MainStream()
+    )
+    tracker = audio_effects.PitchTracker(
+        name="tracker", minimum_confidence=minimum_confidence
+    )
+    span = tracker.maximum_hz - tracker.minimum_hz
+    processors: list[audio_effects.Processor] = [
+        audio_effects.ChannelMatrix(
+            name="mid",
+            input_channels=main.channels,
+            output_channels=["mono"],
+            coefficients=[[0.5, 0.5]],
+        ),
+        tracker,
+    ]
+    source: audio_effects.InputSource | audio_effects.ProcessorSource = (
+        audio_effects.InputSource(input=main.name)
+    )
+    connections = [
+        audio_effects.Connection(processor="mid", port="input", source=source),
+        audio_effects.Connection(
+            processor=tracker.name,
+            port="input",
+            source=audio_effects.ProcessorSource(processor="mid"),
+        ),
+    ]
+    parameters = []
+    routes = []
+    for harmonic in harmonics:
+        name = f"harmonic{harmonic}"
+        low = harmonic * tracker.minimum_hz
+        processors.append(
+            audio_effects.DynamicEQ(
+                name=name,
+                center_hz=low,
+                q=q,
+                threshold_db=threshold_db,
+                maximum_cut_db=maximum_cut_db,
+                attack_seconds=0.002,
+                release_seconds=0.015,
+            )
+        )
+        connections.append(
+            audio_effects.Connection(processor=name, port="input", source=source)
+        )
+        source = audio_effects.ProcessorSource(processor=name)
+        for control, unit, base, limit in (
+            ("center_hz", modulation.Unit.hz, low, harmonic * tracker.maximum_hz),
+            ("ratio", modulation.Unit.ratio, 1, 4),
+        ):
+            target = modulation.Target(name=name, parameter=control)
+            parameters.append(
+                modulation.Parameter(
+                    target=target,
+                    scope=Scope.voice,
+                    unit=unit,
+                    minimum=base,
+                    maximum=limit,
+                    default=base,
+                )
+            )
+            points = [modulation.Point(input=0, amount=0)]
+            if control == "ratio":
+                points.append(modulation.Point(input=1 / span, amount=limit - base))
+            points.append(modulation.Point(input=1, amount=limit - base))
+            routes.append(
+                modulation.Route(
+                    name=f"{name}-{control}",
+                    source="pitch",
+                    target=target,
+                    operation=modulation.Operation.add,
+                    unit=unit,
+                    points=points,
+                )
+            )
+    return audio_effects.EffectGraph(
+        scope=audio_effects.AttachmentScope.master,
+        inputs=[main],
+        processors=processors,
+        connections=connections,
+        output=source,
+        bindings=[processing.FollowerBinding(name="pitch", processor=tracker.name)],
+        modulation=modulation.Modulation(
+            sources=[
+                modulation.Source(name="pitch", scope="voice", minimum=0, maximum=1)
+            ],
+            parameters=parameters,
+            routes=routes,
+        ),
+        maximum_block_frames=maximum_block_frames,
+    )
+
+
 def frequency_selective_ducking(
     centers_hz: Sequence[float] = (500, 1500, 4000),
     *,

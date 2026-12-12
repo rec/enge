@@ -95,7 +95,6 @@ restore halfway through a gesture.
 
 | Effect | How it would work | What to listen for |
 | --- | --- | --- |
-| Pitch-following resonance control | Feed the pitch tracker into narrow dynamic EQ bands at selected harmonics. Fade correction out on uncertain estimates. | A moving whistle subsides without dulling unpitched attacks. |
 | Hybrid room | Use a measured response for early reflections and a tunable reverb for late decay. Match energy around the crossover in time. | The room keeps its apparent size as the tail grows longer. |
 | Rhythmic spectral capture | Capture a spectrum on selected onsets, transpose held bands to a chord and send alternating bands to tempo delays. | A drum loop generates a pitched accompaniment that changes on cue. |
 
