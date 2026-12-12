@@ -98,13 +98,6 @@ between the original, the repaired copy and the difference at the same
 playback position. If the difference contains snare hits, consonants
 or the ends of notes, the repair is taking too much away.
 
-### Further repairs
-
-- **Tape speed and azimuth.** Estimate wow and flutter from a pilot tone or
-  stable reference. Show the speed curve before resampling. Separately
-  estimate interchannel delay on shared material and audition mono
-  compatibility before applying a tape-head alignment correction.
-
 ### Verify and document each repair
 
 Keep the original untouched. Export the repaired copy with the processing

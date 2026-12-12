@@ -13,13 +13,15 @@ class Alignment(BaseModel, frozen=True):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
-    def align(self, samples: np.ndarray) -> np.ndarray:
-        """Return a level- and polarity-matched mono copy with zero-padded ends."""
+    def align(self, samples: np.ndarray, *, timing_only: bool = False) -> np.ndarray:
+        """Align a mono copy. Use timing_only to retain stereo level and polarity."""
         if samples.ndim != 1 or not np.isfinite(samples).all():
             raise ValueError("Expected finite mono samples")
         offset = round(self.delay_frames)
         fraction = self.delay_frames - offset
         scale = -self.gain if self.inverted else self.gain
+        if timing_only:
+            scale = 1.0
         result = np.zeros(len(samples))
         if abs(offset) >= len(samples):
             return result

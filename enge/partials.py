@@ -49,6 +49,16 @@ class Partial(BaseModel, frozen=True):
         return envelope * np.cos(offset + angle * ratio * pitch)
 
 
+def measure_carrier(
+    frames: np.ndarray, window: np.ndarray, starts: np.ndarray, omega: float
+) -> np.ndarray:
+    """Measure complex amplitude relative to a carrier in radians per frame."""
+    kernel = window * np.exp(-1j * omega * np.arange(len(window))) * (2 / window.sum())
+    return (frames @ kernel.real + 1j * (frames @ kernel.imag)) * np.exp(
+        -1j * omega * starts
+    )
+
+
 def analyze(
     note: np.ndarray, maximum_partials: int = 16
 ) -> tuple[list[Partial], np.ndarray]:
@@ -89,10 +99,7 @@ def analyze(
         # Remove the carrier before unwrapping so the phase increments
         # describe local detuning even when many cycles fit in a hop.
         omega = 2 * np.pi * hz / 48000
-        kernel = window * np.exp(-1j * omega * np.arange(size)) * (2 / window.sum())
-        values = (frames @ kernel.real + 1j * (frames @ kernel.imag)) * np.exp(
-            -1j * omega * starts
-        )
+        values = measure_carrier(frames, window, starts, omega)
         magnitudes = np.abs(values)
         phases = np.unwrap(np.angle(values))
         active = magnitudes > 0.1 * magnitudes.max()
