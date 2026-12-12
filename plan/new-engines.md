@@ -5,36 +5,63 @@ Hit a saucepan, measure its resonances and play a chord. Dampen one note
 while the others ring. Then use the same instrument with a short burst of
 noise for a softer attack or a continuous scrape for a sustained sound.
 
-Build the nine proposals below in order. Take each one through live playing
-and offline rendering before moving on. The three small modular additions
-in steps 5 to 7 can also proceed independently once their inputs are available.
+## What to build first
+
+Start with two playable scores using existing facilities. Then tackle
+one new physical model and one additive instrument. The section numbers
+below are for reference. Each row has its own first deliverable.
+
+| First playable example | What follows |
+| --- | --- |
+| A measured modal instrument (1) | Modular excitation and strike position |
+| A four-way mix of sines (6) | Wavetable and granular sources in modular patches |
+| One plucked string (2) | Bowing, wind instruments and a shared body |
+| Three organ drawbars (3) | Larger partial banks, profile morphing and formants (4) |
+| A movable phase breakpoint (5) | Resonant sweeps |
+| A triangle with moving breakpoints (7) | Pitched and freely drifting textures |
+| A frozen vowel (8) | Moving spectra and morphing |
+| A vibrating ring (9) | Custom scan paths |
+
+Take each example through live and offline playback before extending it.
+The wind instruments can proceed independently of additive synthesis.
+Measure the cost of the spectral and scanned models separately before
+promising live polyphony.
 
 ## 1. Modal synthesis
 
-Each resonance, or mode, has a frequency, a gain and a decay time. Start
-with a hand-written bank and a single impulse on note-on. Give the bank a
-reference pitch so the player can choose which key reproduces the original
-sound. Transpose all the modes together, preserving their frequency ratios.
-Reuse the [modal bank](../enge/modal.py) that already rings after its input
-ends. Keep a separate set of ringing modes for each note.
+Each resonance, or mode, has a frequency, a gain and a decay time.
+The [modal tests](../test/test_modal.py) already play a noise chord with
+key tracking and independent damping, and vary pressure after a sample
+ends. Use those scores as the starting point.
 
-Next, let the musician use the modes returned by `fit_modes` directly.
-Show the measured values for editing and report an empty fit if the recording
-has no usable resonances. Save the modes with the instrument so playback
-doesn't need the recording. Keep analysis out of the audio callback.
+1. Give [`fit_modes`](../enge/modal.py) a mono strike starting at the
+   attack with at least 150 ms of audio. Let the musician inspect and
+   edit the returned modes. If the fit returns no modes, explain why
+   the recording can't supply a bank and leave the score untouched.
+2. Save the modes in the noise voice's `processing.modal_bank`.
+   Excite it with a short noise burst. Map key number to
+   `transpose_cents` at 100 cents per key, with zero at the musician's
+   chosen reference key. Route per-note pressure to damping. Play the
+   saved score without loading the original recording.
+3. Use a known strike with modes at 220 and 610 Hz for the regression.
+   At zero damping and one octave above the reference key, check for
+   440 and 1,220 Hz and the original decay times. Compare against a
+   hand-written bank to distinguish analysis error from playback error.
+   Add a per-note bend route to the same transposition target. Bend one
+   ringing note without retriggering it or changing another note's pitch.
 
-Add a choice of excitations. Try a noise burst, a sample, an oscillator
-and sustained friction. Let a modular signal drive the bank too. Vary strike
-position by interpolating between sets of mode gains supplied by the author.
+Compare a one-sample impulse and a longer sample through the sampler.
+Then expose the bank to a modular signal for oscillator excitation and
+sustained friction. The voice envelope follows the patch. Give the
+example enough release to hear the decay and check that ending the
+envelope silences the voice. Keep the existing bank's rule that a mode
+reaching Nyquist loses its stored energy. Bend back down with silent
+input and check that the mode stays silent.
+
+Vary strike position by interpolating between sets of authored mode gains.
 A single recording tells us how the object sounded at one position.
 Use frequency scaling for apparent size and frequency-dependent damping
 for changes of material. Supply examples for a bell, a marimba and a drum.
-
-**First playable result.** Fit a strike with modes at 220 and 610 Hz.
-Play it an octave up and check for 440 and 1,220 Hz with the original decay
-times. Bend one note of a chord during the decay. Check that the attack
-doesn't repeat and the other notes stay in tune. Cover silence and modes
-that cross Nyquist. Extend the [modal tests](../test/test_modal.py).
 
 ## 2. Digital waveguides
 
@@ -47,6 +74,10 @@ their assumptions again as the filters and reflection points change.
 Prepare enough delay memory for the lowest supported pitch. Account for
 filter delay when tuning the loop. Test a slow bend, a sudden pitch change
 and a long decay at both ends of the range before adding a sustained driver.
+With stiffness off, measure the fundamental at 110, 220 and 440 Hz and
+after a bend from 220 to 440 Hz. Report the worst settled pitch error in
+cents across the supported range. With the driver off, check that a
+shorter decay setting reduces the time for the fundamental to fall by 60 dB.
 
 | Stage | What the player controls | What to listen for and measure |
 | --- | --- | --- |
@@ -64,15 +95,22 @@ breath and pitch gesture as score events so the test needs no controller.
 
 For coupling, first feed a shared modal soundboard and compare the result
 with the existing [sympathetic strings](../enge/sympathetic_strings.py)
-return. Then feed the body's motion back into the strings. Compute all
+return. A shared effect can demonstrate the soundboard alone. For two-way
+coupling, the strings need the returning signal while they render. Decide
+how to schedule that exchange before changing the voice renderer. With
+coupling at zero, reproduce the isolated strings. With it enabled, measure
+energy in the undriven string before mixing. Compute all
 contributions from the same previous state so reversing voice order leaves
 the result unchanged. Keep the body alive across individual note releases
 and include it in the instrument checkpoint.
 
 ## 3. Additive synthesis
 
-Build a note from individually tunable sine waves. Start with organ
-drawbars, then allow stretched harmonics and arbitrary frequency ratios.
+Build a note from individually tunable sine waves. Start with three organ
+drawbars at one, two and four times the note frequency. Wire three sines
+in a modular patch as a reference. Measure the cost of the same patch
+with more partials before choosing a dedicated bank. Then allow stretched
+harmonics and arbitrary frequency ratios.
 Accept an authored list of partials and let the musician derive one from
 a frame of the existing [partial analysis](../enge/partials.py). Keep
 time-varying tracks and residual audio available through the sampler.
@@ -97,14 +135,19 @@ vowel settings with a continuous control. Mix in filtered noise for
 aspiration and allow the same formant shapes to colour another source.
 
 Play a rising scale on one vowel, then hold one pitch and move from
-“ah” through “ee” to “oo”. Check the harmonic spacing and spectral
-envelope separately. Try several independently detuned voices for a choir.
+“ah” through “ee” to “oo”. With aspiration off, compare the gain of
+each harmonic with the vowel curve sampled at that harmonic's frequency.
+The loudest harmonic can change even when the formant stays fixed.
+Try several independently detuned voices for a choir.
 
 ## 5. Phase distortion
 
 Add a [modular oscillator](../doc/modular.md) that reshapes the phase
 of each cycle before reading a sine. Start with a movable breakpoint in
-a piecewise linear phase curve. Add further curves and a synchronized
+a piecewise linear phase curve. On a cycle from 0 to 1, map the breakpoint
+to phase 0.5 and leave both endpoints fixed. Keep the breakpoint strictly
+inside the cycle. At 0.5 this gives the original sine. Blend the original
+and reshaped phases to control depth. Add further curves and a synchronized
 resonant sweep for basses and bright, percussive sounds.
 
 At zero depth the result should match the ordinary sine. Sweep the
@@ -119,13 +162,22 @@ vertical controls to crossfade along each axis. Start with a patch using
 the existing arithmetic modules. Keep all four sources running so a
 sound can disappear and return halfway through its envelope.
 
-Make the existing [wavetable](../enge/wavetable.py) and
+First use four sines at different frequencies. For each horizontal pair,
+use `affine` to make gains of `1 - x` and `x`, then `product` and `sum`
+to mix them. Repeat vertically with `y`. Sweep both controls from 0 to 1.
+Check the gain of each tone at the corners, edges and centre. Return to
+a corner and compare its phase with a continuously running reference.
+At the centre each source should contribute one quarter of its signal.
+Four identical inputs should stay unchanged throughout the sweep.
+
+Adding sample-based corners is a separate step. Make the existing
+[wavetable](../enge/wavetable.py) and
 [granular](../enge/granular.py) sources available in modular patches.
 Reuse their prepared tables, sample assets and playback state handling.
-Try a sine, a scanned wavetable, a frozen grain cloud and noise. Record a
+Try a sine, a scanned wavetable, a frozen grain cloud and noise. Trace a
 two-dimensional path with two envelopes or drive it with a joystick.
-Check each corner in isolation. At the centre each source should contribute
-one quarter of its signal, and four identical inputs should stay unchanged.
+Check that notes share the prepared audio while each keeps its own
+wavetable phase, grain positions and noise sequence.
 
 ## 7. Stochastic synthesis
 
@@ -136,10 +188,12 @@ limits and drift rates. Keep intervals positive and bound the work needed
 to advance a sample. Offer a pitched mode that rescales the intervals to
 one note period and a free mode that lets the period wander.
 
-Begin with a repeating triangle, gradually disturb its shape and let the
-pitch wander into noise. With movement disabled the original cycle should
-repeat exactly from a fresh start. Restore midway between breakpoints and
-check the next several cycles, including random draws at the limits.
+Begin with a repeating triangle at 240 Hz. With movement disabled at
+48 kHz, compare successive 200-sample cycles. Turn on drift and check
+that pitched mode still completes a cycle every 200 samples while its
+shape changes. Let the period wander in free mode. Restore midway between
+breakpoints and check the next several cycles, including random draws at
+the limits. Adding another note must leave the first note's sequence intact.
 
 ## 8. Spectral synthesis
 
@@ -147,12 +201,16 @@ Make a playable instrument from a frozen spectrum, then from a sequence
 of spectra. Reuse the windowing and reconstruction work in
 [spectral freeze](../enge/spectral_freeze.py) and
 [spectral morph](../enge/spectral_morph.py). Prepare the frames from
-decoded audio once. Give each note its own playback position and phase.
+decoded audio once. Keep adjacent analysis frames so a frozen note can
+use their phase differences to estimate frequency. Give each note its
+own playback position, phase and overlap buffer.
 
 Hold a vowel, move through the recording independently of pitch and
 morph into a bowed string. Control the spectral envelope, the mapping
 of frequencies and how phase advances between frames. Start with a
-steady sine and verify its frequency and level across frame boundaries.
+steady sine halfway between two analysis bins. Freeze it and compare
+its pitch and level with the input. Transpose it an octave while holding
+the frame fixed, then move through the recording at the original pitch.
 Check silence, morph endpoints and the final overlapping frames after
 release. Measure and report the delay from note-on to audible output.
 
@@ -167,8 +225,10 @@ the musician to draw a different path through the masses.
 Strike the ring once and vary mass, tension and damping while holding
 a chord. A stationary shape should sound like a fixed wavetable. Doubling
 the scan rate should raise the note an octave without speeding up the
-motion. Check that the unforced, damped model settles and reject unstable
-parameter combinations during preparation.
+motion. Check that the unforced, damped model settles. Establish stable
+limits for the chosen time step across the full modulation range. Reject
+invalid fixed settings during preparation and exercise the extremes of
+live modulation while the ring is moving.
 
 ## Delivering each instrument
 
@@ -179,23 +239,29 @@ Expose reusable sources and processors as modules. Reserve a dedicated
 voice definition for instruments that need their own preparation or
 playing rules. Keep existing scores and their sound unchanged.
 
-1. Agree on units, ranges, defaults, modulation and failure behaviour in
+1. For new declarations, agree on units, ranges, defaults and errors in
    uFor. Include a small score and shared preparation fixtures. Use
    enveLFO for envelopes and periodic controls. Leave decoding, transport
    and device input to the host.
 2. Render the example with the NumPy reference. Share the Rust rendering
    code between offline and [live playback](../doc/live.md). Prepare
    buffers and tables before playback. Measure callback time and include
-   the new paths in the allocation audit.
+   the new paths in the allocation audit. Record sample rate, block size,
+   voice count and machine alongside the worst observed callback time.
+   Compare it with the block duration. If playback misses the deadline,
+   report the offline result separately and keep the live milestone open.
 3. Exercise repeated notes, sustain, release, stealing and stop. Specify
    when excitation ends, how long the sound can ring and who owns any
    shared tail. Check that a bad control on one note leaves the rest of
-   the chord intact.
+   the chord intact for modular voices. Test shared bodies separately.
 4. Save WAV regressions of at least one second at 48,000 samples per
    second. Compare the three rendering paths across irregular block
    sizes. Restore a checkpoint during a gesture and during a decay on
    the same backend. Compare the remaining audio with uninterrupted
    playback, including random state, delay lines and pending frames.
+   Set tolerances for pitch, level, decay and backend differences before
+   accepting the recordings. Use the musical checks above to catch errors
+   that all three paths could share.
 5. Publish the playable score with a short listening guide. Give the
    reader one control to move, what to listen for and the measured limits
    on pitch, polyphony and latency for the tested configuration.
