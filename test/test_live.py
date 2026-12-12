@@ -36,6 +36,8 @@ def test_action_queue_preserves_complete_batches_and_entry_boundary() -> None:
 
 def native_oscillator_runtime(
     generators: _native.GeneratorBank | None = None,
+    *,
+    filter_after_amplitude: bool = False,
 ) -> _native.SynthRuntime:
     if generators is None:
         generators = _native.GeneratorBank(48000, 1, 2, np.empty((0, 4)), [], [], [])
@@ -56,6 +58,7 @@ def native_oscillator_runtime(
         np.empty((0, 7), dtype=np.float64),
         [1, 0, 1e300, 0, -120000, 120000],
         1,
+        filter_after_amplitude=filter_after_amplitude,
     )
 
 
@@ -257,7 +260,36 @@ def test_native_live_runtime_owns_effect_graph_and_parameter_ramps(
     check_audio(tmp_path / "native-live-effects.wav", actual, expected)
 
 
-@pytest.mark.parametrize("failure", ["block", "capacity", "generator"])
+def test_native_restore_requires_same_filter_order() -> None:
+    before = native_oscillator_runtime()
+    after = native_oscillator_runtime(filter_after_amplitude=True)
+    with pytest.raises(ValueError, match="different synth runtime"):
+        after.restore(before.snapshot())
+
+
+@pytest.mark.parametrize("capacity,batches", [(64, 2), (128, 1)])
+def test_rejected_block_publishes_no_partial_actions(
+    capacity: int, batches: int
+) -> None:
+    runtime = _native.LiveRuntime(
+        [native_oscillator_runtime(), native_oscillator_runtime()],
+        64,
+        capacity,
+        batches,
+    )
+    rows = np.zeros((65, 6))
+    with pytest.raises(ValueError, match="capacity|queue is full"):
+        runtime.submit_block({0: rows[:1], 1: rows}, None)
+    runtime.snapshot()
+    with pytest.raises(ValueError, match="capacity|queue is full"):
+        runtime.submit(0, rows)
+    runtime.snapshot()
+    runtime.submit(0, rows[:1])
+    with pytest.raises(ValueError, match="capacity|queue is full"):
+        runtime.submit(0, rows[:64])
+
+
+@pytest.mark.parametrize("failure", ["block", "generator"])
 def test_native_live_runtime_latches_failure_and_zeros_later_blocks(
     failure: str,
 ) -> None:
@@ -272,15 +304,12 @@ def test_native_live_runtime_latches_failure_and_zeros_later_blocks(
     )
     runtime = _native.LiveRuntime([native_oscillator_runtime(generators)], 64, 64, 2)
     actions = np.array([[64, 0, 0, 220, 0.2, 0]], dtype=np.float64)
-    if failure == "capacity":
-        actions = np.repeat(actions, 65, axis=0)
-    elif failure == "generator":
+    if failure == "generator":
         actions = np.array([[0, 8, 0, 1, 1e300, 0]], dtype=np.float64)
     runtime.submit(0, actions)
     output = np.ones((64, 2))
     message = {
         "block": "runtime block",
-        "capacity": "Live source actions exceed callback capacity",
         "generator": "Native EnveLFO: rational time exceeds the signed 64-bit range",
     }[failure]
     with np.testing.assert_raises_regex(ValueError, message):
@@ -390,8 +419,10 @@ def test_live_restore_recovers_partial_render_and_discards_abandoned_actions(
     assert runtime.failed()
     assert not np.any(output)
 
-    runtime.submit(0, np.array([[0, 3, 0, 220, 0.2, 0]], dtype=float))
-    runtime.submit_effects(np.array([[0, 0, 0, 0, -60, 0]], dtype=float))
+    with pytest.raises(ValueError, match="Restore failed"):
+        runtime.submit(0, np.array([[0, 3, 0, 220, 0.2, 0]], dtype=float))
+    with pytest.raises(ValueError, match="Restore failed"):
+        runtime.submit_effects(np.array([[0, 0, 0, 0, -60, 0]], dtype=float))
     output.fill(1)
     runtime.process_into(output)
     assert not np.any(output)
@@ -843,6 +874,62 @@ def test_native_sample_generators_follow_audible_start_and_snapshot(
     incompatible, _ = make_runtime(make_generators(124))
     with pytest.raises(ValueError, match="different live sample source"):
         incompatible.restore(sounding)
+
+
+def test_live_sources_are_exclusive_and_rejected_blocks_are_retryable() -> None:
+    definition = synth.prepare(synth_score())
+    source = synth.PersistentSynth(definition)
+    with pytest.raises(synth.EngineError, match="distinct"):
+        live.LiveEngine({"a": source, "b": source})
+    engine = live.LiveEngine({"a": source})
+    with pytest.raises(synth.EngineError, match="fresh"):
+        live.NativeLiveEngine({"a": source}, 64)
+    end = audio_effects.InputEndAction(tick=0, ordinal=0, input="main")
+    with pytest.raises(synth.EngineError, match="no effect chain"):
+        engine.advance({"a": []}, [end], 0, 64)
+    assert engine.frame == source.frame == 0
+    engine.advance({"a": []}, [], 0, 64)
+
+
+def test_native_rejected_late_source_leaves_first_source_retryable() -> None:
+    score = synth_score()
+    definition = synth.prepare(score)
+    first = synth.PersistentSynth(definition)
+    engine = live.NativeLiveEngine(
+        {"a": first, "b": synth.PersistentSynth(definition)}, 64
+    )
+    actions = prepare_trace(
+        score.body, [noise_trigger().model_copy(update={"pitch_hz": 220})], seed=0
+    ).actions
+    invalid = [a.model_copy(update={"tick": 64}) for a in actions]
+    output = np.empty((64, 2))
+    with pytest.raises(synth.EngineError, match="interval"):
+        engine.advance_into({"a": actions, "b": invalid}, [], 0, 64, output)
+    assert engine.snapshot().frame == 0
+    assert not first.voices
+    engine.advance_into({"a": actions, "b": []}, [], 0, 64, output)
+    assert engine.frame == first.frame == 64
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_rejected_composite_restore_keeps_both_sources_at_current_frame(
+    native: bool,
+) -> None:
+    definition = synth.prepare(synth_score())
+    sources = {n: synth.PersistentSynth(definition) for n in ("a", "b")}
+    engine = live.NativeLiveEngine(sources, 64) if native else live.LiveEngine(sources)
+    original = engine.snapshot()
+    empty = {"a": [], "b": []}
+    engine.advance_into(empty, [], 0, 64, np.empty((64, 2)))
+    original.source_states["b"] = synth.PersistentSynth(
+        definition, action_capacity=1
+    ).snapshot()
+    with pytest.raises(synth.EngineError, match="action capacity"):
+        engine.restore(original)
+    assert engine.frame == sources["a"].frame == sources["b"].frame == 64
+    with pytest.raises(synth.EngineError, match="frame"):
+        engine.restore(original.model_copy(update={"frame": 32}))
+    engine.advance_into(empty, [], 64, 128, np.empty((64, 2)))
 
 
 def test_live_engine_mixes_heterogeneous_sources_and_restores(tmp_path: Path) -> None:

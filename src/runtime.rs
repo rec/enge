@@ -209,6 +209,7 @@ struct GraphOperator {
 #[pyclass(frozen)]
 #[derive(Clone)]
 pub struct SynthRuntimeSnapshot {
+    filter_after_amplitude: bool,
     patch_host: Option<PatchHost>,
     patch_states: Vec<Option<PatchState>>,
     pending_releases: Vec<Vec<Option<Time>>>,
@@ -748,6 +749,7 @@ impl SynthRuntime {
 
     pub(crate) fn snapshot(&self) -> SynthRuntimeSnapshot {
         SynthRuntimeSnapshot {
+            filter_after_amplitude: self.filter_after_amplitude,
             patch_host: self.generators.patch_host.clone(),
             patch_states: self.generators.patch_states.clone(),
             pending_releases: self.generators.pending_releases.clone(),
@@ -903,6 +905,7 @@ impl SynthRuntime {
 
     pub(crate) fn validate_snapshot(&self, snapshot: &SynthRuntimeSnapshot) -> PyResult<()> {
         if self.rate != snapshot.rate
+            || self.filter_after_amplitude != snapshot.filter_after_amplitude
             || self.waveform != snapshot.waveform
             || self.source_kind != snapshot.source_kind
             || self.noise_kind != snapshot.noise_kind

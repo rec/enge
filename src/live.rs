@@ -288,6 +288,7 @@ pub struct LiveRuntimeSnapshot {
     sources: Vec<SourceSnapshot>,
     effects: Option<EffectSnapshot>,
     sampler_buses: Vec<(SamplerBusDefinition, EffectSnapshot)>,
+    #[pyo3(get)]
     frame: usize,
     failed: bool,
 }
@@ -537,7 +538,16 @@ impl LiveRuntime {
         let Some(effects) = &mut self.effects else {
             return Err(PyValueError::new_err("Live runtime has no effect graph"));
         };
-        push_batch(&mut effects.producer, actions, "effect")
+        validate_submission(
+            &effects.producer,
+            &actions,
+            effects.action_count,
+            self.action_capacity,
+            self.failed,
+            "effect",
+        )?;
+        effects.action_count += publish(&mut effects.producer, &actions);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -693,7 +703,46 @@ impl LiveRuntime {
         let Some(source) = self.sources.get_mut(source) else {
             return Err(PyValueError::new_err("Unknown live runtime source"));
         };
-        push_batch(&mut source.producer, actions, "source")
+        validate_submission(
+            &source.producer,
+            &actions,
+            source.action_count,
+            self.action_capacity,
+            self.failed,
+            "source",
+        )?;
+        source.action_count += publish(&mut source.producer, &actions);
+        Ok(())
+    }
+
+    fn submit_block(
+        &mut self,
+        sources: std::collections::BTreeMap<usize, PyReadonlyArray2<'_, f64>>,
+        effects: Option<PyReadonlyArray2<'_, f64>>,
+    ) -> PyResult<()> {
+        for (&index, rows) in &sources {
+            let source = self
+                .sources
+                .get(index)
+                .ok_or_else(|| PyValueError::new_err("Unknown live runtime source"))?;
+            validate_submission(
+                &source.producer,
+                rows,
+                source.action_count,
+                self.action_capacity,
+                self.failed,
+                "source",
+            )?;
+        }
+        if let Some(rows) = effects {
+            self.submit_effects(rows)?;
+        }
+        // The single owner holds exclusive access through validation and publication.
+        for (index, rows) in sources {
+            let source = &mut self.sources[index];
+            source.action_count += publish(&mut source.producer, &rows);
+        }
+        Ok(())
     }
 
     fn active_slots(&self, source: usize) -> PyResult<Vec<bool>> {
@@ -1474,19 +1523,42 @@ impl LiveRuntime {
     }
 }
 
-fn push_batch(
-    producer: &mut Producer<ActionBatch>,
-    actions: PyReadonlyArray2<'_, f64>,
+fn validate_submission(
+    producer: &Producer<ActionBatch>,
+    actions: &PyReadonlyArray2<'_, f64>,
+    queued: usize,
+    capacity: usize,
+    failed: bool,
     subject: &str,
 ) -> PyResult<()> {
+    if failed {
+        return Err(PyValueError::new_err(
+            "Restore failed live runtime before submission",
+        ));
+    }
     if actions.shape()[1] != 6
         || actions.shape()[0] == 0
+        || actions.strides()[1] != size_of::<f64>() as isize
         || actions.as_array().iter().any(|v| !v.is_finite())
     {
         return Err(PyValueError::new_err(format!(
             "Invalid live {subject} action batch"
         )));
     }
+    if actions.shape()[0] > capacity - queued {
+        return Err(PyValueError::new_err(format!(
+            "Live {subject} actions exceed callback capacity"
+        )));
+    }
+    if actions.shape()[0].div_ceil(BATCH_ACTIONS) > producer.slots() {
+        return Err(PyValueError::new_err(format!(
+            "Live {subject} action queue is full"
+        )));
+    }
+    Ok(())
+}
+
+fn publish(producer: &mut Producer<ActionBatch>, actions: &PyReadonlyArray2<'_, f64>) -> usize {
     let values = actions.as_array();
     for start in (0..actions.shape()[0]).step_by(BATCH_ACTIONS) {
         let end = (start + BATCH_ACTIONS).min(actions.shape()[0]);
@@ -1499,14 +1571,12 @@ fn push_batch(
                 values
                     .row(index)
                     .as_slice()
-                    .ok_or_else(|| PyValueError::new_err("Action rows must be contiguous"))?,
+                    .expect("validated contiguous action row"),
             );
         }
-        producer
-            .push(batch)
-            .map_err(|_| PyValueError::new_err(format!("Live {subject} action queue is full")))?;
+        assert!(producer.push(batch).is_ok(), "reserved action queue slot");
     }
-    Ok(())
+    actions.shape()[0]
 }
 
 fn drain_batches(

@@ -1,9 +1,18 @@
 # Enge issues
 
-Source audit of `379e166` on `origin/main`. The findings below describe the
-code at that revision. Failure scenarios specify checks to add with the fixes.
-They were traced in source and were not executed as part of this documentation
-change.
+Source audit of `379e166` on `origin/main`. The numbered findings describe
+that revision. Follow-up verification is recorded below.
+
+## Resolution log
+
+- 1, 2, 4, 5 and 7. Live submissions now validate every queue before publication,
+  stage address changes, and reject reused or advanced sources. Host preflight
+  covers effect availability, block size and event windows. Composite restore
+  checks component frames and rolls back earlier sources on rejection. Rust
+  snapshots bind filter order. Regression checks are in
+  [test_live.py](../test/test_live.py).
+- 3. Live owners require checkpoint recovery after a processing failure.
+  The offline effects case remains open.
 
 ## Fix first
 

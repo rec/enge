@@ -2327,6 +2327,8 @@ class OfflineSynth:
 class PersistentSynth:
     """Native oscillator synth for one static uFor voice template."""
 
+    live_owned: bool = False
+
     def __init__(
         self,
         definition: PreparedSynth,

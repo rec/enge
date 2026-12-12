@@ -2025,6 +2025,7 @@ class PersistentSampler(OfflineSampler):
         self._native_loop_values: dict[str, dict[str, float]] = {}
         self._pending_native_loop_values: dict[str, dict[str, float]] = {}
         self._native_bus_owner = False
+        self.live_owned = False
 
     def advance(
         self,
@@ -3195,19 +3196,26 @@ class PersistentSampler(OfflineSampler):
             if controls.key_pressure_controls or controls.per_key_pressure_controls:
                 rows.sort(key=lambda row: row[0])
 
-    def finish_native_live_block(self, end: int, runtime: object) -> None:
+    def finish_native_live_block(
+        self, end: int, runtime: object, staged: "PersistentSampler | None" = None
+    ) -> None:
         if not isinstance(runtime, _native.LiveRuntime):
             raise synth.EngineError("Invalid native live runtime")
         active = {
             source: runtime.active_slots(source)
             for source in self.native_sources.values()
         }
+        if staged is None:
+            staged = self
         self.native_voices = {
             name: voice
-            for name, voice in self.native_voices.items()
+            for name, voice in staged.native_voices.items()
             if active[voice.source][voice.slot]
         }
-        self._native_loop_values = self._pending_native_loop_values
+        self.native_contexts = staged.native_contexts
+        self._key_pressures = staged._key_pressures
+        self._callback_voice_slots = staged._callback_voice_slots
+        self._native_loop_values = staged._pending_native_loop_values
         self._pending_native_loop_values = {}
         self.frame = end
 

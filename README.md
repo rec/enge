@@ -419,6 +419,12 @@ mutating its inputs. It contains no Python callbacks or `unsafe` code. Copying
 inputs and allocating output still happen per call, so this is not an
 allocation-free device callback API.
 
+Give each live engine fresh, distinct sources. Each source belongs to one
+engine for its lifetime. Submit one action list per source for each block.
+The native engine checks the complete submission against both queue slots
+and action capacity before publishing any rows. Correct rejected submissions
+and retry at the same frame.
+
 The native `LiveRuntime` silences output and latches failure when processing
 raises an error. A failed block may already have advanced some sources. Recovery
 requires `restore()` with a known-good snapshot or a fresh runtime; there is no
@@ -426,7 +432,8 @@ reset-only recovery. Restore validates every source and effect before changing
 state, rejects failed snapshots, and discards queued source/effect actions and
 partially consumed batches from the abandoned timeline. Rejected restoration
 leaves both state and queued actions untouched. Hosts must resubmit any events
-they want to apply after restoration.
+they want to apply after restoration. The Python owners reject further
+advances after a processing failure until you restore a good checkpoint.
 
 ## Development and release testing
 
