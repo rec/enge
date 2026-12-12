@@ -445,6 +445,10 @@ impl PreparedMidiBindings {
         control_value(self.0.channel_pressure(channel, value))
     }
 
+    fn program_change(&self, channel: u8, value: u8) -> PyResult<Option<(&str, &str, f64)>> {
+        control_value(self.0.program_change(channel, value))
+    }
+
     fn polyphonic_pressure(
         &self,
         channel: u8,

@@ -114,7 +114,7 @@ class MidiConverter:
         self._last = order
         if isinstance(message, messages.SystemReset):
             self._fail("MIDI System Reset invalidates performance state")
-        if isinstance(message, _CHANNEL_MESSAGES) and (
+        if isinstance(message, _PERFORMANCE_MESSAGES) and (
             message.version != 1
             or message.group is not None
             or isinstance(message, messages.ControlChange)
@@ -142,7 +142,10 @@ class MidiConverter:
             ]
         if isinstance(
             message,
-            messages.ControlChange | messages.PitchBend | messages.ChannelPressure,
+            messages.ControlChange
+            | messages.PitchBend
+            | messages.ChannelPressure
+            | messages.ProgramChange,
         ):
             if isinstance(message, messages.ControlChange):
                 mapped = self._bindings.control_change(
@@ -150,6 +153,9 @@ class MidiConverter:
                 )
             elif isinstance(message, messages.PitchBend):
                 mapped = self._bindings.pitch_bend(channel, message.value)
+            elif isinstance(message, messages.ProgramChange):
+                # Middy numbers programs 1–128. uFor uses the MIDI data byte.
+                mapped = self._bindings.program_change(channel, message.program - 1)
             else:
                 mapped = self._bindings.channel_pressure(channel, message.pressure)
             if mapped is None:
@@ -235,21 +241,17 @@ def converter_parts(converters: list[MidiConverter]) -> list[str]:
     return parts
 
 
-_IGNORED_CHANNEL_MESSAGES = (messages.ProgramChange,)
-
 _PERFORMANCE_MESSAGES = (
     messages.NoteOn,
     messages.NoteOff,
     messages.ControlChange,
     messages.PitchBend,
     messages.ChannelPressure,
+    messages.ProgramChange,
     messages.PolyPressure,
 )
 
-_CHANNEL_MESSAGES = (*_PERFORMANCE_MESSAGES, *_IGNORED_CHANNEL_MESSAGES)
-
 _IGNORED_MESSAGES = (
-    *_IGNORED_CHANNEL_MESSAGES,
     messages.SysEx,
     messages.QuarterFrame,
     messages.SongPosition,

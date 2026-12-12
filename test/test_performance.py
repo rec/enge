@@ -331,6 +331,38 @@ def test_polyphonic_pressure_routes_the_supplied_key_without_an_onset(
     ) == [events.KeyPressure(tick=0, ordinal=1, part="main", key=61, value=64 / 127)]
 
 
+def test_program_change_uses_only_bound_channels(
+    binding: performance_binding.PerformanceBindingScore,
+    instrument: SynthInstrumentScore,
+) -> None:
+    raw = binding.model_dump()
+    raw["body"]["midi"][0]["program_change"] = "expression"
+    converter = MidiConverter(
+        source="keys",
+        binding=performance_binding.PerformanceBindingScore.model_validate(raw),
+        instrument=instrument,
+    )
+    assert (
+        converter.feed(messages.ProgramChange(channel=16, program=1), tick=0, ordinal=0)
+        == []
+    )
+    for ordinal, program in enumerate([0, 1, 127], 1):
+        assert converter.feed(
+            messages.ProgramChange(channel=1, program=program + 1),
+            tick=1,
+            ordinal=ordinal,
+        ) == [
+            events.ControlChange(
+                tick=1,
+                ordinal=ordinal,
+                part="main",
+                scope="part",
+                control="expression",
+                value=program / 127,
+            )
+        ]
+
+
 def test_unmapped_messages_have_no_implicit_musical_effect(
     converter: MidiConverter, binding: performance_binding.PerformanceBindingScore
 ) -> None:
