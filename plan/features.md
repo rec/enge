@@ -108,15 +108,11 @@ or the ends of notes, the repair is taking too much away.
 
 ### Prioritize clicks, pops and surface noise on records
 
-1. **Reduce crackle.** Look for clusters of small impulses against the local
-   background. Give crackle its own sensitivity so a quiet passage can be
-   cleaned without lowering the pop threshold for the whole side. Protect
-   repeated musical attacks, especially brushes, picks and piano hammers.
-2. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
+1. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
    from a selected lead-in, pause or room-tone interval. Exclude clicks from
    the estimate. Smooth attenuation across time and frequency, cap the cut
    and listen for watery artifacts in quiet decays.
-3. **Recover mono discs from stereo transfers.** Align the channels and
+2. **Recover mono discs from stereo transfers.** Align the channels and
    match their levels. Where one groove wall is damaged, favor the cleaner
    channel with a short crossfade. Require the user to confirm a mono source
    and select the appropriate sum or difference for the groove format.

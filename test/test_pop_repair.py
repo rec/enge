@@ -3,7 +3,30 @@ from pathlib import Path
 import numpy as np
 from test_synth import check_audio
 
-from enge.restoration import Span, find_pops, repair_pops
+from enge.restoration import Span, find_crackle, find_pops, repair_pops
+
+
+def test_quiet_crackle_between_repeated_attacks(tmp_path: Path) -> None:
+    frames = np.arange(48000)
+    clean = 0.02 * np.sin(2 * np.pi * frames[:, None] * [440, 780] / 48000)
+    # Regular ticks, a brush stroke, and unevenly spaced ringing attacks.
+    clean[12000:16000:400, 0] += 0.015
+    clean[19000:23000, 1] += np.random.default_rng(42).normal(0, 0.008, 4000)
+    for onset in (28000, 28510, 29200, 29620):
+        clean[onset : onset + 400, 0] += (
+            0.05 * np.exp(-frames[:400] / 60) * np.cos(2 * np.pi * frames[:400] / 9)
+        )
+    clean[41000, 1] -= 0.012
+    assert not find_crackle(clean)
+    damaged = clean.copy()
+    for start, width in ((8166, 1), (8199, 3), (8244, 2), (8459, 4)):
+        damaged[start : start + width, 1] -= 0.012
+    assert not find_crackle(damaged, threshold=0.02)
+    spans = find_crackle(damaged)
+    assert len(spans) == 4
+    repaired, review = repair_pops(damaged, spans)
+    assert not review
+    check_audio(tmp_path / "crackle.wav", repaired, clean, atol=1e-9)
 
 
 def test_repair_ringing_pop_across_boundary_and_edit_quiet_click(

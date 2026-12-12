@@ -56,6 +56,54 @@ def find_pops(audio: np.ndarray, *, threshold: float = 0.08) -> list[Span]:
     return spans
 
 
+def find_crackle(audio: np.ndarray, *, threshold: float = 0.005) -> list[Span]:
+    """Suggest irregular clusters of short impulses on each channel.
+
+    Threshold is the minimum jump in sample units. Require a return to the
+    local slope within four samples and quiet shoulders on both sides.
+    """
+    _check_audio(audio)
+    if not np.isfinite(threshold) or threshold <= 0:
+        raise ValueError("Expected a finite positive threshold")
+    spans = []
+    for channel, samples in enumerate(audio.T):
+        candidates = []
+        for offset in range(8, len(samples) - 8, 1024):
+            stop = min(offset + 1024, len(samples) - 8)
+            slopes = np.diff(samples[offset - 8 : stop + 8])
+            curvature = np.abs(np.diff(slopes))
+            floor = max(threshold, 8 * np.median(curvature))
+            # A jump changes the slope just before the first damaged sample.
+            for index in np.flatnonzero(curvature[6 : 6 + stop - offset] >= floor):
+                start = offset + int(index)
+                if candidates and start <= candidates[-1].stop:
+                    continue
+                i = int(index) + 7
+                jump = slopes[i] - slopes[i - 1]
+                for width in range(1, 5):
+                    j = i + width
+                    returning = slopes[j] - slopes[j + 1]
+                    if abs(jump + returning) > abs(jump) / 3:
+                        continue
+                    # Reject ringing attacks and bursts of broadband percussion.
+                    shoulder = max(
+                        curvature[i - 7 : i - 1].max(), curvature[j + 1 : j + 4].max()
+                    )
+                    if shoulder < abs(jump) / 4:
+                        candidates.append(
+                            Span(channel=channel, start=start, stop=start + width)
+                        )
+                    break
+        # Require three events in 50 ms. Leave regularly spaced attacks alone.
+        selected = set()
+        for i in range(2, len(candidates)):
+            a, b, c = (s.start for s in candidates[i - 2 : i + 1])
+            if c - a <= 2400 and abs((c - b) - (b - a)) > max(2, (c - a) * 0.03):
+                selected.update((i - 2, i - 1, i))
+        spans.extend(candidates[i] for i in sorted(selected))
+    return spans
+
+
 def repair_pops(
     audio: np.ndarray,
     spans: Sequence[Span],
@@ -97,7 +145,7 @@ def repair_pops(
         if not (np.isfinite(before).all() and np.isfinite(after).all()):
             raise ValueError("Expected finite prediction context")
         length = stop - start
-        if length > 96 or min(len(before), len(after)) < 64:
+        if length > 96 or min(len(before), len(after)) < (16 if length <= 4 else 64):
             review.append(span)
             continue
         forward = _predict(before, length)
@@ -132,7 +180,7 @@ def _check_audio(audio: np.ndarray) -> None:
 
 
 def _predict(context: np.ndarray, length: int) -> np.ndarray | None:
-    order = 24
+    order = min(24, len(context) // 3)
     windows = np.lib.stride_tricks.sliding_window_view(context, order + 1)
     coefficients = np.linalg.lstsq(windows[:, :-1], windows[:, -1], rcond=1e-6)[0]
     # Two poor predictors can agree merely because both converge to silence.

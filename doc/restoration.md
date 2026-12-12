@@ -25,3 +25,16 @@ stop frame is excluded. Remove selections that contain musical attacks.
 Spans longer than 2 ms or with unreliable predictions stay unchanged in
 `review`. Repaired samples are estimates. For a preview, pass the same
 original and selections with `start_frame` and `stop_frame`.
+
+## Quiet crackle
+
+After repairing pops, look for irregular clusters of tiny impulses. Lower
+the crackle threshold to pick up quieter ticks. Check each cluster against
+the music before accepting it.
+
+```pycon
+>>> from enge.restoration import find_crackle
+>>> ticks = find_crackle(repaired, threshold=0.004)
+>>> cleaned, uncertain = repair_pops(repaired, ticks)
+
+```
