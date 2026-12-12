@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 from test_sample_instrument import sample_score
 from test_synth import check_audio
 from ufor.events import ControlChange, PerformanceEvent, Release, Trigger
@@ -106,12 +107,15 @@ def check_source(
         check_audio(tmp_path / f"live-{block}.wav", output, expected, atol=1e-8)
 
 
-def test_grain_limit_and_pedal_freeze_across_notes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_grain_limit_and_pedal_freeze_across_notes(
+    tmp_path: Path, capacity: int
+) -> None:
     recording = np.linspace(-0.4, 0.4, 256)
     raw = sample_score(frames=len(recording)).model_dump(mode="json")
     raw["assets"][0]["audio"]["channels"] = ["mono"]
     body = raw["body"]
-    body["maximum_grains"] = 1
+    body["maximum_grains"] = capacity
     names = {"pedal": "freeze", "slide": "position"}
     body["settings"]["controls"] = {n: {} for n in names}
     body["slots"] = [
@@ -176,16 +180,22 @@ def test_grain_limit_and_pedal_freeze_across_notes(tmp_path: Path) -> None:
         SampleInstrumentScore.model_validate(raw), {"asset": recording[:, None]}
     )
     expected = np.zeros((48000, 2))
-    # Only the lower note fits at 500 and 1524. The pedal stops both
-    # cursors at 800, even though the second note has yet to sound.
-    for start in [0, 1024, *range(2548, 48000, 1024)]:
-        age = np.arange(min(768, 48000 - start))
-        position = (
-            (0 if start == 0 else 800) + age if start < 2000 else 300 + 64 + 2 * age
-        )
-        expected[start : start + len(age), 0] = (
-            recording[position % 256] * np.sin(np.pi * age / 768) ** 2
-        )
+    # One grain leaves no room for the high launches at 500 and 1524.
+    # Both cursors freeze at 800. Each slide affects only new grains.
+    for onset, end, pitch in ((0, 1900, 1), (500, 48000, 2)):
+        for start in range(onset, end, 1024):
+            if capacity == 1 and onset and start < 1900:
+                continue
+            cursor = min(start, 800) - onset + max(0, start - 1761)
+            if onset:
+                offset = 64 if start < 1524 else 192
+            else:
+                offset = 0 if start < 1001 else 128
+            age = np.arange(min(768, end - start))
+            position = cursor + offset + pitch * age
+            expected[start : start + len(age), 0] += (
+                recording[position % 256] * np.sin(np.pi * age / 768) ** 2
+            )
     check_source(
         tmp_path,
         prepared,
@@ -204,6 +214,32 @@ def test_grain_limit_and_pedal_freeze_across_notes(tmp_path: Path) -> None:
             ),
             ControlChange(
                 tick=800, ordinal=0, scope="part", part="main", control="pedal", value=1
+            ),
+            ControlChange(
+                tick=1001,
+                ordinal=0,
+                scope="trigger",
+                part="main",
+                trigger_id="low",
+                control="slide",
+                value=0.5,
+            ),
+            ControlChange(
+                tick=1524,
+                ordinal=0,
+                scope="trigger",
+                part="main",
+                trigger_id="high",
+                control="slide",
+                value=0.75,
+            ),
+            ControlChange(
+                tick=1761,
+                ordinal=0,
+                scope="part",
+                part="main",
+                control="pedal",
+                value=0,
             ),
             Release(tick=1900, ordinal=0, part="main", trigger_id="low"),
         ],

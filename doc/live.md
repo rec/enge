@@ -40,3 +40,31 @@ After a processing failure, restore a good checkpoint or start a fresh engine.
 Create, use and close the engine on one thread. Keep writable float64
 output separate from host input buffers. Prepare and submit blocks outside
 any device callback that forbids Python allocation.
+
+## Play a recording as grains
+
+Use one granular slot in a uFor sampler. This example plays a mono slice
+named `bow` at its recorded pitch on A4. Add the slot to your sampler's
+`slots` and use a `PersistentSampler` as the live source.
+
+```pycon
+>>> from ufor.samples.instrument import GeneratedSampleSlot
+>>> from ufor.samples.playback import Mapping
+>>> from ufor.samples.processing import ChannelRoute
+>>> from ufor.samples.source import GranularSource
+>>> slot = GeneratedSampleSlot(
+...     name="strings", source=GranularSource(slice="bow"),
+...     mapping=Mapping(lowest_key=0, highest_key=127, reference_pitch_hz=440),
+...     channels=[ChannelRoute(input="mono", output=c, gain=0.5)
+...               for c in ("left", "right")])
+
+```
+
+Bind a part control to `granular.freeze` for the pedal. Values of 0.5 or
+more hold each note's launch position while sounding grains play through.
+Bind a trigger control to `granular.position` to move one finger at a time.
+The offset wraps around the slice, so 0.25 moves the next grain forward
+by a quarter of the recording.
+
+The sampler shares `maximum_grains` across notes. At capacity, it skips
+new launches without cutting off sounding grains.
