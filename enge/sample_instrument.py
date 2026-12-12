@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
 from json import dumps
-from math import isfinite, pi
+from math import ceil, isfinite, pi
 from typing import Annotated, Literal
 
 import numpy as np
@@ -36,6 +36,7 @@ from . import (
     effects,
     modal,
     sampler,
+    slices,
     synth,
     wavetable,
 )
@@ -464,6 +465,12 @@ def prepare(
                 )
             continue
         assert isinstance(slot, instrument.SampleSlot)
+        if slot.stretch_beats is not None and any(
+            r.target.name == "processing" and r.target.parameter == "tuning_cents"
+            for s in (score.body.settings, settings[slot.name])
+            for r in s.modulation.routes
+        ):
+            raise synth.EngineError("Beat stretching requires fixed tuning")
         resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
         exit_hold = (
             slot.source_window.loop_exit_release_time_constant_seconds
@@ -535,6 +542,13 @@ class OfflineSampler:
         self._window_samples: dict[str, sampler.PreparedSample] = {}
         self.pending: dict[str, trace.VoiceStart] = {}
         self.slots = {s.name: s for s in definition.document.body.slots}
+        self._stretch_slots = {
+            s.name: s
+            for s in self.slots.values()
+            if isinstance(s, instrument.SampleSlot) and s.stretch_beats is not None
+        }
+        if tempo_map is None and self._stretch_slots:
+            raise synth.EngineError("Beat stretching requires a tempo map")
         self.effect_buses = {
             b.name: _EffectBus(
                 b, definition.channels, definition.sample_rate, backend, tempo_map
@@ -782,6 +796,19 @@ class OfflineSampler:
         For a prefix, render through `end` and continue with empty batches until
         `callback_end`. The snapshot retains the declared callback and its actions.
         """
+        # Check even delayed starts before consuming any events in the batch.
+        if self._stretch_slots:
+            for action in actions:
+                if isinstance(action, trace.VoiceStart) and (
+                    slot := self._stretch_slots.get(action.template)
+                ):
+                    delay = self.definition.slot_playback[slot.name].delay_frames(
+                        str(action.variation.delay_seconds), self.definition.sample_rate
+                    )
+                    ratio = playback.pitch_ratio(
+                        slot.mapping, action.pitch_hz, 0, action.variation.pitch_cents
+                    )
+                    self._stretch_timing(slot, action.tick + delay, ratio)
         if self._callback_control_names:
             if start != self.frame or end <= start:
                 raise synth.EngineError(
@@ -1104,7 +1131,18 @@ class OfflineSampler:
                     raise synth.EngineError(
                         "Snapshot has an incompatible held loop exit"
                     )
-                if (
+                if slot.stretch_beats is not None:
+                    stretched = self._stretch(
+                        slot,
+                        snapshot.frame - renderer.frame_count,
+                        renderer.definition.pitch_ratio,
+                    )
+                    if selection != stretched.slice:
+                        raise synth.EngineError(
+                            "Snapshot has incompatible stretch timing"
+                        )
+                    window_samples[voice.voice_id] = stretched
+                elif (
                     selection != sample.slice
                     or renderer.definition.terminal_frame is not None
                 ):
@@ -1267,6 +1305,74 @@ class OfflineSampler:
             )
         return None
 
+    def _stretch_timing(
+        self, slot: instrument.SampleSlot, onset: int, ratio: float
+    ) -> tuple[int, int, float]:
+        tempo = self.controls.tempo_map
+        assert tempo is not None and slot.stretch_beats is not None
+        original = self.definition.samples[slot.name]
+        rate = original.sample_rate
+        elapsed = tempo.elapsed_beats(Fraction(0), Fraction(onset, rate))
+        end = tempo.time_for_elapsed_beat(elapsed + slot.stretch_beats)
+        if end is None:
+            raise synth.EngineError("Tempo map stops before stretched sample ends")
+        length = round(end * rate) - onset
+        pitch = playback.tuned_pitch_ratio(
+            ratio,
+            self.common_settings.processing.tuning_cents,
+            self.slot_settings[slot.name].processing.tuning_cents,
+        )
+        speed = playback.sample_step(pitch, original.native_rate) / rate
+        if not isfinite(speed) or speed <= 0:
+            raise synth.EngineError("Invalid stretched sample pitch")
+        attack = slot.preserve_attack_frames
+        if length < 1 or attack > (length - 1) * speed:
+            raise synth.EngineError("Beat target too short for attack and remainder")
+        return length, ceil(attack / speed), pitch
+
+    def _stretch(
+        self, slot: instrument.SampleSlot, onset: int, ratio: float
+    ) -> sampler.PreparedSample:
+        length, protected, pitch = self._stretch_timing(slot, onset, ratio)
+        original = self.definition.samples[slot.name]
+        rate = original.sample_rate
+        speed = pitch * original.native_rate / rate
+        attack = slot.preserve_attack_frames
+        selection = original.slice
+        source = original.samples[selection.start_frame : selection.end_frame]
+        if length == len(source) and speed == 1:
+            audio = source
+        else:
+            prefix = source
+            if protected and speed != 1:
+                # Read the attack through the ordinary sample cursor, leaving
+                # end fading for the final stretched recording.
+                plain = sampler.PreparedSample(
+                    samples=original.samples,
+                    native_rate=original.native_rate,
+                    sample_rate=rate,
+                    slice=selection,
+                    playback=original.playback,
+                )
+                count = min(protected + 96, ceil(len(source) / speed), length)
+                prefix, _ = sampler.sample_frames(
+                    plain,
+                    sampler.SampleState.start(plain),
+                    np.full(count, pitch),
+                    backend=self.backend,
+                )
+            audio = slices.stretch_tail(
+                source[attack:], length, speed, prefix, protected
+            )
+        return sampler.PreparedSample(
+            samples=audio,
+            native_rate=rate,
+            sample_rate=rate,
+            slice=selection.model_copy(update={"start_frame": 0, "end_frame": length}),
+            playback=original.playback,
+            end_fade_seconds=original.end_fade_seconds,
+        )
+
     def _start_voice(self, action: trace.VoiceStart) -> None:
         slot, sample, definition = self._voice_definition(action)
         narrowed = sample
@@ -1274,9 +1380,13 @@ class OfflineSampler:
             renderer = sampler.GeneratedVoiceRenderer.start(definition, self.backend)
         else:
             assert sample is not None and isinstance(slot, instrument.SampleSlot)
-            narrowed = sample.narrowed(
-                definition.slice, self.backend, definition.terminal_frame
-            )
+            if slot.stretch_beats is not None:
+                narrowed = self._stretch(slot, action.tick, definition.pitch_ratio)
+                definition = definition.model_copy(update={"slice": narrowed.slice})
+            else:
+                narrowed = sample.narrowed(
+                    definition.slice, self.backend, definition.terminal_frame
+                )
             renderer = sampler.SampleVoiceRenderer.start(
                 definition,
                 narrowed,
@@ -1539,8 +1649,11 @@ class OfflineSampler:
             if sample is not None and voice.template in self._callback_loop_controls:
                 sample = self._callback_loop_sample(voice.template, voice.part, sample)
             pitch_ratio = renderer.definition.pitch_ratio
+            stretched = voice.template in self._stretch_slots
             maximum_step = 0.0
-            if sample is not None and self.backend == "native":
+            if stretched:
+                maximum_step = self.definition.sample_rate
+            elif sample is not None and self.backend == "native":
                 common_maximum, slot_maximum = self.native_tuning_bounds[voice.template]
                 maximum_step = _native.maximum_sample_step(
                     pitch_ratio, sample.native_rate, common_maximum, slot_maximum
@@ -1637,14 +1750,6 @@ class OfflineSampler:
                         if prepared_eq is not None
                         else None
                     )
-                    try:
-                        ratios = _native.tuned_sample_ratios(
-                            pitch_ratio, tuning, slot_tuning
-                        )
-                    except ValueError as error:
-                        raise synth.EngineError(
-                            "Sample pitch ratios must be a positive finite vector"
-                        ) from error
                 else:
                     equalizer = _equalizer_coefficients(
                         settings,
@@ -1655,6 +1760,18 @@ class OfflineSampler:
                         rate,
                         size,
                     )
+                if stretched:
+                    ratios = np.ones(size)
+                elif self.backend == "native":
+                    try:
+                        ratios = _native.tuned_sample_ratios(
+                            pitch_ratio, tuning, slot_tuning
+                        )
+                    except ValueError as error:
+                        raise synth.EngineError(
+                            "Sample pitch ratios must be a positive finite vector"
+                        ) from error
+                else:
                     ratios = pitch_ratio * np.exp2((tuning + slot_tuning) / 1200)
                 voice_gains = (
                     gains
@@ -2196,6 +2313,11 @@ class PersistentSampler(OfflineSampler):
             raise synth.EngineError(
                 "Persistent sampler voice capacity must be positive"
             )
+        if any(
+            isinstance(s, instrument.SampleSlot) and s.stretch_beats is not None
+            for s in definition.document.body.slots
+        ):
+            raise synth.EngineError("Beat stretching is offline only")
         if type(action_capacity) is not int or action_capacity <= 0:
             raise synth.EngineError(
                 "Persistent sampler action capacity must be positive"

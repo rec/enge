@@ -25,6 +25,24 @@ longer = rubberband_stretch(sound, ratio=1.5, pitch=1.0)
 Use finite, contiguous float64 audio at 48 kHz. Leave memory for the
 complete output.
 
+## Fit a sample to a beat
+
+On a forward one-shot uFor slot, set the length in beats and optionally
+protect the attack in native sample frames.
+
+```toml
+stretch_beats = "3/2 beats"
+preserve_attack_frames = 240
+```
+
+Pass the same `tempo_map` to `prepare_trace` and `OfflineSampler`. Timing
+starts after any onset delay. The attack plays at the note's pitch and
+counts toward the target length. Leave room for the rest of the slice.
+Use fixed tuning and a slice without loops, repeats or offsets.
+Live playback does not support stretched slots.
+
+## Process blocks
+
 For a finite recording delivered in blocks, use
 `enge.rubberband.RealtimeRubberBand`. Account for startup silence.
 After the source ends, pass empty blocks with the same channel count until

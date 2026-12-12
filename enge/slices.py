@@ -69,18 +69,30 @@ def stretch_loop(
             continue
         if min(length, len(source)) <= attack_frames:
             raise ValueError("Attack must leave audio to stretch in each slice")
-        if not hasattr(_native, "rubberband_stretch"):
-            raise RuntimeError("Build enge with Rubber Band to stretch slices")
-        tail = np.ascontiguousarray(source[attack_frames:], dtype=np.float64)
-        stretched = _native.rubberband_stretch(
-            tail, (length - attack_frames) / len(tail), pitch
+        result.append(
+            stretch_tail(source[attack_frames:], length, pitch, source, attack_frames)
         )
-        # Fade out the unprocessed continuation after the protected attack.
-        blend = min(96, attack_frames, len(tail), len(stretched))
-        fade = np.linspace(0, 1, blend)[:, None]
-        stretched[:blend] = tail[:blend] * (1 - fade) + stretched[:blend] * fade
-        result.extend((source[:attack_frames], stretched))
     return np.concatenate(result), target
+
+
+def stretch_tail(
+    tail: np.ndarray, length: int, pitch: float, prefix: np.ndarray, attack_frames: int
+) -> np.ndarray:
+    """Keep the rendered attack and crossfade its continuation into the tail."""
+    if not hasattr(_native, "rubberband_stretch"):
+        raise RuntimeError("Build enge with Rubber Band to stretch slices")
+    stretched = _native.rubberband_stretch(
+        np.ascontiguousarray(tail, dtype=np.float64),
+        (length - attack_frames) / len(tail),
+        pitch,
+    )
+    blend = min(96, attack_frames, len(prefix) - attack_frames, len(stretched))
+    if not attack_frames:
+        return stretched
+    fade = np.linspace(0, 1, blend)[:, None]
+    continuation = prefix[attack_frames : attack_frames + blend]
+    stretched[:blend] = continuation * (1 - fade) + stretched[:blend] * fade
+    return np.concatenate((prefix[:attack_frames], stretched))
 
 
 def slice_body(
