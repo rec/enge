@@ -1,6 +1,6 @@
 """Non-destructive repair of 48 kHz recordings, indexed in source frames."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Literal, Self
 
 import numpy as np
@@ -315,6 +315,84 @@ def reduce_noise(
     floor = 10 ** (-maximum_cut_db / 20)
     noise = np.asarray(profile.power)
     output = np.zeros((stop_frame - start_frame, audio.shape[1]))
+    for origin, spectrum in _spectra(audio, start_frame, stop_frame):
+        power = np.abs(spectrum) ** 2
+        gain = subtraction_gain(power, noise, floor)
+        gain = (gain[:-2] + 2 * gain[1:-1] + gain[2:]) / 4
+        gain[:, :, 1:-1] = (gain[:, :, :-2] + 2 * gain[:, :, 1:-1] + gain[:, :, 2:]) / 4
+        _add_windows(output, origin - start_frame, spectrum[1:-1] * gain)
+    return output
+
+
+def repair_band(
+    audio: np.ndarray,
+    span: Span,
+    low_hz: float,
+    high_hz: float,
+    *,
+    reference_channel: int | None = None,
+    fade_frames: int = 96,
+) -> np.ndarray:
+    """Replace one frequency region within a selection on a 48 kHz copy.
+
+    Interpolate from clean audio on both sides or supply a time- and
+    level-matched channel. Both fades lie inside the selected span.
+    """
+    _check_audio(audio)
+    start, stop, channel = span.start, span.stop, span.channel
+    if stop > len(audio) or channel >= audio.shape[1]:
+        raise ValueError("Selection outside the recording")
+    if not 0 <= low_hz < high_hz <= 24000 or not 0 <= 2 * fade_frames <= stop - start:
+        raise ValueError("Invalid frequency range or fades longer than the selection")
+    size, hop = len(WINDOW), SPECTRAL_FREEZE_HOP_FRAMES
+    frequencies = np.fft.rfftfreq(size, 1 / 48000)
+    band = (frequencies >= low_hz) & (frequencies <= high_hz)
+    if not band.any():
+        raise ValueError("Select at least one spectral bin")
+    if reference_channel is None:
+        # Anchor both estimates to clean windows on the same hop grid.
+        left = start // hop * hop - size
+        right = (stop + hop - 1) // hop * hop
+        if left < hop or right + size + hop > len(audio):
+            raise ValueError("Need clean audio on both sides or a reference channel")
+        anchors = np.stack(
+            [
+                audio[i : i + size, channel]
+                for i in (left - hop, left, right, right + hop)
+            ]
+        )
+        previous, before, after, following = np.fft.rfft(anchors * WINDOW)[:, band]
+        forward = np.angle(before * previous.conj()) / hop
+        backward = np.angle(following * after.conj()) / hop
+    elif not 0 <= reference_channel < audio.shape[1] or reference_channel == channel:
+        raise ValueError("Choose a different aligned reference channel")
+    delta = np.zeros((stop - start, 1))
+    for origin, spectrum in _spectra(audio, start, stop):
+        current = spectrum[1:-1, channel, :]
+        if reference_channel is None:
+            frames = origin + hop * np.arange(len(current))[:, None]
+            weight = (frames - left) / (right - left)
+            replacement = (1 - weight) * before * np.exp(1j * forward * (frames - left))
+            replacement += weight * after * np.exp(1j * backward * (frames - right))
+        else:
+            replacement = spectrum[1:-1, reference_channel, :][:, band]
+        change = np.zeros_like(current)
+        change[:, band] = replacement - current[:, band]
+        _add_windows(delta, origin - start, change[:, None, :])
+    if fade_frames:
+        fade = np.sin(np.arange(fade_frames) * (np.pi / (2 * fade_frames))) ** 2
+        delta[:fade_frames, 0] *= fade
+        delta[-fade_frames:, 0] *= fade[::-1]
+    output = audio.astype(float, copy=True)
+    output[start:stop, channel] += delta[:, 0]
+    return output
+
+
+def _spectra(
+    audio: np.ndarray, start_frame: int, stop_frame: int
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Yield overlapping batches with one extra context hop on either side."""
+    size, hop = len(WINDOW), SPECTRAL_FREEZE_HOP_FRAMES
     # Keep the hop grid fixed to the original even during a partial preview.
     first = start_frame // hop * hop - size + hop
     for origin in range(first, stop_frame, 128 * hop):
@@ -323,19 +401,15 @@ def reduce_noise(
         source = audio[max(0, left) : right]
         padded = np.pad(source, ((max(0, -left), max(0, right - len(audio))), (0, 0)))
         windows = np.lib.stride_tricks.sliding_window_view(padded, size, axis=0)[::hop]
-        spectrum = np.fft.rfft(windows * WINDOW)
-        power = np.abs(spectrum) ** 2
-        gain = subtraction_gain(power, noise, floor)
-        gain = (gain[:-2] + 2 * gain[1:-1] + gain[2:]) / 4
-        gain[:, :, 1:-1] = (gain[:, :, :-2] + 2 * gain[:, :, 1:-1] + gain[:, :, 2:]) / 4
-        rendered = np.fft.irfft(spectrum[1:-1] * gain) * (WINDOW / 2)
-        for i, block in enumerate(rendered):
-            frame = origin + i * hop
-            a, b = max(frame, start_frame), min(frame + size, stop_frame)
-            output[a - start_frame : b - start_frame] += block[
-                :, a - frame : b - frame
-            ].T
-    return output
+        yield origin, np.fft.rfft(windows * WINDOW)
+
+
+def _add_windows(output: np.ndarray, origin: int, spectra: np.ndarray) -> None:
+    rendered = np.fft.irfft(spectra) * (WINDOW / 2)
+    for i, block in enumerate(rendered):
+        frame = origin + i * SPECTRAL_FREEZE_HOP_FRAMES
+        a, b = max(frame, 0), min(frame + len(WINDOW), len(output))
+        output[a:b] += block[:, a - frame : b - frame].T
 
 
 def recover_mono(

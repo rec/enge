@@ -107,9 +107,6 @@ or the ends of notes, the repair is taking too much away.
 
 - **Drifting hum and buzz.** Track a fundamental and its harmonics from a
   marked noise interval. Hold the estimate when a bass note crosses it.
-- **Local spectral repair.** Mark a squeak or whistle in time and frequency.
-  Interpolate from surrounding audio or an aligned second channel. Preserve
-  samples outside the selected interval and its visible crossfades.
 - **Tape speed and azimuth.** Estimate wow and flutter from a pilot tone or
   stable reference. Show the speed curve before resampling. Separately
   estimate interchannel delay on shared material and audition mono

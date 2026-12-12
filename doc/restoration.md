@@ -72,6 +72,19 @@ processing the full recording. Lower `maximum_cut_db` if notes sound watery.
 Skip any pass by using its input for the next step. Pass the original
 channel order when reusing a profile.
 
+## Remove a local whistle
+
+Select the affected channel and frequency range. Leave at least 1,536 clean
+frames on each side, or pass an aligned channel as `reference_channel`.
+The default 96-frame fades are inside the selection.
+
+```pycon
+>>> from enge.restoration import repair_band
+>>> region = Span(channel=0, start=12000, stop=16000)
+>>> fixed = repair_band(result, region, 3600, 3900)
+
+```
+
 ## Recover a mono disc
 
 Confirm the disc is mono and choose `"sum"` for a lateral groove or
