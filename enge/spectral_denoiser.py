@@ -9,6 +9,14 @@ from ufor.audio_effects import (
 from . import spectral_transform
 
 
+def subtraction_gain(
+    level: np.ndarray, noise: float | np.ndarray, minimum_gain: float
+) -> np.ndarray:
+    """Bound spectral subtraction in the caller's magnitude or power units."""
+    limit = np.maximum(np.maximum(level, noise), np.finfo(float).tiny)
+    return np.maximum(minimum_gain, 1 - noise / limit)
+
+
 def process(
     state: spectral_transform.SpectralTransformState,
     source: np.ndarray,
@@ -25,8 +33,6 @@ def process(
         spectrum = spectral_transform.analyze(state.history, next_frame)
         if noise_magnitude and minimum_gain != 1:
             magnitude = np.abs(spectrum) / spectral_transform.WINDOW_SUM
-            limit = np.maximum(magnitude, noise_magnitude)
-            gain = np.maximum(minimum_gain, 1 - noise_magnitude / limit)
-            spectrum *= gain
+            spectrum *= subtraction_gain(magnitude, noise_magnitude, minimum_gain)
         spectral_transform.overlap_add(state, spectrum, next_frame)
     return dry, wet, not has_input and frame >= state.tail_until

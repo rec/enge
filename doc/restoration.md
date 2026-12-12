@@ -38,3 +38,21 @@ the music before accepting it.
 >>> cleaned, uncertain = repair_pops(repaired, ticks)
 
 ```
+
+## Surface noise and tape hiss
+
+Select a pause with only the noise you want to remove. Here the first
+quarter second is quiet. Listen to a loud passage and a quiet decay before
+processing the full recording. Lower `maximum_cut_db` if notes sound watery.
+
+```pycon
+>>> from enge.restoration import learn_noise, reduce_noise
+>>> profile = learn_noise(cleaned, 0, 12000)
+>>> preview = reduce_noise(cleaned, profile, start_frame=24000, stop_frame=36000)
+>>> result = reduce_noise(cleaned, profile, maximum_cut_db=6)
+>>> removed = original - result
+
+```
+
+Skip any pass by using its input for the next step. Pass the original
+channel order when reusing a profile.

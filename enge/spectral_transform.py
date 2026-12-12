@@ -58,21 +58,21 @@ def overlaps_input(end_frame: int | None, next_frame: int, window: int) -> bool:
 def analyze(history: list[list[float]], next_frame: int) -> np.ndarray:
     begin = next_frame % SPECTRAL_FREEZE_WINDOW_FRAMES
     ordered = np.asarray(history[begin:] + history[:begin])
-    return np.fft.rfft(ordered * _WINDOW[:, None], axis=0)
+    return np.fft.rfft(ordered * WINDOW[:, None], axis=0)
 
 
 def overlap_add(
     state: SpectralTransformState, spectrum: np.ndarray, next_frame: int
 ) -> None:
     size = SPECTRAL_FREEZE_WINDOW_FRAMES
-    computed = np.fft.irfft(spectrum, n=size, axis=0) * (_WINDOW[:, None] / 2)
+    computed = np.fft.irfft(spectrum, n=size, axis=0) * (WINDOW[:, None] / 2)
     for offset, sample in enumerate(computed):
         index = (next_frame + offset) % size
         state.overlap[index] = (state.overlap[index] + sample).tolist()
     state.tail_until = next_frame + size
 
 
-_WINDOW = np.sin(
+WINDOW = np.sin(
     np.pi * np.arange(SPECTRAL_FREEZE_WINDOW_FRAMES) / SPECTRAL_FREEZE_WINDOW_FRAMES
 )
-WINDOW_SUM = float(np.sum(_WINDOW))
+WINDOW_SUM = float(np.sum(WINDOW))

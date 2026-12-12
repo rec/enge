@@ -100,26 +100,15 @@ or the ends of notes, the repair is taking too much away.
 
 ### What enge can do today
 
-- [SpectralDenoiser](../enge/spectral_denoiser.py) attenuates quiet spectral
-  components using one fixed noise magnitude across frequencies. It cannot
-  learn the noise spectrum of a particular record or tape.
 - [High-pass and notch filters](../test/test_restoration.py) can reduce DC,
   low rumble and steady hum at known frequencies.
 
 ### Prioritize clicks, pops and surface noise on records
 
-1. **Learn steady surface noise and tape hiss.** Estimate noise by frequency
-   from a selected lead-in, pause or room-tone interval. Exclude clicks from
-   the estimate. Smooth attenuation across time and frequency, cap the cut
-   and listen for watery artifacts in quiet decays.
-2. **Recover mono discs from stereo transfers.** Align the channels and
+- **Recover mono discs from stereo transfers.** Align the channels and
    match their levels. Where one groove wall is damaged, favor the cleaner
    channel with a short crossfade. Require the user to confirm a mono source
    and select the appropriate sum or difference for the groove format.
-
-For a first offline workflow, remove isolated damage, estimate the remaining
-noise from a user selection, then preview a quiet passage and a loud one
-before processing the whole side. Allow each pass to be bypassed separately.
 
 ### Further repairs
 

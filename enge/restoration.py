@@ -5,6 +5,10 @@ from typing import Self
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from ufor.audio_effects import SPECTRAL_FREEZE_HOP_FRAMES
+
+from .spectral_denoiser import subtraction_gain
+from .spectral_transform import WINDOW
 
 
 class Span(BaseModel, frozen=True):
@@ -165,6 +169,105 @@ def repair_pops(
             a - start : b - start
         ]
     return output, review
+
+
+class NoiseProfile(BaseModel, frozen=True):
+    """Mean spectral power per channel and the source selection at 48 kHz."""
+
+    start_frame: int = Field(ge=0)
+    stop_frame: int
+    power: list[list[float]]
+    windows_used: list[int]
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    @model_validator(mode="after")
+    def valid_spectrum(self) -> Self:
+        if self.stop_frame - self.start_frame < len(WINDOW):
+            raise ValueError("Noise selection must cover an analysis window")
+        if not self.windows_used or min(self.windows_used) < 1:
+            raise ValueError("No clean noise windows for at least one channel")
+        if len(self.power) != len(self.windows_used) or any(
+            len(p) != len(WINDOW) // 2 + 1 or min(p) < 0 for p in self.power
+        ):
+            raise ValueError("Expected one nonnegative spectrum per channel")
+        return self
+
+
+def learn_noise(audio: np.ndarray, start_frame: int, stop_frame: int) -> NoiseProfile:
+    """Learn stationary noise from a pause, omitting impulsive windows."""
+    length = stop_frame - start_frame
+    if start_frame < 0 or stop_frame > len(audio) or length < len(WINDOW):
+        raise ValueError("Select at least 1024 frames of noise")
+    selection = audio[start_frame:stop_frame]
+    _check_audio(selection)
+    power = np.zeros((audio.shape[1], len(WINDOW) // 2 + 1))
+    count = np.zeros(audio.shape[1], dtype=int)
+    windows = np.lib.stride_tricks.sliding_window_view(selection, len(WINDOW), axis=0)[
+        ::SPECTRAL_FREEZE_HOP_FRAMES
+    ]
+    for start in range(0, len(windows), 128):
+        batch = windows[start : start + 128]
+        residual = np.abs(np.diff(batch, n=2, axis=-1))
+        clean = residual.max(axis=-1) <= 10 * np.median(residual, axis=-1)
+        spectrum = np.fft.rfft(batch * WINDOW)
+        power += np.sum(np.abs(spectrum) ** 2, axis=0, where=clean[:, :, None])
+        count += clean.sum(axis=0)
+    if not count.all():
+        raise ValueError("Select a quieter interval without clicks")
+    return NoiseProfile(
+        start_frame=start_frame,
+        stop_frame=stop_frame,
+        power=(power / count[:, None]).tolist(),
+        windows_used=count.tolist(),
+    )
+
+
+def reduce_noise(
+    audio: np.ndarray,
+    profile: NoiseProfile,
+    *,
+    maximum_cut_db: float = 9,
+    start_frame: int = 0,
+    stop_frame: int | None = None,
+) -> np.ndarray:
+    """Attenuate learned noise, smoothing gains over adjacent hops and bins."""
+    if stop_frame is None:
+        stop_frame = len(audio)
+    if not 0 <= start_frame < stop_frame <= len(audio):
+        raise ValueError("Invalid output range")
+    if not np.isfinite(maximum_cut_db) or maximum_cut_db < 0:
+        raise ValueError("Expected a finite nonnegative cut in dB")
+    size, hop = len(WINDOW), SPECTRAL_FREEZE_HOP_FRAMES
+    _check_audio(audio[max(0, start_frame - size - hop) : stop_frame + size + hop])
+    if len(profile.power) != audio.shape[1]:
+        raise ValueError("Noise profile channel count does not match the recording")
+    if maximum_cut_db == 0:
+        return audio[start_frame:stop_frame].copy()
+    floor = 10 ** (-maximum_cut_db / 20)
+    noise = np.asarray(profile.power)
+    output = np.zeros((stop_frame - start_frame, audio.shape[1]))
+    # Keep the hop grid fixed to the original even during a partial preview.
+    first = start_frame // hop * hop - size + hop
+    for origin in range(first, stop_frame, 128 * hop):
+        left = origin - hop
+        right = min(origin + 128 * hop, stop_frame + hop - 1) + size
+        source = audio[max(0, left) : right]
+        padded = np.pad(source, ((max(0, -left), max(0, right - len(audio))), (0, 0)))
+        windows = np.lib.stride_tricks.sliding_window_view(padded, size, axis=0)[::hop]
+        spectrum = np.fft.rfft(windows * WINDOW)
+        power = np.abs(spectrum) ** 2
+        gain = subtraction_gain(power, noise, floor)
+        gain = (gain[:-2] + 2 * gain[1:-1] + gain[2:]) / 4
+        gain[:, :, 1:-1] = (gain[:, :, :-2] + 2 * gain[:, :, 1:-1] + gain[:, :, 2:]) / 4
+        rendered = np.fft.irfft(spectrum[1:-1] * gain) * (WINDOW / 2)
+        for i, block in enumerate(rendered):
+            frame = origin + i * hop
+            a, b = max(frame, start_frame), min(frame + size, stop_frame)
+            output[a - start_frame : b - start_frame] += block[
+                :, a - frame : b - frame
+            ].T
+    return output
 
 
 def _check_audio(audio: np.ndarray) -> None:
