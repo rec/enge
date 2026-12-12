@@ -2044,6 +2044,15 @@ class OfflineEffects:
         return wet
 
 
+def align_block(block: np.ndarray, history: np.ndarray | None) -> np.ndarray:
+    """Delay a block by the length of its rolling alignment buffer."""
+    if history is None or not len(history):
+        return block
+    combined = np.concatenate((history, block))
+    history[:] = combined[len(block) :]
+    return combined[: len(block)]
+
+
 class OfflineEffectAttachment:
     """Apply a one-input graph to any offline engine with `advance`."""
 

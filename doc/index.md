@@ -12,6 +12,7 @@ your own audio device.
 - [Repair a recording](restoration.md) and audition the removed sound.
 - [Measure a recording](analysis.md), capture a room response or drive an instrument from audio.
 - [Stream live audio](live.md) and resume from a checkpoint.
+- [Morph between scenes](morphing.md) with a pedal or XY pad.
 - [Stretch a recording](stretch.md) with optional Rubber Band support.
 - [Use Yamaha voices](yamaha-profile.md) for DX7, TX81Z and WT11 scores.
 

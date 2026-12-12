@@ -42,7 +42,6 @@ processing. Print the mastered mix separately.
 | Proposal | First useful application |
 | --- | --- |
 | Record and replay gestures | Capture a MIDI performance or host knob movements as editable, frame-timed lanes. Replay the take offline with the same ordering for simultaneous events. |
-| Scene morphing | Store selected settings from two patches. Move between them with one pedal, interpolating pitch in cents and gain in dB. Crossfade incompatible processors and let the old tail finish. |
 | Per-note expression across layers | Map pressure to sample brightness and FM index, slide to pan and bend to both pitches. Keep repeated notes distinct through sustain and release. Start with one MPE zone through middy. |
 | Clocked pattern changes | Let arpeg drive several parts with shared accents, independent cycle lengths and a recorded random seed. Queue a variation for the next bar and reproduce it after a seek. |
 

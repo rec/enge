@@ -1,5 +1,9 @@
 # Morph between scenes
 
+See [Morph between scenes](../doc/morphing.md) for the working pedal,
+XY pad and wet returns. Authored pedal curves and whole-instrument changes
+remain deferred.
+
 Hold a key on the [noise instrument](../conformance/noise-instrument.json).
 Move a pedal to open the filter and reduce the level as the sound gets
 brighter. Stop halfway, play another note and move back. Both notes

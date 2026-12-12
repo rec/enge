@@ -489,12 +489,7 @@ class LiveEngine:
         return output
 
     def _align(self, kind: str, name: str, block: np.ndarray) -> np.ndarray:
-        history = self._alignment.get((kind, name))
-        if history is None:
-            return block
-        combined = np.concatenate((history, block))
-        history[:] = combined[len(block) :]
-        return combined[: len(block)]
+        return effects.align_block(block, self._alignment.get((kind, name)))
 
     def advance_into(
         self,
