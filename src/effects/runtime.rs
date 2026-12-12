@@ -1348,13 +1348,13 @@ impl EffectRuntime {
                 None
             });
             spectral_freezes.push(if *kind == 29 {
-                if parameters.ncols() < 10 || !matches!(parameters[[node, 8]], 0.0 | 1.0) {
+                if parameters.ncols() < 10 || !(0.25..=4.0).contains(&parameters[[node, 8]]) {
                     return Err(PyValueError::new_err("Invalid spectral freeze profile"));
                 }
                 Some(SpectralFreeze::new(
                     &mut fft_planner,
                     widths[node + inputs],
-                    parameters[[node, 8]] == 1.0,
+                    parameters[[node, 8]],
                 )?)
             } else {
                 None
@@ -2234,19 +2234,25 @@ impl EffectRuntime {
                 }
                 29 => {
                     let freeze = self.resolved[[node, 9]];
-                    if !matches!(freeze, 0.0 | 1.0) {
+                    if !matches!(freeze, 0.0 | 1.0 | 2.0) {
                         return Err(NativeError::Message("Invalid spectral freeze command"));
                     }
-                    buffered_drained = self.spectral_freezes[node]
+                    if self.parameters[[node, 9]] == 2.0 {
+                        self.parameters[[node, 9]] = 1.0;
+                    }
+                    let spectrum = self.spectral_freezes[node]
                         .as_mut()
-                        .expect("prepared spectral freeze")
-                        .process(
-                            &mut self.dry[..channels],
-                            &mut self.wet[..channels],
-                            frame,
-                            freeze == 1.0,
-                            self.port_ended[[node, 0]],
-                        )?;
+                        .expect("prepared spectral freeze");
+                    if freeze == 2.0 {
+                        spectrum.frozen = false;
+                    }
+                    buffered_drained = spectrum.process(
+                        &mut self.dry[..channels],
+                        &mut self.wet[..channels],
+                        frame,
+                        freeze != 0.0,
+                        self.port_ended[[node, 0]],
+                    )?;
                 }
                 40 => {
                     buffered_drained = self.spectral_blurs[node]
@@ -2743,6 +2749,11 @@ impl EffectRuntime {
             if action[3..] != [0.0, 0.0, 0.0] {
                 return Err(NativeError::Message("Invalid capture action"));
             }
+            if self.kinds[node] == 29 && kind == 4 && !self.stopped {
+                // Send a one-frame recapture through the aligned freeze control.
+                self.parameters[[node, 9]] = 2.0;
+                return Ok(());
+            }
             if matches!(self.kinds[node], 14 | 45) && self.parameters.get((node, 6)) == Some(&1.0) {
                 if self.stopped {
                     if kind == 5 {
@@ -2792,7 +2803,9 @@ impl EffectRuntime {
             {
                 return Err(NativeError::Message("Invalid live freeze action"));
             }
-            self.parameters[[node, 9]] = action[4];
+            if action[4] == 0.0 || self.parameters[[node, 9]] != 2.0 {
+                self.parameters[[node, 9]] = action[4];
+            }
             return Ok(());
         }
         if kind != 0 || parameter >= self.parameters.ncols() {

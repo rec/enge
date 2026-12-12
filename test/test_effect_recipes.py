@@ -8,6 +8,65 @@ from ufor import audio_effects
 from enge import effect_recipes, effects
 
 
+def test_spectral_chord_changes_only_on_selected_onsets(tmp_path: Path) -> None:
+    intervals = [-500, 0, 400]
+    graph = effect_recipes.rhythmic_spectral_capture(
+        175.78125, intervals_cents=intervals, delay_beats=(0.125, 0.25)
+    )
+    prepared = effects.prepare(graph, 48000)
+    frames = np.arange(48000)
+    frequency = np.where(frames < 6000, 480, 960)
+    signal = np.sin(2 * np.pi * frames * frequency / 48000)[:, None] * [0.2, 0.1]
+    signal[:2500, 1] = 0.1 * np.sin(2 * np.pi * frames[:2500] * 1125 / 48000)
+    signal[22400:] = 0
+    inputs = {"main": signal}
+    actions: list[audio_effects.EffectAction] = [
+        audio_effects.CaptureAction(tick=t, processor=f"voice{i}", ordinal=i)
+        for t in (5500, 22016)
+        for i in range(3)
+    ]
+    actions.extend(
+        audio_effects.FreezeAction(
+            tick=39000, processor=f"voice{i}", ordinal=i, frozen=False
+        )
+        for i in range(3)
+    )
+    actual, replayed, _ = callback_audio(prepared, inputs, actions, split=22017)
+    np.testing.assert_array_equal(actual, replayed)
+    # The 1125 Hz band arrives after 8 hops, 480 Hz after 16, plus graph latency.
+    for channel, delay in ((1, 2048), (0, 4096)):
+        start = prepared.latency_frames + delay + 768
+        np.testing.assert_allclose(
+            actual[start : start + 768, channel], signal[768:1536, channel], atol=0.005
+        )
+    for start, hz in ((12000, 480), (31000, 960)):
+        window = actual[start : start + 8000, 0] * np.hanning(8000)
+        spectrum = np.abs(np.fft.rfft(window, n=48000))
+        for cents in intervals:
+            target = round(hz * 2 ** (cents / 1200))
+            band = spectrum[target - 8 : target + 9]
+            assert abs(np.argmax(band) - 8) <= 1
+            assert band.max() > 10
+    for backend in ("numpy", "native"):
+        player = effects.OfflineEffects(prepared, backend)
+        blocks = []
+        for start in range(0, 48000, 509):
+            stop = min(start + 509, 48000)
+            batch = [a for a in actions if start <= a.tick < stop]
+            blocks.append(
+                player.advance({"main": signal[start:stop]}, batch, start, stop)
+            )
+            if start <= 22016 < stop:
+                saved = effects.EffectSnapshot.model_validate_json(
+                    player.snapshot().model_dump_json()
+                )
+                player = effects.OfflineEffects(
+                    prepared, "native" if backend == "numpy" else "numpy"
+                )
+                player.restore(saved)
+        check_audio(tmp_path / f"chord-{backend}.wav", actual, np.vstack(blocks))
+
+
 def test_room_preserves_reflections_and_overlap_energy_at_both_decays(
     tmp_path: Path,
 ) -> None:

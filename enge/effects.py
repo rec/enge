@@ -255,7 +255,7 @@ class ProcessorState(BaseModel):
     base_delays: dict[str, ControlDelayState] = Field(default_factory=dict)
     alignment: dict[str, AlignmentState] = Field(default_factory=dict)
     control_delays: dict[str, ControlDelayState] = Field(default_factory=dict)
-    freeze_target: bool = False
+    freeze_target: bool | Literal[2] = False  # 2 pulses recapture before holding.
     reduction_db: float = 0.0
     ended_at: int | None = None
 
@@ -957,6 +957,10 @@ class OfflineEffects:
         elif isinstance(
             action, (audio_effects.CaptureAction, audio_effects.CaptureReleaseAction)
         ):
+            state = self._processors[action.processor]
+            if state.spectral_freeze is not None:
+                state.freeze_target = True if self.native_runtime is not None else 2
+                return
             if self.native_runtime is not None:
                 return
             release = isinstance(action, audio_effects.CaptureReleaseAction)
@@ -965,7 +969,6 @@ class OfflineEffects:
                     return
                 raise ValueError("Capture requires live input")
             processor = _processor(graph, action.processor)
-            state = self._processors[action.processor]
             if isinstance(
                 processor, (audio_effects.Follower, audio_effects.PitchTracker)
             ):
@@ -1034,7 +1037,8 @@ class OfflineEffects:
             state = self._processors[action.processor]
             if state.granulator is None and state.spectral_freeze is None:
                 raise ValueError("Freeze requires a granulator or spectral freeze")
-            state.freeze_target = action.frozen
+            if not action.frozen or state.freeze_target != 2:
+                state.freeze_target = action.frozen
         else:
             raise ValueError("Unknown effect action")
 
@@ -1393,16 +1397,20 @@ class OfflineEffects:
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.SpectralFreeze):
             assert state.spectral_freeze is not None
-            target = bool(
-                self.delayed.get((processor.name, "freeze"), float(state.freeze_target))
+            target = self.delayed.get(
+                (processor.name, "freeze"), float(state.freeze_target)
             )
+            if state.freeze_target == 2:
+                state.freeze_target = True
+            if target == 2:
+                state.spectral_freeze.frozen = False
             dry, wet, drained = spectral_freeze.process(
                 state.spectral_freeze,
                 ports["input"],
                 frame,
-                target,
+                bool(target),
                 ended["input"],
-                processor.octave_up,
+                processor.held_pitch_ratio(),
             )
             return (np.zeros_like(dry) if drained else _mix(dry, wet, mix), drained)
         if isinstance(processor, audio_effects.SpectralBlur):
@@ -2555,7 +2563,7 @@ def native_live_graph(
             ]
         elif isinstance(processor, audio_effects.SpectralFreeze):
             kinds.append(29)
-            parameters[node, 8] = float(processor.octave_up)
+            parameters[node, 8] = processor.held_pitch_ratio()
         elif isinstance(processor, audio_effects.SpectralBlur):
             kinds.append(40)
             parameters[node, [3, 4]] = [

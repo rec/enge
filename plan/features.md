@@ -91,12 +91,6 @@ restore halfway through a gesture.
    granulator's scheduling where possible. Let a pedal freeze the source
    while fingers move independently through it. Bound total grain count.
 
-## Effects worth combining
-
-| Effect | How it would work | What to listen for |
-| --- | --- | --- |
-| Rhythmic spectral capture | Capture a spectrum on selected onsets, transpose held bands to a chord and send alternating bands to tempo delays. | A drum loop generates a pitched accompaniment that changes on cue. |
-
 ## Audio restoration
 
 Start with records, tape transfers and field recordings. Let users switch

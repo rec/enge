@@ -61,14 +61,14 @@ def process(
     frame: int,
     freeze: bool,
     ended: bool,
-    octave_up: bool,
+    ratio: float,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     size = SPECTRAL_FREEZE_WINDOW_FRAMES
     dry, wet = spectral_transform.push_frame(state, source, frame, ended)
     next_frame = frame + 1
     has_input = spectral_transform.overlaps_input(state.end_frame, next_frame, size)
     if next_frame % SPECTRAL_FREEZE_HOP_FRAMES == 0:
-        _synthesize(state, next_frame, has_input, freeze, octave_up)
+        _synthesize(state, next_frame, has_input, freeze, ratio)
     return (
         dry,
         wet,
@@ -81,7 +81,7 @@ def _synthesize(
     next_frame: int,
     has_input: bool,
     freeze: bool,
-    octave_up: bool,
+    ratio: float,
 ) -> None:
     previous_frozen = state.frozen
     state.frozen = freeze and (has_input or previous_frozen)
@@ -95,23 +95,37 @@ def _synthesize(
         if state.frozen and not previous_frozen:
             step = phase - np.asarray(state.previous_phase)
             step = np.where(np.asarray(state.previous_magnitude) > 0, step, _BIN_STEP)
+            if ratio != 1:
+                # Unwrap around each bin's expected hop before scaling frequency.
+                turns = np.rint((_BIN_STEP - step) / (2 * np.pi))
+                step = (step + turns * (2 * np.pi)) * ratio
             state.phase_step = step.tolist()
-            state.held_phase = phase.tolist()
-            state.held_magnitude = magnitude.tolist()
+            held = phase.copy()
+            if ratio == 2:
+                held[1:] *= 2
+            state.held_phase = held.tolist()
+            state.held_magnitude = np.where(
+                np.abs(step) > np.pi * SPECTRAL_FREEZE_HOP_FRAMES, 0, magnitude
+            ).tolist()
         state.previous_phase = phase.tolist()
         state.previous_magnitude = magnitude.tolist()
-    if state.frozen and (previous_frozen or octave_up):
+    if state.frozen and (previous_frozen or ratio != 1):
         phase = np.asarray(state.held_phase)
         if previous_frozen:
             phase = (phase + np.asarray(state.phase_step)) % (2 * np.pi)
             state.held_phase = phase.tolist()
         magnitude = np.asarray(state.held_magnitude)
-        if octave_up:
+        if ratio != 1:
             bins = phase.shape[0]
-            stop = (bins + 1) // 2
+            indices = np.arange(bins)
+            targets = np.rint(indices * ratio).astype(int)
+            valid = targets < bins
+            if ratio != 2:
+                phase += np.pi * ((targets - indices) % 2)[:, None]
             spectrum = np.zeros(phase.shape, dtype=np.complex128)
-            spectrum[::2] = magnitude[:stop] * np.exp(2j * phase[:stop])
-            spectrum[0] = magnitude[0] * np.cos(phase[0])
+            np.add.at(
+                spectrum, targets[valid], magnitude[valid] * np.exp(1j * phase[valid])
+            )
         else:
             spectrum = magnitude * np.exp(1j * phase)
         spectrum[[0, -1]] = spectrum[[0, -1]].real

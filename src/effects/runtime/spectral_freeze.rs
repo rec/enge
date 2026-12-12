@@ -21,14 +21,14 @@ pub(super) struct SpectralFreeze {
     pub(super) held_magnitude: Array2<f64>,
     pub(super) phase_step: Array2<f64>,
     pub(super) frozen: bool,
-    octave_up: bool,
+    ratio: f64,
 }
 
 impl SpectralFreeze {
     pub(super) fn new(
         planner: &mut RealFftPlanner<f64>,
         channels: usize,
-        octave_up: bool,
+        ratio: f64,
     ) -> NativeResult<Self> {
         Ok(Self {
             transform: SpectralTransform::new(planner, channels)?,
@@ -38,7 +38,7 @@ impl SpectralFreeze {
             held_magnitude: Array2::zeros((BINS, channels)),
             phase_step: Array2::zeros((BINS, channels)),
             frozen: false,
-            octave_up,
+            ratio,
         })
     }
 
@@ -72,23 +72,33 @@ impl SpectralFreeze {
                     let phase = sample.arg();
                     let magnitude = sample.norm();
                     if self.frozen && !previous_frozen {
-                        self.phase_step[index] = if self.previous_magnitude[index] > 0.0 {
+                        let expected = TAU * HOP as f64 * bin as f64 / FRAMES as f64;
+                        let step = if self.previous_magnitude[index] > 0.0 {
                             phase - self.previous_phase[index]
                         } else {
-                            TAU * HOP as f64 * bin as f64 / FRAMES as f64
+                            expected
                         };
-                        self.held_phase[index] = phase;
-                        self.held_magnitude[index] = magnitude;
+                        let turns = ((expected - step) / TAU).round_ties_even();
+                        let shifted = (step + turns * TAU) * self.ratio;
+                        self.phase_step[index] = if self.ratio == 1.0 { step } else { shifted };
+                        self.held_phase[index] = if self.ratio == 2.0 && bin != 0 {
+                            2.0 * phase
+                        } else {
+                            phase
+                        };
+                        self.held_magnitude[index] =
+                            if self.ratio != 1.0 && shifted.abs() > TAU * HOP as f64 / 2.0 {
+                                0.0
+                            } else {
+                                magnitude
+                            };
                     }
                     self.previous_phase[index] = phase;
                     self.previous_magnitude[index] = magnitude;
                 }
             }
-            if self.frozen && (previous_frozen || self.octave_up) {
-                let factor = if self.octave_up { 2 } else { 1 };
-                if self.octave_up {
-                    self.transform.fft.spectrum.fill(Complex::new(0.0, 0.0));
-                }
+            if self.frozen && (previous_frozen || self.ratio != 1.0) {
+                self.transform.fft.spectrum.fill(Complex::new(0.0, 0.0));
                 for bin in 0..BINS {
                     let index = [bin, channel];
                     let mut phase = self.held_phase[index];
@@ -96,12 +106,13 @@ impl SpectralFreeze {
                         phase = (phase + self.phase_step[index]).rem_euclid(TAU);
                         self.held_phase[index] = phase;
                     }
-                    let target = bin * factor;
+                    let target = (bin as f64 * self.ratio).round_ties_even() as usize;
                     if let Some(value) = self.transform.fft.spectrum.get_mut(target) {
-                        if bin != 0 {
-                            phase *= factor as f64;
+                        // Preserve phase at the window center when changing bins.
+                        if self.ratio != 2.0 && target % 2 != bin % 2 {
+                            phase += TAU / 2.0;
                         }
-                        *value = Complex::from_polar(self.held_magnitude[index], phase);
+                        *value += Complex::from_polar(self.held_magnitude[index], phase);
                         if target == 0 || target == BINS - 1 {
                             value.im = 0.0;
                         }

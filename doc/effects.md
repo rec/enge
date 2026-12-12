@@ -72,6 +72,24 @@ audio and align the dry track by `room.latency_frames` before mixing.
 
 ```
 
+## Capture a chord
+
+Send a cue to each voice at selected frames. The default voices hold the
+original pitch, major third and fifth until another cue or a release.
+Alternating bands echo after a quarter and half beat, rounded to the nearest
+256 frames. At 48 kHz each delay can span up to 341 ms.
+
+```pycon
+>>> from enge.effect_recipes import rhythmic_spectral_capture
+>>> chord = effects.prepare(rhythmic_spectral_capture(120), 48000)
+>>> cues = [audio_effects.CaptureAction(tick=4800, ordinal=i,
+...         processor=f"voice{i}") for i in range(3)]
+>>> held = effects.process_audio(chord, {"main": stereo}, cues, backend="native")
+
+```
+
+Send `FreezeAction` with `frozen=False` to each voice to release it.
+
 ## Keep the tail
 
 `process_audio` returns the input length. For echoes and reverb, use one

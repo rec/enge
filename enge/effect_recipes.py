@@ -11,6 +11,84 @@ from ufor.time import Rate, Timebase
 from . import effects
 
 
+def rhythmic_spectral_capture(
+    bpm: float,
+    *,
+    intervals_cents: Sequence[float] = (0, 400, 700),
+    delay_beats: tuple[float, float] = (0.25, 0.5),
+    sample_rate: int = 48000,
+    maximum_block_frames: int = 1024,
+) -> audio_effects.EffectGraph:
+    """Hold a stereo chord and echo alternating octave bands at a fixed tempo.
+
+    Send CaptureAction to each voice at selected onsets. Release with
+    FreezeAction(frozen=False). Delays round to the nearest analysis hop.
+    """
+    if not intervals_cents:
+        raise ValueError("Provide at least one chord interval")
+    if not np.isfinite(bpm) or bpm <= 0 or sample_rate <= 0:
+        raise ValueError("Expected positive tempo and sample rate")
+    hop = audio_effects.SPECTRAL_FREEZE_HOP_FRAMES
+    size = audio_effects.SPECTRAL_FREEZE_WINDOW_FRAMES
+    delays = [round(b * 60 * sample_rate / (bpm * hop)) for b in delay_beats]
+    if len(delays) != 2 or not all(1 <= d <= 64 for d in delays):
+        raise ValueError("Choose two beat delays spanning 1 to 64 analysis hops")
+    voices = [
+        audio_effects.SpectralFreeze(name=f"voice{i}", transpose_cents=c)
+        for i, c in enumerate(intervals_cents)
+    ]
+    gain = float(-20 * np.log10(len(voices)))
+    chord = audio_effects.Mixer(
+        name="chord",
+        inputs=[audio_effects.MixerInput(name=v.name, gain_db=gain) for v in voices],
+    )
+    echo = audio_effects.SpectralDelay(
+        name="echo",
+        bands=[
+            audio_effects.SpectralDelayBand(
+                upper_bin=b, delay_hops=delays[i % 2], feedback=0.25
+            )
+            for i, b in enumerate((8, 16, 32, 64, 128, 256, size // 2 + 1))
+        ],
+    )
+    connections = [
+        audio_effects.Connection(
+            processor=echo.name,
+            port="input",
+            source=audio_effects.ProcessorSource(processor=chord.name),
+        )
+    ]
+    for voice in voices:
+        connections.extend(
+            [
+                audio_effects.Connection(
+                    processor=voice.name,
+                    port="input",
+                    source=audio_effects.InputSource(input="main"),
+                ),
+                audio_effects.Connection(
+                    processor=chord.name,
+                    port=voice.name,
+                    source=audio_effects.ProcessorSource(processor=voice.name),
+                ),
+            ]
+        )
+    return audio_effects.EffectGraph(
+        scope=audio_effects.AttachmentScope.master,
+        inputs=[
+            audio_effects.GraphInput(
+                name="main",
+                channels=["left", "right"],
+                source=audio_effects.MainStream(),
+            )
+        ],
+        processors=[*voices, chord, echo],
+        connections=connections,
+        output=audio_effects.ProcessorSource(processor=echo.name),
+        maximum_block_frames=maximum_block_frames,
+    )
+
+
 def hybrid_room(
     response: np.ndarray,
     sample_rate: int,
