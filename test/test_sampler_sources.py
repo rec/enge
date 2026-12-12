@@ -248,6 +248,56 @@ def test_grain_limit_and_pedal_freeze_across_notes(
     )
 
 
+def test_ringing_body_releases_grain_capacity_before_checkpoint(tmp_path: Path) -> None:
+    recording = np.zeros((1024, 1))
+    recording[384] = 0.25
+    raw = sample_score(frames=len(recording)).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["maximum_grains"] = 1
+    slot = body["slots"][0]
+    slot["source"] = {
+        "kind": "granular",
+        "slice": slot.pop("slice"),
+        "duration_seconds": 0.016,
+        "density_hz": 0.5,
+    }
+    slot["channels"] = [{"input": "mono", "output": "left", "gain": 1}]
+    slot["envelope"] = {
+        "initial": 1,
+        "segments": [{"duration": 0, "to": 1}],
+        "release": [{"duration": 0, "to": 0}],
+    }
+    slot["processing"] = {
+        "modal_bank": {"modes": [{"frequency_hz": 440, "gain": 1, "decay_seconds": 1}]}
+    }
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw), {"asset": recording}
+    )
+    # Each strike falls on the maximum of a 768-frame Hann grain.
+    # At the checkpoint the first mode is ringing and the second grain
+    # has launched but has not reached the strike yet.
+    expected = np.zeros((48000, 2))
+    for frame in (384, 984):
+        time = np.arange(len(expected) - frame) / 48000
+        expected[frame:, 0] += 0.25 * np.cos(2 * np.pi * 440 * time) * 0.001**time
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0, ordinal=0, part="main", trigger_id="a", key=69, pitch_hz=440
+            ),
+            Release(tick=440, ordinal=0, part="main", trigger_id="a"),
+            Trigger(
+                tick=600, ordinal=0, part="main", trigger_id="b", key=69, pitch_hz=440
+            ),
+        ],
+        expected,
+        700,
+    )
+
+
 def test_analyzed_note_round_trips_through_portable_partials(tmp_path: Path) -> None:
     time = np.arange(48000) / 48000
     note = 0.3 * np.cos(2 * np.pi * 333 * time + 0.1 * np.sin(10 * time))

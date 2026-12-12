@@ -1838,6 +1838,13 @@ class OfflineSampler:
                 complete = False
                 if offset < frames:
                     renderer.ringing = True
+                    # The modal tail no longer reads the source. Its grains
+                    # must not occupy capacity in the next checkpoint.
+                    if (
+                        isinstance(renderer, sampler.GeneratedVoiceRenderer)
+                        and renderer.grain_voice is not None
+                    ):
+                        renderer.grain_voice.grains.clear()
                     size = frames - offset
                     position = start + offset
                     slot_values = self.controls.values(

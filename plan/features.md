@@ -64,13 +64,6 @@ Keep device timestamps and transport in the host. A useful first integration
 test is to capture a phrase live, replay it in different block sizes and
 restore halfway through a gesture.
 
-## New instruments and extensions
-
-1. **Playable granular sampler.** Give each held note its own read position,
-   pitch and grain envelope over one shared recording. Use the existing
-   granulator's scheduling where possible. Let a pedal freeze the source
-   while fingers move independently through it. Bound total grain count.
-
 ## Analysis, research and exchange
 
 - **Exchange edits with a DAW.** Start with aligned Broadcast WAV stems,
