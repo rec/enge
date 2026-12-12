@@ -1,9 +1,13 @@
 //! Project a validated uFor arrangement into enge's offline render inputs.
 
+use numpy::{IntoPyArray, PyArray1};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ufor::arrangement::ports::{NormalizeMode, OutputBinding};
 use ufor::arrangement::{PartScore, PortStream};
+use ufor::automation::{self, ArrangementGainTarget, AutomationTarget};
 use ufor::codec::{self, Format};
 use ufor::envelfo::PreparationLimits;
 use ufor::error::Error;
@@ -12,13 +16,53 @@ use ufor::library::Library;
 use ufor::score::Score;
 use ufor::time::{TickRange, convert_tick_exact};
 
+#[pyclass(frozen)]
+pub(crate) struct ArrangementGain {
+    curve: automation::Automation,
+    timeline: TickRange,
+    source_start: i64,
+}
+
+#[pymethods]
+impl ArrangementGain {
+    fn values<'py>(
+        &self,
+        py: Python<'py>,
+        start: i64,
+        end: i64,
+        declared: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(start.abs_diff(end) as usize)
+            .map_err(|_| PyValueError::new_err("Arrangement gain block is too large"))?;
+        for frame in start..end {
+            let value = if (self.timeline.start()..self.timeline.end()).contains(&frame) {
+                let tick = self.source_start + (frame - self.timeline.start());
+                let automation::Value::Number(value) = self
+                    .curve
+                    .evaluate(tick, Some(automation::Value::Number(declared)))
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                else {
+                    return Err(PyValueError::new_err("Expected numeric arrangement gain"));
+                };
+                value
+            } else {
+                declared
+            };
+            values.push(value);
+        }
+        Ok(values.into_pyarray(py))
+    }
+}
+
 pub(crate) fn prepare(
     library: &Library,
     selector: &str,
-    output: &str,
+    outputs: Vec<String>,
     start: i64,
     end: Option<i64>,
-) -> Result<String, Error> {
+) -> Result<(String, Vec<ArrangementGain>), Error> {
     let selector = selector.parse()?;
     let entry = library.resolve(&selector)?;
     let limits = PreparationLimits::default();
@@ -28,11 +72,10 @@ pub(crate) fn prepare(
     let body = score.body();
     if !score.inputs().is_empty()
         || !score.parameters().is_empty()
-        || !body.control_clips.is_empty()
         || body.parts.iter().any(|part| !part.parameters.is_empty())
     {
         return Err(invalid(
-            "Offline arrangements require embedded events and static, unparameterized routing",
+            "Offline arrangements require embedded events without parameter overrides",
         ));
     }
 
@@ -47,10 +90,13 @@ pub(crate) fn prepare(
         };
         if !matches!(
             definition,
-            Score::Instrument(_) | Score::SynthInstrument(_) | Score::Sequence(_)
+            Score::Instrument(_)
+                | Score::SynthInstrument(_)
+                | Score::Sequence(_)
+                | Score::Automation(_)
         ) {
             return Err(invalid(
-                "Offline arrangement parts must be samplers, synths, or stored sequences",
+                "Offline arrangements support samplers, synths, automation and stored sequences",
             ));
         }
         parts.insert(part.name.as_str(), (identity, definition));
@@ -58,8 +104,42 @@ pub(crate) fn prepare(
     let graph = score.resolve_streams(entry.key(), limits, |containing, reference| {
         library.resolve_reference(containing, reference)
     })?;
-    let output = Identifier::new(output.into())?;
-    let contract = graph.output(&[], &output)?;
+    let mut gains = Vec::new();
+    let mut lanes = BTreeMap::new();
+    for clip in &body.control_clips {
+        let Score::Automation(control) = parts[clip.source().part.as_str()].1 else {
+            return Err(invalid("Expected an automation part"));
+        };
+        let AutomationTarget::Arrangement(target) = control.body().target() else {
+            return Err(invalid(
+                "Only clip, route and bus gain automation is supported",
+            ));
+        };
+        if control.timebase().rate() != score.timebase().rate() {
+            return Err(invalid(
+                "Arrangement and automation sample rates must match",
+            ));
+        }
+        let placement = clip.prepare(control, score.timebase())?;
+        let timeline = placement.timeline();
+        let source = placement
+            .source_request(timeline)?
+            .expect("complete placement");
+        lanes.insert(target, gains.len());
+        gains.push(ArrangementGain {
+            curve: control.body().clone(),
+            timeline,
+            source_start: source.start(),
+        });
+    }
+    let outputs = outputs
+        .into_iter()
+        .map(Identifier::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = outputs
+        .first()
+        .ok_or_else(|| invalid("Select at least one arrangement output"))?;
+    let contract = graph.output(&[], first)?;
     let PortStream::Audio(stream) = contract.stream else {
         return Err(invalid("Offline arrangement output must be stereo audio"));
     };
@@ -70,12 +150,25 @@ pub(crate) fn prepare(
         .rate
         .integer_hz()
         .ok_or_else(|| invalid("Offline arrangement output requires an integer sample rate"))?;
-    let (_, extent_end) = graph.extent(&[], &output)?;
+    let (_, extent_end) = graph.extent(&[], first)?;
+    for output in &outputs[1..] {
+        let other = graph.output(&[], output)?;
+        if other.rate != contract.rate
+            || !matches!(other.stream, PortStream::Audio(a) if a.channels == stream.channels)
+        {
+            return Err(invalid("Stem sample rates and stereo channels must match"));
+        }
+        if end.is_none() && graph.extent(&[], output)?.1 != extent_end {
+            return Err(invalid(
+                "Different stem extents require an explicit end frame",
+            ));
+        }
+    }
     let end = end
         .or(extent_end)
         .ok_or_else(|| invalid("An unbounded output requires an explicit end frame"))?;
     let window = TickRange::new(start, end)?;
-    let selected = Some(std::slice::from_ref(&output));
+    let selected = Some(outputs.as_slice());
     let windows = graph.evaluation_windows(window, selected)?;
     let mut deliveries = BTreeMap::<String, Vec<_>>::new();
     for mut delivery in graph.performance_trace(window, selected)? {
@@ -99,6 +192,9 @@ pub(crate) fn prepare(
             return Err(invalid("Arrangement and part sample rates must match"));
         }
         let (identity, definition) = parts[part];
+        if matches!(definition, Score::Automation(_)) {
+            continue;
+        }
         let mut origin = entry.content_origin().unwrap_or(entry.key());
         let materialized;
         let definition = if let Some(identity) = identity {
@@ -134,106 +230,119 @@ pub(crate) fn prepare(
         );
     }
 
-    let binding = &score
-        .outputs()
-        .iter()
-        .find(|port| port.name == output)
-        .expect("validated arrangement output")
-        .binding;
-    let (source, gain, clips, buses) = match binding {
-        OutputBinding::Part(part) => (
-            &output,
-            1.0,
-            vec![clip(&part.part, &output, start, start, end, 1.0)],
-            Vec::new(),
-        ),
-        OutputBinding::Mix(mix) => {
-            if mix.normalize != NormalizeMode::None {
-                return Err(invalid(
-                    "Offline arrangement output normalization is unsupported",
-                ));
+    let mut used = BTreeSet::new();
+    let mut stems = BTreeMap::new();
+    let mut clips = Vec::new();
+    for output in &outputs {
+        let binding = &score
+            .outputs()
+            .iter()
+            .find(|port| &port.name == output)
+            .expect("validated arrangement output")
+            .binding;
+        match binding {
+            OutputBinding::Part(part) => {
+                // Keep forwarded outputs outside the track and bus namespace.
+                let source = format!("root/{}", output.as_str());
+                clips.push(clip(&part.part, &source, start, start, end, 1.0, None));
+                stems.insert(output, json!({"source": source, "gain": 1.0}));
             }
-            let source = mix
-                .track
-                .as_ref()
-                .or(mix.bus.as_ref())
-                .expect("validated mix");
-            let mut used = BTreeSet::from([source]);
-            for bus in body.bus_order().iter().rev() {
-                if used.contains(bus) {
-                    used.extend(
-                        body.routes
-                            .iter()
-                            .filter(|r| r.destination == *bus)
-                            .map(|r| &r.source),
-                    );
+            OutputBinding::Mix(mix) => {
+                if mix.normalize != NormalizeMode::None {
+                    return Err(invalid(
+                        "Offline arrangement output normalization is unsupported",
+                    ));
                 }
+                let source = mix
+                    .track
+                    .as_ref()
+                    .or(mix.bus.as_ref())
+                    .expect("validated mix");
+                used.insert(source);
+                stems.insert(output, json!({"source": source, "gain": mix.gain}));
             }
-            let clips = body
-                .clips
-                .iter()
-                .filter_map(|placement| {
-                    if !used.contains(&placement.track) {
-                        return None;
-                    }
-                    let first = start.max(placement.timeline_start);
-                    let last = end.min(
-                        placement.timeline_start + (placement.source_end - placement.source_start),
-                    );
-                    (first < last).then(|| {
-                        clip(
-                            &placement.source.part,
-                            &placement.track,
-                            placement.source_start + (first - placement.timeline_start),
-                            first,
-                            last,
-                            placement.gain,
-                        )
-                    })
-                })
-                .collect();
-            let buses = body
-                .bus_order()
-                .iter()
-                .filter(|name| used.contains(name))
-                .map(|name| {
-                    let bus = body
-                        .buses
-                        .iter()
-                        .find(|bus| bus.name == *name)
-                        .expect("validated bus");
-                    let routes = body
-                        .routes
-                        .iter()
-                        .filter(|route| route.destination == *name)
-                        .collect::<Vec<_>>();
-                    json!({"name": name, "gain": bus.gain, "routes": routes})
-                })
-                .collect();
-            (source, mix.gain, clips, buses)
         }
-    };
-    Ok(json!({
-        "sample_rate": sample_rate,
-        "channels": stream.channels,
-        "start": start,
-        "end": end,
-        "output": source,
-        "gain": gain,
-        "instances": instances,
-        "clips": clips,
-        "buses": buses,
-    })
-    .to_string())
+    }
+    for bus in body.bus_order().iter().rev() {
+        if used.contains(bus) {
+            used.extend(
+                body.routes
+                    .iter()
+                    .filter(|r| r.destination == *bus)
+                    .map(|r| &r.source),
+            );
+        }
+    }
+    clips.extend(body.clips.iter().filter_map(|placement| {
+        if !used.contains(&placement.track) {
+            return None;
+        }
+        let first = start.max(placement.timeline_start);
+        let last =
+            end.min(placement.timeline_start + (placement.source_end - placement.source_start));
+        (first < last).then(|| {
+            clip(
+                &placement.source.part,
+                placement.track.as_str(),
+                placement.source_start + (first - placement.timeline_start),
+                first,
+                last,
+                placement.gain,
+                lanes.get(&ArrangementGainTarget::Clip {
+                    name: placement.name.clone(),
+                }),
+            )
+        })
+    }));
+    let buses = body
+        .bus_order()
+        .iter()
+        .filter(|name| used.contains(name))
+        .map(|name| {
+            let bus = body
+                .buses
+                .iter()
+                .find(|bus| bus.name == *name)
+                .expect("validated bus");
+            let routes = body
+                .routes
+                .iter()
+                .filter(|route| route.destination == *name)
+                .map(|r| {
+                    json!({"source": r.source, "gain": r.gain,
+                    "lane": lanes.get(&ArrangementGainTarget::Route {
+                        name: r.source.clone(), destination: r.destination.clone()
+                    })})
+                })
+                .collect::<Vec<_>>();
+            json!({"name": name, "gain": bus.gain, "routes": routes,
+                        "lane": lanes.get(&ArrangementGainTarget::Bus { name: name.clone() })})
+        })
+        .collect::<Vec<_>>();
+    Ok((
+        json!({
+            "sample_rate": sample_rate,
+            "channels": stream.channels,
+            "start": start,
+            "end": end,
+            "outputs": stems,
+            "instances": instances,
+            "clips": clips,
+            "buses": buses,
+        })
+        .to_string(),
+        gains,
+    ))
 }
 
 fn clip(
     part: &Identifier,
-    track: &Identifier,
+    track: &str,
     source: i64,
     start: i64,
     end: i64,
     gain: f64,
+    lane: Option<&usize>,
 ) -> Value {
     json!({
         "part": format!("root/{}", part.as_str()),
@@ -242,6 +351,7 @@ fn clip(
         "start": start,
         "end": end,
         "gain": gain,
+        "lane": lane,
     })
 }
 

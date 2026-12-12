@@ -221,6 +221,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<band_limited::Wavetable>()?;
     module.add_class::<performance::PreparedMidiBindings>()?;
     module.add_class::<score_library::PreparedScoreLibrary>()?;
+    module.add_class::<arrangement::ArrangementGain>()?;
     module.add_class::<performance::MidiHeldNotes>()?;
     module.add_class::<performance::MidiFileClock>()?;
     module.add_class::<performance::PreparedOscillator>()?;

@@ -29,7 +29,7 @@ from enge import _native, fm, live, noise, sample_instrument, synth
 from enge.midi import MidiPerformance, read_midi
 from enge.performance import MidiConverter
 from enge.presets import Patch
-from enge.render import render_arrangement, render_midi, write_flac
+from enge.render import render_arrangement, render_midi, render_stems, write_flac
 
 
 def decode(path: Path) -> np.ndarray:
@@ -117,6 +117,19 @@ def test_arrangement_renders_independent_instances_and_preroll(
     leaf_document["inputs"][0]["stream"]["timebase"] = "events"
     audio = {"timebase": "audio", "channels": ["left", "right"]}
     binding = {"bus": "master", "start": 0, "end": 52800, "gain": 0.5}
+    stream = {
+        "family": "sampled",
+        "quantity": "audio_amplitude",
+        "unit": "full_scale",
+        **audio,
+    }
+    outputs: list[dict[str, object]] = [
+        {"name": "stereo", "binding": binding, "stream": stream}
+    ]
+    parts: list[dict[str, object]] = [{"name": "notes", "score": sequence}]
+    for name in ("one", "two", "layer"):
+        parts.append({"name": name, "score": {"path": "leaf.toml", "sha256": "a" * 64}})
+    controls: list[dict[str, object]] = []
     arrangement = {
         "format": "recs",
         "version": 4,
@@ -124,27 +137,11 @@ def test_arrangement_renders_independent_instances_and_preroll(
         "name": "session",
         "title": "Session",
         "timebases": [{"name": "audio", "rate": {"numerator": 48000}}],
-        "outputs": [
-            {
-                "name": "stereo",
-                "binding": binding,
-                "stream": {
-                    "family": "sampled",
-                    "quantity": "audio_amplitude",
-                    "unit": "full_scale",
-                    **audio,
-                },
-            }
-        ],
+        "outputs": outputs,
         "body": {
             "timebase": "audio",
-            "parts": [
-                {"name": "notes", "score": sequence},
-                *[
-                    {"name": n, "score": {"path": "leaf.toml", "sha256": "a" * 64}}
-                    for n in ("one", "two", "layer")
-                ],
-            ],
+            "parts": parts,
+            "control_clips": controls,
             "connections": [
                 {
                     "source": {"part": "notes", "output": "events"},
@@ -233,11 +230,134 @@ def test_arrangement_renders_independent_instances_and_preroll(
         check_audio(destination.with_suffix(".wav"), decode(destination), expected)
     assert loaded == (["music:/leaf.toml"] * 2 if engine == "sampler" else [])
 
+    if engine == "sampler":
+        loaded.clear()
+        for name, target, interpolation in [
+            ("fade", {"kind": "clip", "name": "a"}, "linear"),
+            ("send", {"kind": "route", "name": "wet", "destination": "pre"}, "hold"),
+            ("return", {"kind": "bus", "name": "pre"}, "equal_power"),
+        ]:
+            parts.append(
+                {"name": name, "score": gain_score(name, target, interpolation)}
+            )
+            controls.append(
+                {
+                    "name": name,
+                    "source": {"part": name, "output": "control"},
+                    "source_start": 1000,
+                    "source_end": 41000,
+                    "timeline_start": 2000,
+                }
+            )
+        dry_binding = {"track": "dry", "gain": 0.0625, "start": 0, "end": 52800}
+        wet_binding = {"bus": "pre", "gain": 0.125, "start": 0, "end": 52800}
+        outputs.append({"name": "direct", "stream": stream, "binding": dry_binding})
+        outputs.append({"name": "returning", "stream": stream, "binding": wet_binding})
+        paths = {n: tmp_path / f"{n}.flac" for n in ("direct", "returning", "stereo")}
+        # Source tick is timeline frame minus 1000. The excerpt starts mid-ramp.
+        direct = np.zeros_like(expected)
+        direct[:9600] = (
+            actual_leaf[7200:16800] * (np.arange(3800, 13400) / 32000)[:, None]
+        )
+        direct[19200:43200] = actual_leaf * 0.25
+        direct[40200:42600] += actual_leaf[960:3360] * 0.5
+        direct *= 0.0625
+        wet = np.zeros_like(expected)
+        ticks = np.arange(23000, 47000)
+        route = np.where(ticks < 32000, 0.25, 1)
+        bus = np.sqrt(np.minimum(ticks / 32000, 1))
+        wet[19200:43200] = (
+            actual_leaf * np.where(ticks < 41000, route * bus, 0.25)[:, None] * 0.125
+        )
+        for size in (997, 4000):
+            reports = render_stems(
+                library(),
+                "music:/arrangement.toml",
+                paths,
+                start=4800,
+                block_size=size,
+                load_samples=load,
+            )
+            assert all(r.frames == 48000 and r.notes == 3 for r in reports.values())
+            for name, reference in (
+                ("direct", direct),
+                ("returning", wet),
+                ("stereo", direct + wet),
+            ):
+                check_audio(
+                    paths[name].with_suffix(".wav"),
+                    decode(paths[name]),
+                    reference,
+                    atol=6e-8,
+                )
+            np.testing.assert_allclose(
+                decode(paths["direct"]) + decode(paths["returning"]),
+                decode(paths["stereo"]),
+                atol=1.2e-7,
+            )
+        assert loaded == ["music:/leaf.toml"] * 2
+        originals = {n: p.read_bytes() for n, p in paths.items()}
+        with pytest.raises(ValueError, match="distinct"):
+            render_stems(
+                library(), "music:/arrangement.toml", dict.fromkeys(paths, destination)
+            )
+        wet_binding["end"] = 48000
+        with pytest.raises(ValueError, match="explicit end"):
+            render_stems(library(), "music:/arrangement.toml", paths)
+        wet_binding["end"] = 52800
+        wet_binding["gain"] = 100
+        with pytest.raises(ValueError, match="headroom"):
+            render_stems(library(), "music:/arrangement.toml", paths, load_samples=load)
+        assert all(p.read_bytes() == originals[n] for n, p in paths.items())
+
     binding["normalize"] = "limit"
     original = destination.read_bytes()
     with pytest.raises(ValueError, match="normalization is unsupported"):
         render_arrangement(library(), "music:/arrangement.toml", "stereo", destination)
     assert destination.read_bytes() == original
+
+
+def gain_score(
+    name: str, target: dict[str, str], interpolation: str
+) -> dict[str, object]:
+    return {
+        "format": "recs",
+        "version": 4,
+        "kind": "automation",
+        "name": name,
+        "title": name,
+        "timebases": [{"name": "audio", "rate": {"numerator": 48000}}],
+        "outputs": [
+            {
+                "name": "control",
+                "binding": {"control": True},
+                "stream": {
+                    "family": "control",
+                    "timebase": "audio",
+                    "quantity": "gain",
+                    "scope": "part",
+                    "unit": "ratio",
+                },
+            }
+        ],
+        "body": {
+            "quantity": "gain",
+            "scope": "part",
+            "unit": "ratio",
+            "target": target,
+            "default": 0,
+            "curves": [
+                {
+                    "name": "level",
+                    "unit": "ratio",
+                    "at": 0,
+                    "initial": 0.25 if interpolation == "hold" else 0,
+                    "interpolation": interpolation,
+                    "segments": [{"duration": 32000, "to": 1}],
+                }
+            ],
+        },
+    }
 
 
 @pytest.mark.parametrize("engine", ["synth", "fm", "noise"])

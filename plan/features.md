@@ -36,15 +36,14 @@ Show the noise floor and withhold decay estimates when the usable range is
 too short. Test the round trip through a known delay, filter and synthetic
 reflection before trying real rooms.
 
-### 3. Automate a mix and export synchronized stems
+### 3. Automate effects and export processed stems
 
-Start with track and bus gain rides in arrangements. Preserve ramps already
-in progress when rendering an excerpt. Then add pan, effect parameters and
-named cue ranges. A user should be able to export a chorus and hear the same
-delay repeats as at that point in the full song.
+Add pan, effect parameters and named cue ranges. A user should be able
+to export a chorus and hear the same delay repeats as at that point in
+the full song.
 
-After per-instrument taps land, export dry tracks, processed tracks, shared
-returns and the mix on one timeline. Keep sidechain sources active even when
+After per-instrument taps land, expose dry tracks, processed tracks and shared
+returns as named outputs. Keep sidechain sources active even when
 their audio is absent from an export. Include a common tail cutoff and a
 channel manifest. Verify that stems sum to the mix before nonlinear master
 processing. Print the mastered mix separately.

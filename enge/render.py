@@ -4,7 +4,7 @@ import subprocess
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from io import BufferedReader
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,24 +49,39 @@ class _ArrangementPart(BaseModel, frozen=True):
     events: list[PerformanceEvent]
 
 
-class _ArrangementClip(BaseModel, frozen=True):
+class _MixGain(BaseModel, frozen=True):
+    gain: float
+    lane: int | None
+
+    def apply(
+        self, audio: np.ndarray, start: int, gains: list[_native.ArrangementGain]
+    ) -> np.ndarray:
+        if self.lane is None:
+            return audio if self.gain == 1 else audio * self.gain
+        values = gains[self.lane].values(start, start + len(audio), self.gain)
+        return audio * values[:, None]
+
+
+class _ArrangementClip(_MixGain):
     part: str
     track: str
     source_start: int
     start: int
     end: int
-    gain: float
 
 
-class _BusRoute(BaseModel, frozen=True):
+class _BusRoute(_MixGain):
+    source: str
+
+
+class _ArrangementBus(_MixGain):
+    name: str
+    routes: list[_BusRoute]
+
+
+class _Stem(BaseModel, frozen=True):
     source: str
     gain: float
-
-
-class _ArrangementBus(BaseModel, frozen=True):
-    name: str
-    gain: float
-    routes: list[_BusRoute]
 
 
 class _ArrangementRender(BaseModel, frozen=True):
@@ -74,8 +89,7 @@ class _ArrangementRender(BaseModel, frozen=True):
     channels: list[str]
     start: int
     end: int
-    output: str
-    gain: float
+    outputs: dict[str, _Stem]
     instances: dict[str, _ArrangementPart]
     clips: list[_ArrangementClip]
     buses: list[_ArrangementBus]
@@ -102,28 +116,65 @@ def render_arrangement(
     library identity of the score that owns the assets. The loader verifies
     the source bytes against the score's asset pins before decoding.
     """
+    return render_stems(
+        library,
+        selector,
+        {output: destination},
+        start=start,
+        end=end,
+        block_size=block_size,
+        backend=backend,
+        load_samples=load_samples,
+    )[output]
+
+
+def render_stems(
+    library: Library | Path | _native.PreparedScoreLibrary,
+    selector: str,
+    destinations: dict[str, Path],
+    *,
+    start: int = 0,
+    end: int | None = None,
+    block_size: int = 4096,
+    backend: Literal["numpy", "native"] = "native",
+    load_samples: Callable[
+        [str, instrument.SampleInstrumentScore], dict[str, np.ndarray]
+    ]
+    | None = None,
+) -> dict[str, RenderReport]:
+    """Render stereo outputs together. Notes and elapsed time cover the full job."""
+    paths = {p.resolve() for p in destinations.values()}
+    if not paths or len(paths) != len(destinations):
+        raise ValueError("Provide distinct FLAC paths for the selected outputs")
+    if any(p.is_dir() or paths.intersection(p.parents) for p in paths):
+        raise ValueError("Stem destinations must be files, not directories")
     if type(block_size) is not int or block_size <= 0:
         raise ValueError("Arrangement block size must be a positive integer")
     started = perf_counter()
-    document = prepare_library(library).prepare_arrangement(
-        selector, output, start, end
+    document, gains = prepare_library(library).prepare_arrangement(
+        selector, list(destinations), start, end
     )
     plan = _ArrangementRender.model_validate_json(document)
     with TemporaryDirectory(prefix="enge-arrangement-") as directory:
         files = _render_arrangement_parts(
             plan, Path(directory), block_size, backend, load_samples
         )
-        with closing(_arrangement_blocks(plan, files, block_size)) as blocks:
-            peak = write_flac(blocks, destination, plan.sample_rate)
-    return RenderReport(
-        frames=plan.end - plan.start,
-        sample_rate=plan.sample_rate,
-        notes=sum(
-            isinstance(e, Trigger) for p in plan.instances.values() for e in p.events
-        ),
-        peak=peak,
-        elapsed_seconds=perf_counter() - started,
+        with closing(_arrangement_blocks(plan, files, block_size, gains)) as blocks:
+            peaks = _write_flacs(blocks, destinations, plan.sample_rate)
+    elapsed = perf_counter() - started
+    notes = sum(
+        isinstance(e, Trigger) for p in plan.instances.values() for e in p.events
     )
+    return {
+        name: RenderReport(
+            frames=plan.end - plan.start,
+            sample_rate=plan.sample_rate,
+            notes=notes,
+            peak=peak,
+            elapsed_seconds=elapsed,
+        )
+        for name, peak in peaks.items()
+    }
 
 
 def render_midi(
@@ -292,42 +343,67 @@ def write_flac(
     blocks: Iterable[np.ndarray], destination: Path, sample_rate: int = 48000
 ) -> float:
     """Encode float64 stereo blocks as lossless 24-bit PCM; return pre-PCM peak."""
-    peak = 0.0
-    with atomic_output(destination) as temporary:
-        command = [
-            "flac",
-            "--silent",
-            "--force",
-            "--force-raw-format",
-            "--endian=little",
-            "--sign=signed",
-            "--channels=2",
-            "--bps=24",
-            f"--sample-rate={sample_rate}",
-            "--output-name",
-            str(temporary),
-            "-",
-        ]
-        with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-            assert encoder.stdin is not None
-            for block in blocks:
+    return _write_flacs(
+        ({"main": b} for b in blocks), {"main": destination}, sample_rate
+    )["main"]
+
+
+def _write_flacs(
+    blocks: Iterable[dict[str, np.ndarray]],
+    destinations: dict[str, Path],
+    sample_rate: int,
+) -> dict[str, float]:
+    peaks = dict.fromkeys(destinations, 0.0)
+    with ExitStack() as files, ExitStack() as processes:
+        encoders = {}
+        for name, destination in destinations.items():
+            temporary = files.enter_context(atomic_output(destination))
+            encoders[name] = processes.enter_context(
+                subprocess.Popen(
+                    _flac_command(temporary, sample_rate), stdin=subprocess.PIPE
+                )
+            )
+        for batch in blocks:
+            for name, block in batch.items():
+                encoder = encoders[name]
+                assert encoder.stdin is not None
                 if block.ndim != 2 or block.shape[1] != 2:
                     raise ValueError("FLAC input must be finite stereo audio")
-                # Bound conversion scratch even when the caller provides a whole song.
                 for start in range(0, len(block), 16384):
                     chunk = block[start : start + 16384]
                     level = float(np.max(np.abs(chunk)))
                     if not np.isfinite(level):
                         raise ValueError("FLAC input must be finite stereo audio")
-                    peak = max(peak, level)
-                    if peak > 1:
-                        raise ValueError(f"Audio exceeds PCM headroom: peak {peak}")
+                    peaks[name] = max(peaks[name], level)
+                    if level > 1:
+                        raise ValueError(
+                            f"Audio exceeds PCM headroom: peak {level} in {name}"
+                        )
                     scaled = np.rint(chunk * (2**23 - 1))
                     pcm = scaled.astype("<i4", order="C")
                     encoder.stdin.write(pcm.view(np.uint8).reshape(-1, 4)[:, :3].copy())
-        if encoder.returncode:
-            raise subprocess.CalledProcessError(encoder.returncode, command)
-    return peak
+        processes.close()
+        for encoder in encoders.values():
+            if encoder.returncode:
+                raise subprocess.CalledProcessError(encoder.returncode, encoder.args)
+    return peaks
+
+
+def _flac_command(temporary: Path, sample_rate: int) -> list[str]:
+    return [
+        "flac",
+        "--silent",
+        "--force",
+        "--force-raw-format",
+        "--endian=little",
+        "--sign=signed",
+        "--channels=2",
+        "--bps=24",
+        f"--sample-rate={sample_rate}",
+        "--output-name",
+        str(temporary),
+        "-",
+    ]
 
 
 def _synth_renderer(
@@ -444,11 +520,14 @@ def _render_arrangement_parts(
 
 
 def _arrangement_blocks(
-    plan: _ArrangementRender, files: dict[str, Path], block_size: int
-) -> Generator[np.ndarray]:
+    plan: _ArrangementRender,
+    files: dict[str, Path],
+    block_size: int,
+    gains: list[_native.ArrangementGain],
+) -> Generator[dict[str, np.ndarray]]:
     readers: OrderedDict[Path, BufferedReader] = OrderedDict()
     try:
-        yield from _mix_blocks(plan, files, block_size, readers)
+        yield from _mix_blocks(plan, files, block_size, readers, gains)
     finally:
         for reader in readers.values():
             reader.close()
@@ -459,7 +538,8 @@ def _mix_blocks(
     files: dict[str, Path],
     block_size: int,
     readers: OrderedDict[Path, BufferedReader],
-) -> Generator[np.ndarray]:
+    gains: list[_native.ArrangementGain],
+) -> Generator[dict[str, np.ndarray]]:
     frame_bytes = np.dtype(np.float64).itemsize * 2
     upcoming = sorted(enumerate(plan.clips), key=lambda x: x[1].start)
     cursor = 0
@@ -501,21 +581,22 @@ def _mix_blocks(
                 previous = region
             if clip.track not in mixed:
                 mixed[clip.track] = np.zeros(shape)
-            mixed[clip.track][first - start : last - start] += (
-                samples if clip.gain == 1 else samples * clip.gain
+            mixed[clip.track][first - start : last - start] += clip.apply(
+                samples, first, gains
             )
         for bus in plan.buses:
             audio = np.zeros(shape)
             for route in bus.routes:
                 if route.source in mixed:
-                    source = mixed[route.source]
-                    audio += source if route.gain == 1 else source * route.gain
-            if bus.gain != 1:
-                audio *= bus.gain
-            mixed[bus.name] = audio
-        audio = mixed.get(plan.output)
-        if audio is None:
-            audio = np.zeros(shape)
-        elif plan.gain != 1:
-            audio *= plan.gain
-        yield audio
+                    audio += route.apply(mixed[route.source], start, gains)
+                elif route.lane is not None:
+                    # Check the curve even when the source track is silent.
+                    gains[route.lane].values(start, end, route.gain)
+            mixed[bus.name] = bus.apply(audio, start, gains)
+        stems = {}
+        for name, stem in plan.outputs.items():
+            audio = mixed.get(stem.source)
+            if audio is None:
+                audio = np.zeros(shape)
+            stems[name] = audio if stem.gain == 1 else audio * stem.gain
+        yield stems
