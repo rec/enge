@@ -100,11 +100,6 @@ or the ends of notes, the repair is taking too much away.
 
 ### Verify and document each repair
 
-Keep the original untouched. Export the repaired copy with the processing
-record described below. Include source frame ranges, channels, noise-profile
-selections and which spans were reconstructed. Distinguish observed defects
-from estimated replacement audio in any forensic report.
-
 Test on clean speech, percussion and sustained music with known defects
 added. Measure missed defects, false detections and error against the clean
 recording. Check local repairs leave unselected samples unchanged after
@@ -119,10 +114,6 @@ transfers to catch lost detail that synthetic tests miss.
   abrupt spectral change and repeated-audio candidates to original frame
   ranges. Let reviewers annotate, reject and export observations. A flagged
   discontinuity alone cannot establish that a recording was edited.
-- **Keep a reproducible processing record.** Save input hashes, channel
-  order, sample rates, calibration, software versions, settings, seeds and
-  every edit's source coordinates alongside a derivative. Export measurements
-  as CSV and the processing record as JSON. Leave originals untouched.
 - **Run blind listening comparisons.** Prepare randomized, level-matched
   A/B/X trials with a shared loop range and synchronized switching. Keep the
   answer key separate from the playback cues. Export trial order and responses

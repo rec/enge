@@ -3,6 +3,7 @@
 Use floating-point audio at 48 kHz with one column per channel. Keep the
 original. Listen to the removed sound before accepting a repair.
 For wow, flutter or channel delay, see [Correct a tape transfer](tape.md).
+When finished, [export the repair and its processing record](processing-record.md).
 
 ## Clicks and pops
 
