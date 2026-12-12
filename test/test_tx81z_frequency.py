@@ -8,6 +8,8 @@ from ufor import tx81z
 
 from enge.yamaha import TX81ZRenderer, tx81z_base_frequency
 
+pytestmark = pytest.mark.release_qualification
+
 
 def opz_frequency(
     note: int = 69, coarse: int = 4, fine: int = 0, detune: int = 3

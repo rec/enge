@@ -12,6 +12,8 @@ from enge.yamaha import (
     tx81z_wave_samples,
 )
 
+pytestmark = pytest.mark.release_qualification
+
 
 @cache
 def reference_tables() -> tuple[np.ndarray, np.ndarray]:

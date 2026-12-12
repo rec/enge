@@ -11,8 +11,6 @@ on:
         description: Run the full Windows Rubber Band profile only
         type: boolean
         default: false
-  release:
-    types: [published]
 
 permissions:
   contents: read

@@ -11,6 +11,8 @@ from ufor import tx81z, wt11
 from enge import yamaha
 from enge.synth import EngineError
 
+pytestmark = pytest.mark.release_qualification
+
 
 def renderer(
     sensitivity: int, output: int, foot: bool, breath: int = 0, aftertouch: int = 99

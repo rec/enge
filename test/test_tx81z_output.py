@@ -11,6 +11,8 @@ from ufor.synth import SynthInstrumentScore
 
 from enge import filters, yamaha, yamaha_instrument
 
+pytestmark = pytest.mark.release_qualification
+
 
 def reference_dac(raw: np.ndarray) -> np.ndarray:
     with np.load(Path(__file__).parent / "data/tx81z-opz-dac.npz") as reference:

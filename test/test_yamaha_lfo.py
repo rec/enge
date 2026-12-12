@@ -10,6 +10,8 @@ from enge.synth import EngineError
 from enge.yamaha import DX7Envelope, DX7Renderer, DX7Snapshot, dx7_operator_sample
 from enge.yamaha_lfo import DX7LFOContext, DX7LFOSnapshot
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("waveform", range(6))
 def test_shared_lfo_retains_waveform_delay_and_json_continuation(

@@ -8,6 +8,8 @@ from ufor.dx7 import DX7Voice
 
 from enge.yamaha import DX7Envelope, DX7Renderer, DX7Snapshot
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize(
     "sample_rate,step", [(44100, 4096), (48000, 3763), (96000, 1882)]

@@ -12,6 +12,8 @@ from enge import yamaha
 from enge.synth import EngineError
 from enge.yamaha import TX81ZRenderer, TX81ZState, tx81z_operator_ticks
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize(
     "key,transpose,wrapped",

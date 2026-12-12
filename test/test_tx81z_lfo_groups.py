@@ -13,6 +13,8 @@ from ufor.synth import SynthInstrumentScore, YamahaTX81ZVoice
 from enge import yamaha, yamaha_instrument, yamaha_lfo
 from enge.synth import EngineError
 
+pytestmark = pytest.mark.release_qualification
+
 
 def performance(paired: bool = True) -> SynthInstrumentScore:
     raw = instrument("tx81z").model_dump(mode="json")

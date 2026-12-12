@@ -7,6 +7,8 @@ from ufor import tx81z
 
 from enge.yamaha import TX81ZEnvelope, TX81ZEnvelopeBank
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("case", range(116))
 @pytest.mark.parametrize("native_ticks", [False, True])

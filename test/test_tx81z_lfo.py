@@ -11,6 +11,8 @@ from enge.synth import EngineError
 from enge.yamaha import TX81ZRenderer, TX81ZSnapshot, tx81z_lfo_registers
 from enge.yamaha_lfo import TX81ZLFOContext, TX81ZLFOSnapshot
 
+pytestmark = pytest.mark.release_qualification
+
 
 def lfo_voice(waveform: int = 0) -> tx81z.TX81ZVoice:
     raw = bytearray(93)

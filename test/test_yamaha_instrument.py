@@ -21,6 +21,8 @@ from enge.midi import MidiPerformance
 from enge.render import render_midi
 from enge.synth import EngineError
 
+pytestmark = pytest.mark.release_qualification
+
 
 def instrument(kind: str, transpose: int = 0, delay: int = 0) -> SynthInstrumentScore:
     raw = score().model_dump(mode="json")

@@ -112,7 +112,16 @@ def test_native_graph_fm_rejects_overflow_without_mutating_inputs(
     assert not np.any(history)
 
 
-@pytest.mark.parametrize("operators", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize(
+    "operators",
+    [
+        2,
+        pytest.param(3, marks=pytest.mark.release_qualification),
+        4,
+        pytest.param(5, marks=pytest.mark.release_qualification),
+        6,
+    ],
+)
 def test_graph_kernel_handles_chain_and_delayed_feedback(operators: int) -> None:
     frames = 48000
     frequencies = np.full((frames, operators), 110.0 * np.arange(1, operators + 1))
@@ -529,7 +538,16 @@ def test_fm_feedback_control_smoothing_and_release_match_independent_recurrence(
     )
 
 
-@pytest.mark.parametrize("block", [64, 128, 256, 997, 1024])
+@pytest.mark.parametrize(
+    "block",
+    [
+        64,
+        pytest.param(128, marks=pytest.mark.release_qualification),
+        pytest.param(256, marks=pytest.mark.release_qualification),
+        997,
+        pytest.param(1024, marks=pytest.mark.release_qualification),
+    ],
+)
 def test_fm_partitions_and_json_restore_preserve_feedback_and_release(
     tmp_path: Path,
     backend: Literal["numpy", "native"],

@@ -5,6 +5,8 @@ from ufor.dx7 import DX7Voice
 from enge.synth import EngineError
 from enge.yamaha import DX7Renderer, TX81ZRenderer
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("operator", range(4))
 @pytest.mark.parametrize("source", ["voice", "additional"])

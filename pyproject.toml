@@ -30,8 +30,8 @@ module-name = "enge._native"
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
-addopts = "-n auto --maxprocesses=6 --dist=worksteal -m 'not renderer_qualification'"
-markers = ["renderer_qualification: additional pinned renderer reference cases"]
+addopts = "-n auto --maxprocesses=6 --dist=worksteal -m 'not release_qualification'"
+markers = ["release_qualification: hardware compatibility and supplemental regression cases for release candidates"]
 
 [tool.uv]
 override-dependencies = [

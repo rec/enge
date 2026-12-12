@@ -428,13 +428,15 @@ partially consumed batches from the abandoned timeline. Rejected restoration
 leaves both state and queued actions untouched. Hosts must resubmit any events
 they want to apply after restoration.
 
+## Development and release testing
+
 Build with `uv sync`. Python packaging uses
 [maturin](https://www.maturin.rs/project_layout.html),
 [PyO3](https://pyo3.rs/), and
 [rust-numpy](https://docs.rs/numpy/).
 After changing Rust, run `uv sync --reinstall-package enge` to rebuild the extension.
-Run `uv run pytest` for the routine NumPy/native conformance suite. It uses all
-available pytest workers and work-stealing to balance long audio cases. Use
+Run `uv run pytest` for the routine NumPy/native conformance suite. It uses up
+to six pytest workers and work-stealing to balance long audio cases. Use
 `uv run pytest -n 0` to reproduce a failure serially. Native cases are required,
 not skipped when compilation is unavailable. `cargo fmt --check` and
 `cargo clippy --locked --all-targets -- -D warnings` check the Rust source.
@@ -457,13 +459,15 @@ profile uses forward stages and frame-ceiled durations.
 Run one full suite at a time on a shared development machine, including when
 verifying uFor or safaz. Prepare the native extension once, then use
 `uv run --no-sync pytest` for repeated verification of unchanged Rust code.
-For a quick feedback loop, select the changed test file or individual cases;
-run the complete suite before committing. Use `--durations=30` to identify slow
+For a quick feedback loop, select the changed test file or individual cases.
+Run the routine suite before committing. Use `--durations=30` to identify slow
 cases, and compare `-n 4`, `-n 6`, and `-n 10` sequentially on the same selection
 before tuning worker counts. More workers do not necessarily finish sooner.
-Run `uv run --no-sync pytest -m renderer_qualification` to check the additional
-pinned renderer sweeps. Use `uv run --no-sync pytest -m ''` to run the complete
-suite, including qualification.
+The routine suite skips the dedicated Yamaha, DX7, TX81Z, and WT11 verification
+modules and supplemental FM graph sizes and block partitions. Representative
+FM graph sizes and both renderer backends stay in the routine suite. Run
+`uv run --no-sync pytest -m release_qualification` for the release-only cases,
+or `uv run --no-sync pytest -m ''` for the complete suite.
 See [test performance](doc/test-performance.md) for measurements and profiling
 instructions. Audio regressions retain at least one second at 48 kHz.
 
@@ -508,14 +512,13 @@ See the [bindgen build requirements](https://rust-lang.github.io/rust-bindgen/re
 To rebuild without Rubber Band, run `uv sync --frozen --reinstall-package enge`
 without the feature setting.
 
-The [cross-platform workflow](.github/workflows/test.yml) runs when a GitHub
-release is published or when started manually. It builds and runs the full
-NumPy/native test suite on Linux, Windows, and macOS, both with and without Rubber
-Band. Its feature-enabled
-jobs require the Rubber Band tests to run
-rather than skip when the feature is absent.
-CI uses the project's worker setting and allows 45 minutes for compilation and
-the full audio suite; Windows exceeded the previous 25-minute budget.
+Before publishing a release, manually run the
+[Cross-platform tests workflow](.github/workflows/test.yml) on the release
+candidate ref with both optional inputs left unchecked. Confirm the run tested
+the exact commit you intend to release and wait for all six jobs to pass before
+publishing. The workflow runs the complete NumPy/native suite on Linux, Windows,
+and macOS, with and without Rubber Band. The feature-enabled jobs fail if Rubber
+Band is unavailable.
 
 The [execution plan](plan/engine-execution.md) tracks remaining control/runtime
 parity and sampler coverage. Shared timing, state and conformance requirements

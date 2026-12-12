@@ -12,6 +12,8 @@ from ufor.synth import SynthInstrumentScore
 
 from enge import yamaha_instrument
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("kind", ["dx7", "tx81z", "tx81z-mono", "wt11", "wt11-mono"])
 @pytest.mark.parametrize("scope", ["instrument", "part"])

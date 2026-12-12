@@ -8,6 +8,8 @@ from ufor.dx7 import DX7Voice, dx7_algorithm
 from enge._native import prepare_dx7_algorithm
 from enge.yamaha import DX7Renderer, DX7Snapshot
 
+pytestmark = pytest.mark.release_qualification
+
 
 def test_dx7_native_routing_matches_all_authoring_algorithms() -> None:
     for number in range(1, 33):

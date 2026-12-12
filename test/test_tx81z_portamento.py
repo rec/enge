@@ -19,6 +19,8 @@ from enge.performance import MidiConverter
 from enge.synth import EngineError
 from enge.yamaha_portamento import TX81ZPortamento
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize(
     "first,last,source,target", [(108, 109, 108, 97), (13, 12, 13, 24)]

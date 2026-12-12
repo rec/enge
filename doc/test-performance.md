@@ -22,9 +22,10 @@ printf 'sort cumulative\nstats (control.py|lfo.py|synth.py) 20\nquit\n' | \
   uv run python -m pstats build/enge-latch.prof
 ```
 
-The full suite remains the commit gate. Selecting individual tests is for
-development feedback, not a replacement for complete conformance checks.
-Linux and Windows validation remains release-only.
+The routine suite is the commit gate. Selecting individual tests gives quicker
+development feedback. The complete suite includes release qualification and runs
+on the exact candidate commit before publication. See the [release test
+instructions](../README.md#development-and-release-testing).
 
 ## Findings, 2026-10-11
 

@@ -11,6 +11,8 @@ from ufor.synth import SynthInstrumentScore, YamahaWT11Voice
 
 from enge import yamaha, yamaha_instrument
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("scope", ["instrument", "part", "trigger"])
 def test_wt11_eg_only_assignment_activates_scoped_pressure_and_restores(

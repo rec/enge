@@ -12,6 +12,8 @@ from ufor.synth import YamahaTX81ZVoice
 from enge import yamaha, yamaha_lfo
 from enge.synth import EngineError
 
+pytestmark = pytest.mark.release_qualification
+
 
 def definition(
     algorithm: int = 8,

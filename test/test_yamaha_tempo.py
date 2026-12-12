@@ -14,6 +14,8 @@ from ufor.synth import SynthInstrumentScore
 from enge import yamaha_instrument
 from enge.synth import EngineError
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("kind", ["dx7", "tx81z", "wt11"])
 @pytest.mark.parametrize("generator", ["envelope", "lfo"])

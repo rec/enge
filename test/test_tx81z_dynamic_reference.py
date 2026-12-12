@@ -12,6 +12,8 @@ from enge.synth import EngineError
 from enge.yamaha import TX81ZRenderer, TX81ZSnapshot, tx81z_dac
 from enge.yamaha_lfo import TX81ZLFOContext
 
+pytestmark = pytest.mark.release_qualification
+
 
 @pytest.mark.parametrize("attenuation", [896, 897, 1023])
 def test_quiet_gate_uses_raw_attenuation_before_envelope_shift(
@@ -43,18 +45,7 @@ def test_quiet_gate_uses_raw_attenuation_before_envelope_shift(
 @pytest.mark.parametrize(
     "algorithm,feedback,profile",
     [
-        pytest.param(
-            a,
-            f,
-            p,
-            marks=()
-            if (
-                (p, f) in ((0, 0), (1, 7))
-                or (a == 1 and p < 2 and f == 3)
-                or (p >= 2 and (a == 8 or (a == 1 and f == 7)))
-            )
-            else pytest.mark.renderer_qualification,
-        )
+        (a, f, p)
         for a in range(1, 9)
         for f in range(8)
         for p in range(6)
