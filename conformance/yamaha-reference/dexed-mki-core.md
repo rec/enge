@@ -108,7 +108,7 @@ repository root:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" doc/yamaha-reference/render-dexed-mki.cc \
+c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" conformance/yamaha-reference/render-dexed-mki.cc \
   "$DEXED_CORE/EngineMkI.cpp" "$DEXED_CORE/msfa/fm_core.cc" \
   "$DEXED_CORE/msfa/fm_op_kernel.cc" "$DEXED_CORE/msfa/sin.cc" \
   "$DEXED_CORE/msfa/exp2.cc" -o build/render-dexed-mki
@@ -172,11 +172,11 @@ translation unit:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" doc/yamaha-reference/compare-dexed-mki-graph.cc \
+c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" conformance/yamaha-reference/compare-dexed-mki-graph.cc \
   "$DEXED_CORE/msfa/fm_core.cc" "$DEXED_CORE/msfa/fm_op_kernel.cc" \
   "$DEXED_CORE/msfa/sin.cc" "$DEXED_CORE/msfa/exp2.cc" \
   -o build/compare-dexed-mki-graph
-build/compare-dexed-mki-graph doc/yamaha-reference/dx7-feedback-graphs.txt build > build/mki-graph.csv
+build/compare-dexed-mki-graph conformance/yamaha-reference/dx7-feedback-graphs.txt build > build/mki-graph.csv
 ```
 
 The output directory must exist. The harness also writes `graph-4.i32`,
@@ -443,11 +443,11 @@ run the retained harness against the pinned reference directory:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" doc/yamaha-reference/render-dexed-mki-trajectory.cc \
+c++ -std=c++17 -O2 -fwrapv -I"$DEXED_CORE" conformance/yamaha-reference/render-dexed-mki-trajectory.cc \
   "$DEXED_CORE/msfa/fm_core.cc" "$DEXED_CORE/msfa/fm_op_kernel.cc" \
   "$DEXED_CORE/msfa/sin.cc" "$DEXED_CORE/msfa/exp2.cc" \
   -o build/render-dexed-mki-trajectory
-build/render-dexed-mki-trajectory doc/yamaha-reference/dx7-feedback-graphs.txt 4 7 \
+build/render-dexed-mki-trajectory conformance/yamaha-reference/dx7-feedback-graphs.txt 4 7 \
   build/attenuation0.i32 build/trajectory-output.i32
 ```
 

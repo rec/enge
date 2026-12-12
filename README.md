@@ -42,8 +42,7 @@ and persistent runtimes; zero-duration segments remain instantaneous.
 Snapshots preserve generator timing, pending events and activation fades.
 Use the same backend and prepared definition when restoring. Common and
 slot sampler generators can share a name while keeping separate routes
-and command targets. See the [callback audit](doc/live-callback-audit.md)
-for real-time limits.
+and command targets. See [live playback](doc/live.md) for checkpoint recovery.
 
 ## Rendering voices
 
@@ -186,8 +185,7 @@ silence, and snapshots retain their exact phase anchors. Standalone
 `enge.lfo.lfo_samples()` also samples canonical uFor rate/reset event states.
 Prepared instrument traces carry addressed LFO and Envelfo commands; offline
 and persistent runtimes apply supported rate/playback changes and preserve their
-state across snapshots. Native live samplers retain the restrictions described
-in [the callback audit](doc/live-callback-audit.md).
+state across snapshots.
 
 All four offline engines accept `control_interval=1` (a positive integer), as does
 `render_midi`. The default uses full-resolution vectorized controls and route
@@ -421,8 +419,7 @@ modules and supplemental FM graph sizes and block partitions. Representative
 FM graph sizes and both renderer backends stay in the routine suite. Run
 `uv run --no-sync pytest -m release_qualification` for the release-only cases,
 or `uv run --no-sync pytest -m ''` for the complete suite.
-See [test performance](doc/test-performance.md) for measurements and profiling
-instructions. Audio regressions retain at least one second at 48 kHz.
+Audio regressions retain at least one second at 48 kHz.
 
 Linux, Windows, and macOS use the same Python and Rust engine code. Source builds
 need Python 3.13 or newer, Rust/Cargo 1.87 or newer, CMake 3.22 or newer and a
@@ -451,9 +448,7 @@ uv sync --frozen --reinstall-package enge --config-settings-package enge:build-a
 uv run --no-sync pytest --require-rubberband
 ```
 
-See [the Rubber Band profile](doc/rubberband-effects.md) for the fixed 48 kHz
-offline preparation contract, finite streaming timing and storage limits, and
-the distinction from allocation-free effect-graph callbacks. Source distributions
+See [Stretch a recording](doc/stretch.md) for a 48 kHz example. Source distributions
 include the locked third-party source archive; wheels carry its licence and
 notice from `third_party`.
 
@@ -507,8 +502,7 @@ verifies lossless encoding before publishing
 
 Existing effect processors accept named enveLFO generators and Patch outputs
 through the same modulation routes as synth voices, including direct delay-time
-motion for chorus/flanger. See [effect modulation](doc/effect-modulation.md) for
-bindings, automation composition, clocks and snapshot ownership.
+motion for chorus/flanger. See [Apply effects](doc/effects.md) for a first chain.
 
 Run `uv run python scripts/live-effects.py` to render a six-second effects demo:
 dry, individually granulated, then shared frozen-granulated oscillator, sampler,
@@ -560,8 +554,7 @@ oldest/newest repeated-key pairing and bounded per-source state. Hosts supply
 resolved definitions or a uFor `Library` and binding selector via
 `MidiConverter.from_library`. Hosts also supply exact destination ticks and
 ordinals. The converter owns no transport or audio, and the file importer
-delegates conversion to it. See the
-[converter contract](doc/performance-binding.md) for loss and restart behavior.
+delegates conversion to it. See [Render a MIDI file](doc/midi.md).
 
 For rendering from a uFor library, call
 `enge.score_library.materialize_instrument(library, selector)` before engine
@@ -578,8 +571,7 @@ uFor events at the supplied host frame. Native
 MIDI timestamps are not converted to audio time. Observed drops, diagnostics or
 connection/conversion failures stop the adapter without returning that batch.
 `stop()` leaves port closure and musical cleanup to the host. This is an event
-adapter, not an audible synth host. See the
-[live-input contract](doc/performance-binding.md#caller-polled-live-input).
+adapter. For audio output, see [Stream live audio](doc/live.md).
 
 ## Offline arrangements
 

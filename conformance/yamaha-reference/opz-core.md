@@ -47,8 +47,8 @@ From the repository root, build with `YMFM` pointing to the pinned source direct
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/render-ymfm-core.cc "$YMFM/ymfm_opz.cpp" -o build/ymfm-core
-build/ymfm-core 8 0 0 build/opz-carriers.i32 doc/yamaha-reference/tx81z-graphs.txt
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/render-ymfm-core.cc "$YMFM/ymfm_opz.cpp" -o build/ymfm-core
+build/ymfm-core 8 0 0 build/opz-carriers.i32 conformance/yamaha-reference/tx81z-graphs.txt
 ```
 
 Arguments are one-based algorithm, feedback, profile, output path and exported

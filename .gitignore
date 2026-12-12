@@ -221,3 +221,4 @@ __marimo__/
 # Generated long benchmark audio (the MIDI source is tracked).
 /bwv-578.flac
 /live-effects.flac
+/.cache/reccy-docs/

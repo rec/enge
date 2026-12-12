@@ -1,30 +1,15 @@
 # enge
 
-## Choose an entry point
+Use enge to turn uFor scores and MIDI performances into NumPy audio blocks
+or stereo FLAC files. You can render a whole piece offline or supply blocks to
+your own audio device.
 
-- [Install and build](../README.md#development-and-release-testing) the Python
-  package and Rust extension. Build with Rubber Band for time stretching.
-- [Render a MIDI performance](../scripts/bach.py) with
-  `enge.presets.Patch.prepare_score()` and `enge.render.render_midi()`.
-  The preset helper creates a playable instrument. Use an EnveLFO
-  [Patch](envelfo-contract.md) to connect modulation generators inside it.
-- [Render an arrangement](../README.md#offline-arrangements) from a uFor
-  library. Supply a loader for file-backed samples.
-- For a sampler instrument, pass decoded arrays and the score to
-  `enge.sample_instrument.prepare()`, then choose `OfflineSampler` or
-  `PersistentSampler`. Use `enge.sampler` for individual sample voices,
-  traversal and loops.
-- [Bind MIDI controls](performance-binding.md) and
-  [route live audio](live-inputs.md). `LiveEngine` advances and mixes
-  sources in Python. `NativeLiveEngine` prepares actions in Python and
-  submits them to a Rust `LiveRuntime` that processes the audio block.
-  Create, use and release the last reference to the native runtime, native
-  effects and Rubber Band processors on the same thread. Drop them before
-  that thread exits. If the Python owner must outlive the worker, call
-  `close()` on `NativeLiveEngine`, `OfflineEffects` or `RealtimeRubberBand`
-  on the worker before it exits. Do not retain separate native references.
-  Size block and action capacities for available memory. Preparation checks
-  for overflow and failed scratch allocations. The host sets the memory
-  budget, including sample assets and processor histories.
-- [Configure effects](persistent-effects.md), [modulate their parameters](effect-modulation.md)
-  or [stretch audio](rubberband-effects.md).
+- [Play your first note](first-note.md) with a built-in instrument.
+- [Render a MIDI file](midi.md) with your own instrument bindings.
+- [Export an arrangement](arrangements.md) or a section of a song.
+- [Apply effects](effects.md) and keep the tail after the input ends.
+- [Stream live audio](live.md) and resume from a checkpoint.
+- [Stretch a recording](stretch.md) with optional Rubber Band support.
+- [Use Yamaha voices](yamaha-profile.md) for DX7, TX81Z and WT11 scores.
+
+For signatures and parameter types, open **API Reference** in the site navigation.

@@ -222,7 +222,7 @@ Audio comparisons use paired 48 kHz WAVs of at least one second.
 The final full suite passes: **3,135 passed, 21 skipped**. Ruff, formatting,
 type checking and pyupgrade checks are clean.
 
-The [accepted offline profile](../yamaha-profile.md) closes the current Yamaha
+The [accepted offline profile](../../doc/yamaha-profile.md) closes the current Yamaha
 milestone. Remaining pitch biases, performance features and fidelity work are
 deferred; existing failing reference comparisons remain documented.
 

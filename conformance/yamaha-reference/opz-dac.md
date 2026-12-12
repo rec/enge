@@ -24,7 +24,7 @@ From the repository root, build with `YMFM` pointing to the pinned source folder
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/check-ymfm-dac.cc -o build/check-ymfm-dac
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/check-ymfm-dac.cc -o build/check-ymfm-dac
 build/check-ymfm-dac
 ```
 

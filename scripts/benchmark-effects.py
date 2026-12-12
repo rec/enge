@@ -18,7 +18,7 @@ from enge.presets import Patch
 
 
 class Options(BaseModel, frozen=True):
-    output: Path = Path("doc/live-effects-benchmark.md")
+    output: Path = Path("build/live-effects-benchmark.md")
     seconds: float = Field(default=1, gt=0)
     chains: int = Field(default=4, ge=1)
     block_sizes: list[int] = Field(default_factory=lambda: [64, 256, 1024])

@@ -431,7 +431,7 @@ to that revision's source folder:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/render-ymfm-waveforms.cc "$YMFM/ymfm_opz.cpp" -o build/ymfm-waveforms
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/render-ymfm-waveforms.cc "$YMFM/ymfm_opz.cpp" -o build/ymfm-waveforms
 build/ymfm-waveforms > build/ymfm-waveforms.csv
 ```
 

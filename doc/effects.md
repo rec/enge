@@ -1,0 +1,46 @@
+# Apply effects
+
+Use a serial chain when each effect takes one input. This example lowers
+a stereo signal by 6 dB. Replace `signal` with the array from
+[your first note](first-note.md) to process music.
+
+```pycon
+>>> import numpy as np
+>>> from enge import effects
+>>> from ufor import audio_effects
+>>> main = audio_effects.GraphInput(
+...     name="main", channels=["left", "right"], source=audio_effects.MainStream()
+... )
+>>> trim = audio_effects.Gain(name="trim", gain_db=-6)
+>>> graph = effects.serial_graph(
+...     audio_effects.AttachmentScope.master, main, [trim], 1024
+... )
+>>> prepared = effects.prepare(graph, 48000)
+>>> signal = np.ones((48000, 2))
+>>> result = effects.process_audio(prepared, {"main": signal})
+>>> float(result[0, 0].round(3))
+0.501
+
+```
+
+Name every input and match its channel order. For a sidechain or parallel
+mix, use an explicit `audio_effects.EffectGraph` and supply every named
+input for the same frame interval.
+
+## Keep the tail
+
+`process_audio` returns the input length. For echoes and reverb, use one
+`OfflineEffects` player across blocks. After the last input frame, send
+an input-end event on the first frame of silence.
+
+```pycon
+>>> player = effects.OfflineEffects(prepared)
+>>> first = player.advance({"main": signal[:1024]}, [], 0, 1024)
+>>> end = audio_effects.InputEndAction(tick=1024, ordinal=0, input="main")
+>>> tail = player.advance({"main": np.zeros((1024, 2))}, [end], 1024, 2048)
+
+```
+
+Send each input end once. Continue with silent blocks and no events until
+`player.drained` or your chosen cutoff. A frozen or looping effect may
+need an explicit stop. Keep block sizes within the prepared maximum.

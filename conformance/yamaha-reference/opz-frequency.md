@@ -11,10 +11,10 @@ With the pinned source files in `$YMFM`, reproduce from the repository root:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/check-ymfm-frequency.cc \
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/check-ymfm-frequency.cc \
   "$YMFM/ymfm_opz.cpp" -o build/enge-check-ymfm-frequency
 build/enge-check-ymfm-frequency > build/opz-frequency.csv
-diff doc/yamaha-reference/opz-frequency.csv build/opz-frequency.csv
+diff conformance/yamaha-reference/opz-frequency.csv build/opz-frequency.csv
 ```
 
 Each case accumulates 4,096 native ticks, covering the fixed-frequency carry
@@ -59,10 +59,10 @@ and fine setting, and top-key frequencies at fine zero. No audio is generated.
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/check-ymfm-ratio.cc \
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/check-ymfm-ratio.cc \
   "$YMFM/ymfm_opz.cpp" -o build/enge-check-ymfm-ratio
 build/enge-check-ymfm-ratio > build/opz-ratio.csv
-diff doc/yamaha-reference/opz-ratio.csv build/opz-ratio.csv
+diff conformance/yamaha-reference/opz-ratio.csv build/opz-ratio.csv
 ```
 
 The harness builds the 64-value displayed-ratio ordering from the four
@@ -119,7 +119,7 @@ detune. Reproduce the raw little-endian uint32 exports with:
 
 ```sh
 mkdir -p build
-c++ -std=c++17 -O2 -I"$YMFM" doc/yamaha-reference/export-ymfm-frequency.cc \
+c++ -std=c++17 -O2 -I"$YMFM" conformance/yamaha-reference/export-ymfm-frequency.cc \
   "$YMFM/ymfm_opz.cpp" -o build/enge-export-ymfm-frequency
 build/enge-export-ymfm-frequency build/base.u32 build/pm.u32
 ```

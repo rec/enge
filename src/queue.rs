@@ -1,6 +1,6 @@
 //! Prepared action rows owned exclusively by the submitting and rendering runtime.
 //! Each row is [frame offset, opcode, target, payload A, payload B, payload C].
-//! See doc/live-callback-audit.md for the source-specific opcode layouts.
+//! The receiving instrument or effect determines the opcode and payload layout.
 
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyValueError};
