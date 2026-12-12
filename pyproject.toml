@@ -35,7 +35,7 @@ markers = ["release_qualification: hardware compatibility and supplemental regre
 
 [tool.uv]
 override-dependencies = [
-    "ufor @ git+ssh://git@github.com/rec/ufor.git@df97aa73bf0f68470545613974bd61cc9b09c6e5",
+    "ufor @ git+ssh://git@github.com/rec/ufor.git@212bc19015bdf151530124ef71653de787feeaf6",
 ]
 
 [tool.uv.sources]

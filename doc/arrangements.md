@@ -42,12 +42,94 @@ individually.
 Track outputs omit downstream route and bus gains. To make stems sum to
 the mix, include those gains in the exported signal paths.
 
-## Automate gain
+## Print a chorus
+
+Give the arrangement a named cue. At 48 kHz this one covers seconds
+10 through 18. Put the table in the arrangement score.
+
+```toml
+[[body.cues]]
+name = "chorus"
+start = 480000
+end = 864000
+```
+
+For a song with public outputs for two contributions, their shared return
+and both mixes, render the five files in one job.
+
+```python
+from pathlib import Path
+from enge.render import StemManifest, render_stems
+
+outputs = ["vocal", "backing", "echo", "pre", "mastered"]
+manifest = Path("chorus.json")
+reports = render_stems(
+    Path("library.toml"), "music:/song.toml",
+    {n: Path(f"{n}.flac") for n in outputs},
+    cue="chorus", manifest=manifest,
+)
+delivery = StemManifest.model_validate_json(manifest.read_text())
+print(delivery.summing_set)
+```
+
+Each file starts at arrangement frame 480000 and contains 384000 frames.
+An exact excerpt includes the preceding verse's delay repeats and the
+lookahead needed at the end. Use either a cue or frame bounds.
+
+To let the chorus ring out, add `tail_frames=96000`. This releases held
+notes at the cut, holds the last mix settings and adds two seconds to
+every file. The next section cannot trigger new notes. A lookahead
+processor can therefore change the sound just before the cut.
+
+## Route tracks and returns
+
+Attach a uFor `effects` graph to a track. Give it instrument scope, the
+track name as owner and a stereo main input. Overlapping clips share
+that insert. A `pre_effect` tap gives the direct signal without sampler
+returns. The default `post_effect` tap includes returns, processing and
+stereo balance. An `InstrumentStream` sidechain can select either tap on
+another track or bus. Its source runs even when you omit its output.
+
+Route each track to a bus for the main mix. For a shared delay, add
+another route from each participating track to a bus with
+`is_return = true` and a wet delay graph. Use instrument scope with
+the bus name as owner. Route the return to the main mix once.
+
+Set `body.master` to the final bus name. An insert there uses master
+scope and omits the owner. For a bus called `main`, bind the pre-master
+output to `{ bus = "main", tap = "pre_effect" }` and the mastered output
+to `{ bus = "main" }`. Both include delay compensation.
+
+Give each route into the master a unique name. For example, to print
+the vocal after its route gain, name the route `vocal-out` and bind the
+vocal output to `{ bus = "main", route = "vocal-out" }`. Leave output
+gains at unity. The manifest lists one such output per incoming route
+in `summing_set`. If any are missing, the list is empty. Sum these files
+to reconstruct the pre-master within PCM rounding error. A nonlinear
+group counts as one contribution. Keep its input tracks for remixing.
+
+The optional JSON manifest records relative paths, roles, channels,
+frame ranges and the musical end. It is published after all FLAC files.
+
+## Automate the mix
 
 Place uFor gain scores in `control_clips` at the audio sample rate.
 Target a clip, bus or route. For a track fader, target its route to a bus.
 The declared gain applies outside the control clip. An excerpt that starts
 mid-ramp picks up the gain at that frame.
+
+Automate a send with the gain of its route to the return. For stereo
+balance, use quantity `pan`, unit `normalized` and target
+`{ kind = "pan", name = "vocal" }`. At zero both channels pass unchanged.
+Moving towards −1 attenuates the right channel linearly. Moving towards
+1 attenuates the left. Convert mono sources to stereo in the instrument
+with equal-power channel gains before applying stereo balance.
+
+For an insert, use quantity `effect` with the processor parameter's unit.
+For example, use `db` with target
+`{ kind = "effect", name = "vocal", processor = "trim", parameter = "gain_db" }`.
+Use part scope and one lane per target. The declared value resumes
+when the control clip ends. See the [complete test score](../test/test_arrangement_effects.py).
 
 ## Include samples
 

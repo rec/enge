@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ufor::arrangement::ports::{NormalizeMode, OutputBinding};
 use ufor::arrangement::{PartScore, PortStream};
-use ufor::automation::{self, ArrangementGainTarget, AutomationTarget};
+use ufor::automation::{self, ArrangementGainTarget, AutomationTarget, MixerTarget};
 use ufor::codec::{self, Format};
+use ufor::effects::topology::Topology;
 use ufor::envelfo::PreparationLimits;
 use ufor::error::Error;
 use ufor::identifier::Identifier;
@@ -21,6 +22,7 @@ pub(crate) struct ArrangementGain {
     curve: automation::Automation,
     timeline: TickRange,
     source_start: i64,
+    freeze: Option<i64>,
 }
 
 #[pymethods]
@@ -37,6 +39,7 @@ impl ArrangementGain {
             .try_reserve_exact(start.abs_diff(end) as usize)
             .map_err(|_| PyValueError::new_err("Arrangement gain block is too large"))?;
         for frame in start..end {
+            let frame = self.freeze.map_or(frame, |last| frame.min(last));
             let value = if (self.timeline.start()..self.timeline.end()).contains(&frame) {
                 let tick = self.source_start + (frame - self.timeline.start());
                 let automation::Value::Number(value) = self
@@ -62,6 +65,8 @@ pub(crate) fn prepare(
     outputs: Vec<String>,
     start: i64,
     end: Option<i64>,
+    cue: Option<&str>,
+    ring_out: bool,
 ) -> Result<(String, Vec<ArrangementGain>), Error> {
     let selector = selector.parse()?;
     let entry = library.resolve(&selector)?;
@@ -70,6 +75,19 @@ pub(crate) fn prepare(
         return Err(invalid("Expected an arrangement score"));
     };
     let body = score.body();
+    let (start, end) = if let Some(name) = cue {
+        if start != 0 || end.is_some() {
+            return Err(invalid("Choose either a cue or frame bounds"));
+        }
+        let section = body
+            .cues
+            .iter()
+            .find(|c| c.name.as_str() == name)
+            .ok_or_else(|| invalid(&format!("Unknown arrangement cue {name}")))?;
+        (section.start, Some(section.end))
+    } else {
+        (start, end)
+    };
     if !score.inputs().is_empty()
         || !score.parameters().is_empty()
         || body.parts.iter().any(|part| !part.parameters.is_empty())
@@ -106,15 +124,33 @@ pub(crate) fn prepare(
     })?;
     let mut gains = Vec::new();
     let mut lanes = BTreeMap::new();
+    let mut pans = BTreeMap::new();
+    let mut parameters = BTreeMap::<_, Vec<_>>::new();
     for clip in &body.control_clips {
         let Score::Automation(control) = parts[clip.source().part.as_str()].1 else {
             return Err(invalid("Expected an automation part"));
         };
-        let AutomationTarget::Arrangement(target) = control.body().target() else {
-            return Err(invalid(
-                "Only clip, route and bus gain automation is supported",
-            ));
-        };
+        match control.body().target() {
+            AutomationTarget::Arrangement(target) => {
+                lanes.insert(target, gains.len());
+            }
+            AutomationTarget::Mixer(MixerTarget::Pan { name }) => {
+                pans.insert(name, gains.len());
+            }
+            AutomationTarget::Mixer(MixerTarget::Effect {
+                name,
+                processor,
+                parameter,
+            }) => {
+                parameters
+                    .entry(name)
+                    .or_default()
+                    .push(json!({"processor":processor,"parameter":parameter,"lane":gains.len()}));
+            }
+            AutomationTarget::Parameter(_) => {
+                return Err(invalid("Instrument parameter overrides are unsupported"));
+            }
+        }
         if control.timebase().rate() != score.timebase().rate() {
             return Err(invalid(
                 "Arrangement and automation sample rates must match",
@@ -125,11 +161,11 @@ pub(crate) fn prepare(
         let source = placement
             .source_request(timeline)?
             .expect("complete placement");
-        lanes.insert(target, gains.len());
         gains.push(ArrangementGain {
             curve: control.body().clone(),
             timeline,
             source_start: source.start(),
+            freeze: None,
         });
     }
     let outputs = outputs
@@ -168,10 +204,88 @@ pub(crate) fn prepare(
         .or(extent_end)
         .ok_or_else(|| invalid("An unbounded output requires an explicit end frame"))?;
     let window = TickRange::new(start, end)?;
-    let selected = Some(outputs.as_slice());
-    let windows = graph.evaluation_windows(window, selected)?;
+    if ring_out {
+        for lane in &mut gains {
+            lane.freeze = Some(end - 1);
+        }
+    }
+    let mut used = BTreeSet::new();
+    for port in score.outputs().iter().filter(|p| outputs.contains(&p.name)) {
+        if let OutputBinding::Mix(mix) = &port.binding {
+            used.insert(
+                mix.track
+                    .as_ref()
+                    .or(mix.bus.as_ref())
+                    .expect("validated mix"),
+            );
+        }
+    }
+    for name in body.mix_order().iter().rev() {
+        if used.contains(name) {
+            used.extend(body.dependencies(name));
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut process_start = start;
+    let mut latency = BTreeMap::new();
+    for name in body.mix_order().iter().filter(|n| used.contains(n)) {
+        let bus = body.buses.iter().find(|b| b.name == *name);
+        let (effects, pan, gain) = if let Some(bus) = bus {
+            (&bus.effects, bus.pan, bus.gain)
+        } else {
+            let track = body
+                .tracks
+                .iter()
+                .find(|t| t.name == *name)
+                .expect("validated track");
+            (&track.effects, track.pan, 1.0)
+        };
+        let arrival = body
+            .dependencies(name)
+            .map(|s| latency[s])
+            .max()
+            .unwrap_or(0i64);
+        let delay = if let Some(effects) = effects {
+            process_start = 0;
+            let topology = Topology::decode(effects.clone(), limits)?;
+            let frames = topology.latencies(sample_rate)?;
+            let output = effects["output"]["processor"]
+                .as_str()
+                .ok_or_else(|| invalid("Invalid effect output"))?;
+            frames[&Identifier::new(output.into())?]
+        } else {
+            0
+        };
+        latency.insert(
+            name,
+            arrival.checked_add(delay).ok_or(Error::ArithmeticRange)?,
+        );
+        let routes = body
+            .routes
+            .iter()
+            .filter(|r| r.destination == *name)
+            .map(|r| {
+                json!({"name":r.name,"source": r.source, "gain": r.gain,
+                "lane": lanes.get(&ArrangementGainTarget::Route {
+                    name: r.source.clone(), destination: r.destination.clone()
+                })})
+            })
+            .collect::<Vec<_>>();
+        nodes.push(
+            json!({"name":name, "effects":effects,"pan":pan,"pan_lane":pans.get(name),
+            "arrival":arrival,"latency":latency[name],
+            "parameters":parameters.remove(name).unwrap_or_default(),"gain":gain,
+            "lane":lanes.get(&ArrangementGainTarget::Bus{name:name.clone()}),
+            "routes":routes,"bus":bus.is_some(),"is_return":bus.is_some_and(|b| b.is_return)}),
+        );
+    }
+    let lookahead = latency.values().copied().max().unwrap_or(0);
+    let process_end = end.checked_add(lookahead).ok_or(Error::ArithmeticRange)?;
+    let input_end = if ring_out { end } else { process_end };
+    let (windows, events) =
+        graph.render_inputs(window, TickRange::new(process_start, input_end)?, &outputs)?;
     let mut deliveries = BTreeMap::<String, Vec<_>>::new();
-    for mut delivery in graph.performance_trace(window, selected)? {
+    for mut delivery in events {
         let part = part_name(&delivery.part)?;
         let part = Identifier::new(part.into())?;
         let input = graph.input(&[part], &delivery.input)?;
@@ -230,7 +344,6 @@ pub(crate) fn prepare(
         );
     }
 
-    let mut used = BTreeSet::new();
     let mut stems = BTreeMap::new();
     let mut clips = Vec::new();
     for output in &outputs {
@@ -258,28 +371,20 @@ pub(crate) fn prepare(
                     .as_ref()
                     .or(mix.bus.as_ref())
                     .expect("validated mix");
-                used.insert(source);
-                stems.insert(output, json!({"source": source, "gain": mix.gain}));
+                stems.insert(
+                    output,
+                    json!({"source": source, "gain": mix.gain,"route":mix.route,"tap":mix.tap}),
+                );
             }
-        }
-    }
-    for bus in body.bus_order().iter().rev() {
-        if used.contains(bus) {
-            used.extend(
-                body.routes
-                    .iter()
-                    .filter(|r| r.destination == *bus)
-                    .map(|r| &r.source),
-            );
         }
     }
     clips.extend(body.clips.iter().filter_map(|placement| {
         if !used.contains(&placement.track) {
             return None;
         }
-        let first = start.max(placement.timeline_start);
-        let last =
-            end.min(placement.timeline_start + (placement.source_end - placement.source_start));
+        let first = process_start.max(placement.timeline_start);
+        let last = input_end
+            .min(placement.timeline_start + (placement.source_end - placement.source_start));
         (first < last).then(|| {
             clip(
                 &placement.source.part,
@@ -294,31 +399,6 @@ pub(crate) fn prepare(
             )
         })
     }));
-    let buses = body
-        .bus_order()
-        .iter()
-        .filter(|name| used.contains(name))
-        .map(|name| {
-            let bus = body
-                .buses
-                .iter()
-                .find(|bus| bus.name == *name)
-                .expect("validated bus");
-            let routes = body
-                .routes
-                .iter()
-                .filter(|route| route.destination == *name)
-                .map(|r| {
-                    json!({"source": r.source, "gain": r.gain,
-                    "lane": lanes.get(&ArrangementGainTarget::Route {
-                        name: r.source.clone(), destination: r.destination.clone()
-                    })})
-                })
-                .collect::<Vec<_>>();
-            json!({"name": name, "gain": bus.gain, "routes": routes,
-                        "lane": lanes.get(&ArrangementGainTarget::Bus { name: name.clone() })})
-        })
-        .collect::<Vec<_>>();
     Ok((
         json!({
             "sample_rate": sample_rate,
@@ -328,7 +408,10 @@ pub(crate) fn prepare(
             "outputs": stems,
             "instances": instances,
             "clips": clips,
-            "buses": buses,
+            "nodes": nodes,
+            "master":body.master,
+            "process_start":process_start,
+            "lookahead":lookahead,
         })
         .to_string(),
         gains,

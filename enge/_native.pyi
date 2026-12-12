@@ -679,7 +679,13 @@ class PreparedScoreLibrary:
     ) -> None: ...
     def materialize_instrument(self, selector: str) -> str: ...
     def prepare_arrangement(
-        self, selector: str, outputs: list[str], start: int, end: int | None = None
+        self,
+        selector: str,
+        outputs: list[str],
+        start: int,
+        end: int | None = None,
+        cue: str | None = None,
+        ring_out: bool = False,
     ) -> tuple[str, list[ArrangementGain]]: ...
 
 class PreparedMidiBindings:

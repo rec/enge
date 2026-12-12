@@ -26,16 +26,10 @@ explicit gaps and export to uFor control changes. See the
 
 ## Automate effects and export processed stems
 
-Add pan, effect parameters and named cue ranges. A user should be able
-to export a chorus and hear the same delay repeats as at that point in
-the full song.
-
-Use [instrument taps](../doc/live.md#put-an-effect-on-one-instrument) to
-expose dry tracks, processed tracks and shared
-returns as named outputs. Keep sidechain sources active even when
-their audio is absent from an export. Include a common tail cutoff and a
-channel manifest. Verify that stems sum to the mix before nonlinear master
-processing. Print the mastered mix separately.
+[Arrangement export](../doc/arrangements.md) follows pan, send and insert
+automation. Export a cue with its original delay history or let the last
+notes ring out. The manifest identifies which files sum to the pre-master.
+See the [sidechain and stem tests](../test/test_arrangement_effects.py).
 
 ## Controls that connect engines
 

@@ -81,15 +81,17 @@ impl PreparedScoreLibrary {
         materialize().map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
-    #[pyo3(signature = (selector, outputs, start, end=None))]
+    #[pyo3(signature = (selector, outputs, start, end=None, cue=None, ring_out=false))]
     fn prepare_arrangement(
         &self,
         selector: &str,
         outputs: Vec<String>,
         start: i64,
         end: Option<i64>,
+        cue: Option<&str>,
+        ring_out: bool,
     ) -> PyResult<(String, Vec<crate::arrangement::ArrangementGain>)> {
-        crate::arrangement::prepare(&self.0, selector, outputs, start, end)
+        crate::arrangement::prepare(&self.0, selector, outputs, start, end, cue, ring_out)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 }

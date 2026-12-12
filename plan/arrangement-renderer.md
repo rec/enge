@@ -1,5 +1,9 @@
 # Render an arrangement with effects
 
+See [Export an arrangement](../doc/arrangements.md) for the score fields
+and rendering calls. The [regression tests](../test/test_arrangement_effects.py)
+compare cue exports with full renders and reconstruct the pre-master.
+
 Send the last word of a verse to a delay. Export just the chorus. The
 first repeat should land in exactly the same place and at the same level
 as it does when you play the whole song. Export the vocal, backing and

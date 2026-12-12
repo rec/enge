@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, closing
 from io import BufferedReader
+from os.path import relpath
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -14,10 +15,10 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel
 from reccy.runtime.files import atomic_output
-from ufor import synth_trace
+from ufor import audio_effects, modulation, synth_trace
 from ufor.codec import parse_score
 from ufor.control import TempoMap
-from ufor.events import PerformanceEvent, Trigger
+from ufor.events import PerformanceEvent, Release, Trigger
 from ufor.instrument_trace import TraceAction
 from ufor.library import Library
 from ufor.samples import instrument, trace
@@ -29,7 +30,7 @@ from ufor.synth import (
 )
 from ufor.time import TickRange
 
-from . import _native, fm, noise, sample_instrument, synth, yamaha_instrument
+from . import _native, effects, fm, noise, sample_instrument, synth, yamaha_instrument
 from .midi import MidiPerformance
 from .score_library import prepare_library
 
@@ -71,17 +72,34 @@ class _ArrangementClip(_MixGain):
 
 
 class _BusRoute(_MixGain):
+    name: str | None
     source: str
 
 
-class _ArrangementBus(_MixGain):
+class _Parameter(BaseModel, frozen=True):
+    processor: str
+    parameter: str
+    lane: int
+
+
+class _Node(_MixGain):
     name: str
     routes: list[_BusRoute]
+    bus: bool
+    is_return: bool
+    effects: audio_effects.EffectGraph | None
+    parameters: list[_Parameter]
+    pan: float
+    pan_lane: int | None
+    arrival: int
+    latency: int
 
 
 class _Stem(BaseModel, frozen=True):
     source: str
     gain: float
+    tap: Literal["pre_effect", "post_effect"] = "post_effect"
+    route: str | None = None
 
 
 class _ArrangementRender(BaseModel, frozen=True):
@@ -92,7 +110,33 @@ class _ArrangementRender(BaseModel, frozen=True):
     outputs: dict[str, _Stem]
     instances: dict[str, _ArrangementPart]
     clips: list[_ArrangementClip]
-    buses: list[_ArrangementBus]
+    nodes: list[_Node]
+    master: str | None
+    process_start: int
+    lookahead: int
+
+
+class StemFile(BaseModel, frozen=True):
+    path: str
+    output: str
+    source: str
+    route: str | None
+    tap: str
+    channels: list[str]
+    start: int
+    frames: int
+    role: Literal["dry", "processed", "return", "route", "pre_master", "mastered"]
+
+
+class StemManifest(BaseModel, frozen=True):
+    sample_rate: int
+    cue: str | None
+    start: int
+    musical_end: int
+    tail_frames: int
+    end: int
+    files: list[StemFile]
+    summing_set: list[str]
 
 
 def render_arrangement(
@@ -103,6 +147,9 @@ def render_arrangement(
     *,
     start: int = 0,
     end: int | None = None,
+    cue: str | None = None,
+    tail_frames: int = 0,
+    manifest: Path | None = None,
     block_size: int = 4096,
     backend: Literal["numpy", "native"] = "native",
     load_samples: Callable[
@@ -122,6 +169,9 @@ def render_arrangement(
         {output: destination},
         start=start,
         end=end,
+        cue=cue,
+        tail_frames=tail_frames,
+        manifest=manifest,
         block_size=block_size,
         backend=backend,
         load_samples=load_samples,
@@ -135,6 +185,9 @@ def render_stems(
     *,
     start: int = 0,
     end: int | None = None,
+    cue: str | None = None,
+    tail_frames: int = 0,
+    manifest: Path | None = None,
     block_size: int = 4096,
     backend: Literal["numpy", "native"] = "native",
     load_samples: Callable[
@@ -146,25 +199,45 @@ def render_stems(
     paths = {p.resolve() for p in destinations.values()}
     if not paths or len(paths) != len(destinations):
         raise ValueError("Provide distinct FLAC paths for the selected outputs")
+    if manifest is not None:
+        if manifest.resolve() in paths:
+            raise ValueError("Manifest and stem paths must be distinct")
+        paths.add(manifest.resolve())
+    if type(tail_frames) is not int or tail_frames < 0:
+        raise ValueError("Tail length must be a nonnegative frame count")
     if any(p.is_dir() or paths.intersection(p.parents) for p in paths):
         raise ValueError("Stem destinations must be files, not directories")
     if type(block_size) is not int or block_size <= 0:
         raise ValueError("Arrangement block size must be a positive integer")
     started = perf_counter()
     document, gains = prepare_library(library).prepare_arrangement(
-        selector, list(destinations), start, end
+        selector, list(destinations), start, end, cue, tail_frames > 0
     )
     plan = _ArrangementRender.model_validate_json(document)
-    with TemporaryDirectory(prefix="enge-arrangement-") as directory:
-        files = _render_arrangement_parts(
-            plan, Path(directory), block_size, backend, load_samples
-        )
-        with closing(_arrangement_blocks(plan, files, block_size, gains)) as blocks:
-            peaks = _write_flacs(blocks, destinations, plan.sample_rate)
-    elapsed = perf_counter() - started
+    if plan.end + tail_frames + plan.lookahead > 2**63 - 1:
+        raise ValueError("Arrangement processing interval exceeds frame range")
+    metadata = (
+        _manifest(plan, destinations, manifest, cue, tail_frames) if manifest else None
+    )
     notes = sum(
         isinstance(e, Trigger) for p in plan.instances.values() for e in p.events
     )
+    if tail_frames:
+        plan = _release_clips(plan, tail_frames)
+    with (
+        TemporaryDirectory(prefix="enge-arrangement-") as directory,
+        ExitStack() as stack,
+    ):
+        mixer = _Mixer(plan, gains, backend, stack)
+        files = _render_arrangement_parts(
+            plan, Path(directory), block_size, backend, load_samples
+        )
+        with closing(_arrangement_blocks(plan, files, block_size, mixer)) as blocks:
+            peaks = _write_flacs(blocks, destinations, plan.sample_rate)
+    if manifest and metadata:
+        with atomic_output(manifest) as temporary:
+            temporary.write_text(metadata.model_dump_json(indent=2) + "\n")
+    elapsed = perf_counter() - started
     return {
         name: RenderReport(
             frames=plan.end - plan.start,
@@ -436,6 +509,100 @@ def _synth_renderer(
     )
 
 
+def _manifest(
+    plan: _ArrangementRender,
+    paths: dict[str, Path],
+    destination: Path,
+    cue: str | None,
+    tail: int,
+) -> StemManifest:
+    nodes = {n.name: n for n in plan.nodes}
+    master = nodes.get(plan.master) if plan.master else None
+    files = []
+    contributions: dict[str, str] = {}
+    for name, path in paths.items():
+        stem = plan.outputs[name]
+        node = nodes.get(stem.source)
+        role: Literal["dry", "processed", "return", "route", "pre_master", "mastered"]
+        if stem.route is not None:
+            role = "route"
+            if stem.source == plan.master and stem.gain == 1:
+                contributions.setdefault(stem.route, name)
+        elif stem.source == plan.master:
+            role = "pre_master" if stem.tap == "pre_effect" else "mastered"
+        elif stem.tap == "pre_effect":
+            role = "dry"
+        elif node and node.is_return:
+            role = "return"
+        else:
+            role = "processed"
+        files.append(
+            StemFile(
+                path=Path(
+                    relpath(path.resolve(), destination.resolve().parent)
+                ).as_posix(),
+                output=name,
+                source=stem.source,
+                route=stem.route,
+                tap=stem.tap,
+                channels=plan.channels,
+                start=plan.start,
+                frames=plan.end + tail - plan.start,
+                role=role,
+            )
+        )
+    summing = []
+    if master and len(contributions) == len(master.routes):
+        summing = [contributions[r.name] for r in master.routes if r.name is not None]
+    return StemManifest(
+        sample_rate=plan.sample_rate,
+        cue=cue,
+        start=plan.start,
+        musical_end=plan.end,
+        tail_frames=tail,
+        end=plan.end + tail,
+        files=files,
+        summing_set=summing,
+    )
+
+
+def _release_clips(plan: _ArrangementRender, tail: int) -> _ArrangementRender:
+    # Two placements of the same source may reach the cut at different
+    # source frames. Each needs its own release, without later triggers.
+    instances = {}
+    clips = []
+    for clip in plan.clips:
+        part = plan.instances[clip.part]
+        if clip.end < plan.end:
+            instances[clip.part] = part
+            clips.append(clip)
+            continue
+        cutoff = clip.source_start + clip.end - clip.start
+        key = f"{clip.part}@{cutoff}"
+        if key not in instances:
+            events = [e for e in part.events if e.tick < cutoff]
+            held: dict[tuple[str, str], None] = {}
+            for event in events:
+                if isinstance(event, Trigger):
+                    held[event.part, event.trigger_id] = None
+                elif isinstance(event, Release):
+                    held.pop((event.part, event.trigger_id), None)
+            events.extend(
+                Release(tick=cutoff, ordinal=i, part=p, trigger_id=t)
+                for i, (p, t) in enumerate(
+                    held, start=max((e.ordinal for e in events), default=-1) + 1
+                )
+            )
+            window = TickRange(start=part.window.start, end=cutoff + tail)
+            instances[key] = part.model_copy(
+                update={"events": events, "window": window}
+            )
+        clips.append(clip.model_copy(update={"part": key, "end": plan.end + tail}))
+    return plan.model_copy(
+        update={"instances": instances, "clips": clips, "end": plan.end + tail}
+    )
+
+
 def _render_arrangement_parts(
     plan: _ArrangementRender,
     directory: Path,
@@ -445,8 +612,8 @@ def _render_arrangement_parts(
         [str, instrument.SampleInstrumentScore], dict[str, np.ndarray]
     ]
     | None,
-) -> dict[str, Path]:
-    files: dict[str, Path] = {}
+) -> dict[str, tuple[Path, int]]:
+    files: dict[str, tuple[Path, int]] = {}
     samplers: dict[tuple[str, str], sample_instrument.PreparedSampler] = {}
     candidates: dict[tuple[str, str, int, int, int], str] = {}
     for index, (path, part) in enumerate(plan.instances.items()):
@@ -501,7 +668,13 @@ def _render_arrangement_parts(
         # Render each instance in source order. The temporary file permits
         # overlapping or reordered clips to read the same source independently.
         file_path = directory / str(index)
-        files[path] = file_path
+        width = (
+            4
+            if isinstance(renderer, sample_instrument.OfflineSampler)
+            and renderer.effect_buses
+            else 2
+        )
+        files[path] = file_path, width
         cursor = 0
         with file_path.open("wb") as file:
             for start in range(
@@ -511,7 +684,16 @@ def _render_arrangement_parts(
                 first = cursor
                 while cursor < len(actions) and actions[cursor].tick < end:
                     cursor += 1
-                block = renderer.advance(actions[first:cursor], start, end)
+                if (
+                    isinstance(renderer, sample_instrument.OfflineSampler)
+                    and renderer.effect_buses
+                ):
+                    full, direct = renderer.advance_with_dry_tap(
+                        actions[first:cursor], start, end
+                    )
+                    block = np.column_stack((full, direct))
+                else:
+                    block = renderer.advance(actions[first:cursor], start, end)
                 if end > part.window.start:
                     file.write(
                         np.ascontiguousarray(block[max(0, part.window.start - start) :])
@@ -519,15 +701,186 @@ def _render_arrangement_parts(
     return files
 
 
+class _Insert:
+    def __init__(
+        self,
+        node: _Node,
+        graph: audio_effects.EffectGraph,
+        plan: _ArrangementRender,
+        backend: Literal["numpy", "native"],
+        stack: ExitStack,
+        gains: list[_native.ArrangementGain],
+    ) -> None:
+        prepared = effects.prepare(graph, plan.sample_rate)
+        if prepared.latency_frames != node.latency - node.arrival:
+            raise ValueError(f"{node.name}: effect latency mismatch")
+        self.parameters: list[tuple[_Parameter, _native.ArrangementGain, float]] = []
+        processors = {p.name: p for p in graph.processors}
+        for lane in node.parameters:
+            target = modulation.Target(name=lane.processor, parameter=lane.parameter)
+            _, base = graph.parameter_definition(target)
+            if any(p.target == target for p in graph.modulation.parameters):
+                raise ValueError(f"{node.name}: competing modulation for {target}")
+            curve = gains[lane.lane]
+            # Combined automation can leave a processor's range between
+            # authored points. Check the actual values before opening files.
+            stop = plan.end + plan.lookahead - node.arrival
+            for start in range(0, stop, 16384):
+                values = curve.values(start, min(start + 16384, stop), base)
+                for value in np.unique(values):
+                    audio_effects.validate_parameter(
+                        processors[lane.processor], lane.parameter, float(value)
+                    )
+            self.parameters.append((lane, curve, base))
+        self.previous = [p[2] for p in self.parameters]
+        self.renderer = effects.OfflineEffects(prepared, backend)
+        stack.callback(self.renderer.close)
+
+    def advance(
+        self, inputs: dict[str, np.ndarray], start: int, end: int
+    ) -> np.ndarray:
+        graph = self.renderer.definition.definition
+        output = np.zeros((end - start, 2))
+        # Upstream latency leaves an initial gap before this graph's frame zero.
+        for first in range(max(start, 0), end, graph.maximum_block_frames):
+            last = min(first + graph.maximum_block_frames, end)
+            section = slice(first - start, last - start)
+            actions: list[audio_effects.EffectAction] = []
+            for index, (lane, curve, base) in enumerate(self.parameters):
+                values = curve.values(first, last, base)
+                changes = np.flatnonzero(np.diff(values, prepend=self.previous[index]))
+                for offset in changes:
+                    actions.append(
+                        audio_effects.ParameterAction(
+                            tick=first + int(offset),
+                            ordinal=index,
+                            processor=lane.processor,
+                            parameter=lane.parameter,
+                            value=float(values[offset]),
+                        )
+                    )
+                self.previous[index] = float(values[-1])
+            actions.sort(key=lambda a: (a.tick, a.ordinal))
+            output[section] = self.renderer.advance(
+                {n: b[section] for n, b in inputs.items()}, actions, first, last
+            )
+        return output
+
+
+class _Mixer:
+    """Keep taps on the same audible frame at every join, including detectors."""
+
+    def __init__(
+        self,
+        plan: _ArrangementRender,
+        gains: list[_native.ArrangementGain],
+        backend: Literal["numpy", "native"],
+        stack: ExitStack,
+    ) -> None:
+        self.plan = plan
+        self.gains = gains
+        self.inserts = {
+            n.name: _Insert(n, n.effects, plan, backend, stack, gains)
+            for n in plan.nodes
+            if n.effects is not None
+        }
+        self.history: dict[tuple[str, str, int], np.ndarray] = {}
+
+    def advance(
+        self,
+        tracks: dict[str, np.ndarray],
+        dry: dict[str, np.ndarray],
+        start: int,
+        end: int,
+    ) -> dict[str, np.ndarray]:
+        silence = np.zeros((end - start, 2))
+        taps: dict[tuple[str, str], tuple[np.ndarray, int]] = {}
+        delayed: dict[tuple[str, str, int], np.ndarray] = {}
+
+        def read(source: str, tap: str, arrival: int) -> np.ndarray:
+            audio, latency = taps[source, tap]
+            delay = arrival - latency
+            if not delay:
+                return audio
+            key = source, tap, delay
+            if key not in delayed:
+                if key not in self.history:
+                    self.history[key] = np.zeros((delay, 2))
+                delayed[key] = effects.align_block(audio, self.history[key])
+            return delayed[key]
+
+        for node in self.plan.nodes:
+            first = start - node.arrival
+            if node.bus:
+                main = np.zeros_like(silence)
+                for route in node.routes:
+                    source = read(route.source, "post_effect", node.arrival)
+                    contribution = route.apply(source, first, self.gains)
+                    main += contribution
+                    if route.name is not None:
+                        taps[node.name, "route/" + route.name] = (
+                            contribution,
+                            node.arrival,
+                        )
+                direct = main
+            else:
+                main = tracks.get(node.name, silence)
+                if node.arrival:
+                    taps[node.name, "input"] = main, 0
+                    main = read(node.name, "input", node.arrival)
+                    taps[node.name, "direct"] = (
+                        dry.get(node.name, tracks.get(node.name, silence)),
+                        0,
+                    )
+                    direct = read(node.name, "direct", node.arrival)
+                else:
+                    direct = dry.get(node.name, main)
+            taps[node.name, "pre_effect"] = direct, node.arrival
+            if node.effects:
+                inputs = {}
+                for port in node.effects.inputs:
+                    if isinstance(port.source, audio_effects.InstrumentStream):
+                        inputs[port.name] = read(
+                            port.source.instrument, port.source.tap, node.arrival
+                        )
+                    else:
+                        inputs[port.name] = main
+                main = self.inserts[node.name].advance(
+                    inputs, first, end - node.arrival
+                )
+            audible = start - node.latency
+            post = node.apply(main, audible, self.gains)
+            if node.pan_lane is not None or node.pan:
+                pan = (
+                    self.gains[node.pan_lane].values(
+                        audible, end - node.latency, node.pan
+                    )
+                    if node.pan_lane is not None
+                    else np.full(end - start, node.pan)
+                )
+                post = post * np.column_stack(
+                    (1 - np.maximum(pan, 0), 1 + np.minimum(pan, 0))
+                )
+            taps[node.name, "post_effect"] = post, node.latency
+        stems = {}
+        for name, stem in self.plan.outputs.items():
+            if stem.source.startswith("root/"):
+                taps[stem.source, stem.tap] = tracks.get(stem.source, silence), 0
+            tap = "route/" + stem.route if stem.route is not None else stem.tap
+            block = read(stem.source, tap, self.plan.lookahead)
+            stems[name] = block if stem.gain == 1 else block * stem.gain
+        return stems
+
+
 def _arrangement_blocks(
     plan: _ArrangementRender,
-    files: dict[str, Path],
+    files: dict[str, tuple[Path, int]],
     block_size: int,
-    gains: list[_native.ArrangementGain],
+    mixer: _Mixer,
 ) -> Generator[dict[str, np.ndarray]]:
     readers: OrderedDict[Path, BufferedReader] = OrderedDict()
     try:
-        yield from _mix_blocks(plan, files, block_size, readers, gains)
+        yield from _mix_blocks(plan, files, block_size, readers, mixer)
     finally:
         for reader in readers.values():
             reader.close()
@@ -535,19 +888,20 @@ def _arrangement_blocks(
 
 def _mix_blocks(
     plan: _ArrangementRender,
-    files: dict[str, Path],
+    files: dict[str, tuple[Path, int]],
     block_size: int,
     readers: OrderedDict[Path, BufferedReader],
-    gains: list[_native.ArrangementGain],
+    mixer: _Mixer,
 ) -> Generator[dict[str, np.ndarray]]:
-    frame_bytes = np.dtype(np.float64).itemsize * 2
     upcoming = sorted(enumerate(plan.clips), key=lambda x: x[1].start)
     cursor = 0
     active: dict[int, _ArrangementClip] = {}
-    for start in range(plan.start, plan.end, block_size):
-        end = min(start + block_size, plan.end)
+    stop = plan.end + plan.lookahead
+    for start in range(plan.process_start, stop, block_size):
+        end = min(start + block_size, stop)
         shape = (end - start, 2)
         mixed: dict[str, np.ndarray] = {}
+        dry: dict[str, np.ndarray] = {}
         active = {i: c for i, c in active.items() if c.end > start}
         while cursor < len(upcoming) and upcoming[cursor][1].start < end:
             index, clip = upcoming[cursor]
@@ -562,7 +916,7 @@ def _mix_blocks(
             last = min(end, clip.end)
             window = plan.instances[clip.part].window
             offset = clip.source_start + first - clip.start - window.start
-            path = files[clip.part]
+            path, width = files[clip.part]
             region = (path, offset, last - first)
             if region != previous:
                 if path not in readers:
@@ -571,8 +925,8 @@ def _mix_blocks(
                     readers[path] = path.open("rb")
                 readers.move_to_end(path)
                 file = readers[path]
-                file.seek(offset * frame_bytes)
-                samples = np.empty((last - first, 2))
+                file.seek(offset * width * np.dtype(np.float64).itemsize)
+                samples = np.empty((last - first, width))
                 if file.readinto(samples) != samples.nbytes:
                     raise OSError(
                         f"Short read for {clip.part} at frame {offset}, "
@@ -581,22 +935,14 @@ def _mix_blocks(
                 previous = region
             if clip.track not in mixed:
                 mixed[clip.track] = np.zeros(shape)
-            mixed[clip.track][first - start : last - start] += clip.apply(
-                samples, first, gains
-            )
-        for bus in plan.buses:
-            audio = np.zeros(shape)
-            for route in bus.routes:
-                if route.source in mixed:
-                    audio += route.apply(mixed[route.source], start, gains)
-                elif route.lane is not None:
-                    # Check the curve even when the source track is silent.
-                    gains[route.lane].values(start, end, route.gain)
-            mixed[bus.name] = bus.apply(audio, start, gains)
-        stems = {}
-        for name, stem in plan.outputs.items():
-            audio = mixed.get(stem.source)
-            if audio is None:
-                audio = np.zeros(shape)
-            stems[name] = audio if stem.gain == 1 else audio * stem.gain
-        yield stems
+            section = slice(first - start, last - start)
+            audio = clip.apply(samples, first, mixer.gains)
+            if width == 4 and clip.track not in dry:
+                dry[clip.track] = mixed[clip.track].copy()
+            if clip.track in dry:
+                dry[clip.track][section] += audio[:, -2:]
+            mixed[clip.track][section] += audio[:, :2]
+        stems = mixer.advance(mixed, dry, start, end)
+        skip = max(0, plan.start + plan.lookahead - start)
+        if skip < end - start:
+            yield {n: b[skip:] for n, b in stems.items()}
