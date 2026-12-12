@@ -27,6 +27,23 @@ Name every input and match its channel order. For a sidechain or parallel
 mix, use an explicit `audio_effects.EffectGraph` and supply every named
 input for the same frame interval.
 
+## Make room for a lead
+
+Feed stereo backing and a mono lead to the ducking graph. Each lead band
+can cut its matching backing band by up to 6 dB. Mix the lead back in once.
+
+```pycon
+>>> from enge.effect_recipes import frequency_selective_ducking
+>>> duck = effects.prepare(frequency_selective_ducking(), 48000)
+>>> t = np.arange(48000) / 48000
+>>> lead = (0.3 * np.sin(2 * np.pi * 500 * t))[:, None]
+>>> music = 0.2 * np.sin(2 * np.pi * t[:, None] * [500, 4000])
+>>> inputs = {"backing": music, "lead": lead}
+>>> backing = effects.process_audio(duck, inputs, backend="native")
+>>> mix = backing + lead
+
+```
+
 ## Keep the tail
 
 `process_audio` returns the input length. For echoes and reverb, use one
