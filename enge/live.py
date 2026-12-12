@@ -2,12 +2,21 @@
 
 from collections.abc import Mapping
 from copy import copy
+from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from ufor import audio_effects, instrument_trace
 
 from . import _native, effects, fm, live_sampler, noise, sample_instrument, synth
+
+type BlockSource = (
+    synth.PersistentSynth
+    | synth.OfflineSynth
+    | fm.OfflineFM
+    | noise.OfflineNoise
+    | sample_instrument.OfflineSampler
+)
 
 
 class LiveEngineSnapshot(BaseModel, frozen=True):
@@ -15,6 +24,8 @@ class LiveEngineSnapshot(BaseModel, frozen=True):
     source_names: list[str]
     source_states: dict[str, object]
     effect_state: effects.EffectSnapshot | None
+    instrument_states: dict[str, effects.EffectSnapshot] = Field(default_factory=dict)
+    alignment: dict[tuple[str, str], np.ndarray] = Field(default_factory=dict)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -44,6 +55,8 @@ class NativeLiveEngine:
         effect_chain: effects.PreparedEffects | None = None,
         action_capacity: int = 64,
         batch_capacity: int = 4,
+        *,
+        instrument_effects: Mapping[str, effects.PreparedEffects] | None = None,
     ) -> None:
         _validate_sources(sources)
         definitions = [s.definition for s in sources.values()]
@@ -63,11 +76,28 @@ class NativeLiveEngine:
         self.sample_rate = rates.pop()
         self.channels = list(channels.pop())
         self.source_channels = self.channels.copy()
+        self.instrument_effects = _attachments(
+            instrument_effects,
+            list(sources),
+            self.sample_rate,
+            self.channels,
+            maximum_block_frames,
+        )
+        latency = max(
+            (g.latency_frames for g in self.instrument_effects.values()), default=0
+        )
+        self.latency_frames = latency + (
+            effect_chain.latency_frames if effect_chain else 0
+        )
         self.host_widths = (
             {}
             if effect_chain is None
             else _prepare_live_inputs(
-                effect_chain, self.sample_rate, self.source_channels, list(sources)
+                effect_chain,
+                self.sample_rate,
+                self.source_channels,
+                list(sources),
+                self.instrument_effects,
             )
         )
         self.maximum_block_frames = maximum_block_frames
@@ -94,18 +124,40 @@ class NativeLiveEngine:
             for n, s in sources.items()
             if isinstance(s, sample_instrument.PersistentSampler)
         }
+        source_routes = {
+            n: list(slots[n][0].values())
+            if isinstance(s, sample_instrument.PersistentSampler)
+            else [self.source_indices[n]]
+            for n, s in self.sources.items()
+        }
+        self.insert_indices = {n: i for i, n in enumerate(self.instrument_effects)}
+        bus = 0
+        for name, source in sources.items():
+            count = (
+                len(source.effect_buses)
+                if isinstance(source, sample_instrument.PersistentSampler)
+                else 0
+            )
+            if graph := self.instrument_effects.get(name):
+                self.runtime.set_effect_graph(
+                    *effects.native_live_graph(graph), batch_capacity
+                )
+                effects.configure_native_generators(self.runtime, graph)
+                self.runtime.attach_instrument(
+                    source_routes[name],
+                    list(range(bus, bus + count)),
+                    graph.model_dump_json(exclude={"audio"}),
+                    latency - graph.latency_frames,
+                )
+            bus += count
         if effect_chain is not None:
-            source_routes = {
-                n: list(slots[n][0].values())
-                if isinstance(s, sample_instrument.PersistentSampler)
-                else [self.source_indices[n]]
-                for n, s in self.sources.items()
-            }
             routes = [
                 [-1]
                 if isinstance(i.source, audio_effects.MainStream)
                 else [-2]
                 if isinstance(i.source, audio_effects.HostStream)
+                else [-3 - self.insert_indices[i.source.instrument]]
+                if i.source.tap == "post_effect"
                 else source_routes[i.source.instrument]
                 for i in effect_chain.definition.inputs
             ]
@@ -116,6 +168,8 @@ class NativeLiveEngine:
             )
             effects.configure_native_generators(self.runtime, effect_chain)
             self.channels = effect_chain.channels.copy()
+        if latency:
+            self.runtime.set_mix_latency(latency)
         self.frame = 0
         for name, source in self.sources.items():
             if isinstance(source, sample_instrument.PersistentSampler):
@@ -155,6 +209,9 @@ class NativeLiveEngine:
         end: int,
         output: np.ndarray,
         host_inputs: dict[str, np.ndarray] | None = None,
+        *,
+        instrument_effect_actions: Mapping[str, list[audio_effects.EffectAction]]
+        | None = None,
     ) -> None:
         if actions.keys() != self.sources.keys():
             raise synth.EngineError("Native live actions must address every source")
@@ -212,7 +269,18 @@ class NativeLiveEngine:
             effect_batch = effects.native_live_actions(
                 self.effect_chain, effect_actions, start, end
             )
-        self.runtime.submit_block(batches, effect_batch)
+        inserts = _batches(instrument_effect_actions, self.instrument_effects)
+        self.runtime.submit_block(
+            batches,
+            effect_batch,
+            {
+                self.insert_indices[n]: effects.native_live_actions(
+                    self.instrument_effects[n], batch, start, end
+                )
+                for n, batch in inserts.items()
+                if batch
+            },
+        )
         self.runtime.process_into(
             output,
             []
@@ -270,14 +338,11 @@ class LiveEngine:
 
     def __init__(
         self,
-        sources: dict[
-            str,
-            synth.PersistentSynth
-            | fm.PersistentFM
-            | noise.PersistentNoise
-            | sample_instrument.PersistentSampler,
-        ],
+        sources: Mapping[str, BlockSource],
         effect_chain: effects.OfflineEffects | None = None,
+        *,
+        instrument_effects: Mapping[str, effects.PreparedEffects] | None = None,
+        backend: Literal["numpy", "native"] | None = None,
     ) -> None:
         _validate_sources(sources)
         if effect_chain is not None and effect_chain.frame:
@@ -287,11 +352,31 @@ class LiveEngine:
         channels = {tuple(d.channels) for d in definitions}
         if len(rates) != 1 or len(channels) != 1:
             raise synth.EngineError("Live engine sources must share rate and channels")
-        self.sources = sources.copy()
+        self.sources = dict(sources)
         self.sample_rate = rates.pop()
         self.channels = list(channels.pop())
         self.source_channels = self.channels.copy()
         self.effects = effect_chain
+        prepared = _attachments(
+            instrument_effects, list(sources), self.sample_rate, self.channels
+        )
+        self.instrument_effects = {
+            n: effects.OfflineEffects(
+                g,
+                backend
+                if backend is not None
+                else effect_chain.backend
+                if effect_chain
+                else "numpy",
+            )
+            for n, g in prepared.items()
+        }
+        self._latency = max((g.latency_frames for g in prepared.values()), default=0)
+        self.latency_frames = self._latency + (
+            effect_chain.definition.latency_frames if effect_chain else 0
+        )
+        self._alignment: dict[tuple[str, str], np.ndarray] = {}
+        self._dry: set[str] = set()
         self.host_widths: dict[str, int] = {}
         if effect_chain is not None:
             self.host_widths = _prepare_live_inputs(
@@ -299,8 +384,29 @@ class LiveEngine:
                 self.sample_rate,
                 self.source_channels,
                 list(sources),
+                prepared,
             )
+            self._dry = {
+                i.source.instrument
+                for i in effect_chain.definition.definition.inputs
+                if isinstance(i.source, audio_effects.InstrumentStream)
+                and i.source.tap == "pre_effect"
+            }
             self.channels = effect_chain.definition.channels.copy()
+        for n in self.sources:
+            graph = prepared.get(n)
+            delay = self._latency - (graph.latency_frames if graph else 0)
+            if delay:
+                self._alignment["main", n] = np.zeros(
+                    (delay, len(self.source_channels))
+                )
+        if self._latency:
+            for n in self._dry:
+                self._alignment["dry", n] = np.zeros(
+                    (self._latency, len(self.source_channels))
+                )
+            for n, width in self.host_widths.items():
+                self._alignment["host", n] = np.zeros((self._latency, width))
         self.frame = 0
         self.failed = False
         for source in self.sources.values():
@@ -313,6 +419,9 @@ class LiveEngine:
         start: int,
         end: int,
         host_inputs: dict[str, np.ndarray] | None = None,
+        *,
+        instrument_effect_actions: Mapping[str, list[audio_effects.EffectAction]]
+        | None = None,
     ) -> np.ndarray:
         if self.failed:
             raise synth.EngineError("Restore failed live engine before advancing")
@@ -327,22 +436,50 @@ class LiveEngine:
             raise synth.EngineError("Live engine has no effect chain")
         if self.effects is not None:
             self.effects.prepare_actions(effect_actions, start, end)
+        batches = _batches(instrument_effect_actions, self.instrument_effects)
+        for n, renderer in self.instrument_effects.items():
+            renderer.prepare_actions(batches.get(n, []), start, end)
         if any(
             a.tick < start or a.tick >= end for batch in actions.values() for a in batch
         ):
             raise synth.EngineError("actions must belong to the rendered interval")
         output = np.zeros((end - start, len(self.source_channels)))
         rendered: dict[str, np.ndarray] = {}
+        dry: dict[str, np.ndarray] = {}
         self.failed = True
         for name, source in self.sources.items():
-            rendered[name] = source.advance(actions[name], start, end)
+            if (
+                name in self._dry
+                and isinstance(source, sample_instrument.OfflineSampler)
+                and source.effect_buses
+            ):
+                block, direct = source.advance_with_dry_tap(actions[name], start, end)
+            else:
+                direct = block = source.advance(actions[name], start, end)
+            if name in self._dry:
+                dry[name] = self._align("dry", name, direct)
+            batch = batches.get(name, [])
+            if renderer := self.instrument_effects.get(name):
+                port = renderer.definition.definition.inputs[0].name
+                block = renderer.advance({port: block}, batch, start, end)
+            rendered[name] = self._align("main", name, block)
+            for action in batch:
+                if (
+                    isinstance(action, audio_effects.StopAction)
+                    and ("main", name) in self._alignment
+                ):
+                    rendered[name][action.tick - start :] = 0
+                    self._alignment["main", name].fill(0)
             output += rendered[name]
         if self.effects is not None:
+            host = {n: self._align("host", n, v) for n, v in host.items()}
             inputs = {
                 i.name: output
                 if isinstance(i.source, audio_effects.MainStream)
                 else host[i.source.stream]
                 if isinstance(i.source, audio_effects.HostStream)
+                else dry[i.source.instrument]
+                if i.source.tap == "pre_effect"
                 else rendered[i.source.instrument]
                 for i in self.effects.definition.definition.inputs
             }
@@ -350,6 +487,14 @@ class LiveEngine:
         self.frame = end
         self.failed = False
         return output
+
+    def _align(self, kind: str, name: str, block: np.ndarray) -> np.ndarray:
+        history = self._alignment.get((kind, name))
+        if history is None:
+            return block
+        combined = np.concatenate((history, block))
+        history[:] = combined[len(block) :]
+        return combined[: len(block)]
 
     def advance_into(
         self,
@@ -359,6 +504,9 @@ class LiveEngine:
         end: int,
         output: np.ndarray,
         host_inputs: dict[str, np.ndarray] | None = None,
+        *,
+        instrument_effect_actions: Mapping[str, list[audio_effects.EffectAction]]
+        | None = None,
     ) -> None:
         if (
             output.shape != (end - start, len(self.channels))
@@ -370,7 +518,14 @@ class LiveEngine:
                 "Live engine output must be writable C-contiguous float64 with "
                 "shape (frames, channels)"
             )
-        output[:] = self.advance(actions, effect_actions, start, end, host_inputs)
+        output[:] = self.advance(
+            actions,
+            effect_actions,
+            start,
+            end,
+            host_inputs,
+            instrument_effect_actions=instrument_effect_actions,
+        )
 
     def snapshot(self) -> LiveEngineSnapshot:
         if self.failed:
@@ -380,6 +535,10 @@ class LiveEngine:
             source_names=list(self.sources),
             source_states={n: s.snapshot() for n, s in self.sources.items()},
             effect_state=None if self.effects is None else self.effects.snapshot(),
+            instrument_states={
+                n: g.snapshot() for n, g in self.instrument_effects.items()
+            },
+            alignment={k: v.copy() for k, v in self._alignment.items()},
         )
 
     def restore(self, snapshot: LiveEngineSnapshot) -> None:
@@ -387,13 +546,34 @@ class LiveEngine:
             raise synth.EngineError("Snapshot belongs to different live sources")
         if (snapshot.effect_state is None) != (self.effects is None):
             raise synth.EngineError("Snapshot belongs to a different live effect chain")
+        if (
+            snapshot.instrument_states.keys() != self.instrument_effects.keys()
+            or snapshot.alignment.keys() != self._alignment.keys()
+            or any(
+                v.shape != self._alignment[k].shape
+                or v.dtype != np.float64
+                or not np.isfinite(v).all()
+                for k, v in snapshot.alignment.items()
+            )
+            or any(
+                s.frame != snapshot.frame for s in snapshot.instrument_states.values()
+            )
+        ):
+            raise synth.EngineError("Inconsistent instrument effect snapshot")
+        restored = {}
+        for n, g in self.instrument_effects.items():
+            instance = effects.OfflineEffects(g.definition, g.backend)
+            instance.restore(snapshot.instrument_states[n])
+            restored[n] = instance
         _restore_sources(self.sources, snapshot, self.effects)
+        self.instrument_effects = restored
+        self._alignment = {k: v.copy() for k, v in snapshot.alignment.items()}
         self.frame = snapshot.frame
         self.failed = False
 
 
 def _validate_sources(
-    sources: Mapping[str, synth.PersistentSynth | sample_instrument.PersistentSampler],
+    sources: Mapping[str, BlockSource],
 ) -> None:
     if not sources:
         raise synth.EngineError("Live engine requires at least one source")
@@ -404,7 +584,7 @@ def _validate_sources(
 
 
 def _restore_sources(
-    sources: Mapping[str, synth.PersistentSynth | sample_instrument.PersistentSampler],
+    sources: Mapping[str, BlockSource],
     snapshot: LiveEngineSnapshot | NativeLiveEngineSnapshot,
     chain: effects.OfflineEffects | None = None,
 ) -> None:
@@ -437,11 +617,62 @@ def _restore_sources(
                 source.restore(previous[name])
 
 
+def _batches(
+    actions: Mapping[str, list[audio_effects.EffectAction]] | None,
+    graphs: Mapping[str, object],
+) -> Mapping[str, list[audio_effects.EffectAction]]:
+    if actions is None:
+        return {}
+    if not actions.keys() <= graphs.keys():
+        raise synth.EngineError("Actions address an unattached instrument effect")
+    return actions
+
+
+def _attachments(
+    graphs: Mapping[str, effects.PreparedEffects] | None,
+    names: list[str],
+    rate: int,
+    channels: list[str],
+    maximum: int | None = None,
+) -> dict[str, effects.PreparedEffects]:
+    if not graphs:
+        return {}
+    if not graphs.keys() <= set(names):
+        raise synth.EngineError("Instrument effect references an unknown source")
+    for name, graph in graphs.items():
+        definition = graph.definition
+        if (
+            definition.scope != audio_effects.AttachmentScope.instrument
+            or definition.owner != name
+        ):
+            raise synth.EngineError("Instrument effect must match the instrument owner")
+        if len(definition.inputs) != 1 or not isinstance(
+            definition.inputs[0].source, audio_effects.MainStream
+        ):
+            raise synth.EngineError(
+                "Instrument attachment requires a main-only effect graph"
+            )
+        if (
+            graph.sample_rate != rate
+            or graph.channels != channels
+            or definition.inputs[0].channels != channels
+        ):
+            raise synth.EngineError(
+                "Instrument effect must match the sample rate and channel layout"
+            )
+        if maximum is not None and maximum > definition.maximum_block_frames:
+            raise synth.EngineError(
+                "Instrument effect cannot fit the live block capacity"
+            )
+    return {n: graphs[n] for n in names if n in graphs}
+
+
 def _prepare_live_inputs(
     definition: effects.PreparedEffects,
     rate: int,
     channels: list[str],
     source_names: list[str],
+    attachments: Mapping[str, effects.PreparedEffects],
 ) -> dict[str, int]:
     if definition.sample_rate != rate:
         raise synth.EngineError("Live effects must match the source sample rate")
@@ -465,7 +696,7 @@ def _prepare_live_inputs(
                     raise synth.EngineError(
                         "Live effect input references an unknown source"
                     )
-                if source.tap != "pre_effect":
+                if source.tap == "post_effect" and source.instrument not in attachments:
                     raise synth.EngineError(
                         "Live sources have no post-effect instrument tap"
                     )

@@ -205,7 +205,7 @@ def test_sampler_mixes_post_pan_sends_and_restores_shared_tails(
     dry = np.zeros_like(expected)
     dry[:file_frames, 2] = 0.125
     check_native_bus_returns(
-        prepared, trace.actions, expected, dry, tmp_path, render_end
+        prepared, list(trace.actions), expected, dry, tmp_path, render_end
     )
 
 
@@ -272,6 +272,67 @@ def check_native_bus_returns(
             ),
         )
     assert untouched.effect_buses
+    attachment = effects.prepare(
+        effects.serial_graph(
+            audio_effects.AttachmentScope.instrument,
+            graph.inputs[0],
+            [audio_effects.Gain(name="level", gain_db=-6)],
+            127,
+            owner="sample",
+        ),
+        48000,
+    )
+    combined = effects.prepare(
+        audio_effects.EffectGraph(
+            scope=audio_effects.AttachmentScope.master,
+            maximum_block_frames=127,
+            inputs=[*graph.inputs, post.model_copy(update={"name": "wet"})],
+            processors=[
+                audio_effects.Mixer(
+                    name="sum",
+                    inputs=[audio_effects.MixerInput(name=n) for n in ("dry", "wet")],
+                )
+            ],
+            connections=[
+                audio_effects.Connection(
+                    processor="sum", port=n, source=audio_effects.InputSource(input=n)
+                )
+                for n in ("dry", "wet")
+            ],
+            output=audio_effects.ProcessorSource(processor="sum"),
+        ),
+        48000,
+    )
+    for mode in ("native", "live"):
+        attached = (
+            live.NativeLiveEngine(
+                {"sample": untouched},
+                127,
+                combined,
+                instrument_effects={"sample": attachment},
+            )
+            if mode == "live"
+            else live.LiveEngine(
+                {"sample": sample_instrument.OfflineSampler(prepared, "native")},
+                effects.OfflineEffects(combined, "native"),
+                instrument_effects={"sample": attachment},
+            )
+        )
+        mixed = np.zeros_like(expected)
+        for start in range(0, render_end, 127):
+            end = min(render_end, start + 127)
+            attached.advance_into(
+                {"sample": [a for a in actions if start <= a.tick < end]},
+                [],
+                start,
+                end,
+                mixed[start:end],
+            )
+        check_audio(
+            tmp_path / f"sampler-taps-{mode}.wav",
+            mixed,
+            dry + expected * 10 ** (-6 / 20),
+        )
     bypass = owner()
     with pytest.raises(EngineError, match="require a host effect chain"):
         bypass.advance_into(

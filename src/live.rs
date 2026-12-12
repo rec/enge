@@ -57,6 +57,42 @@ struct SamplerBus {
     output: Array2<f64>,
 }
 
+// Each instrument sums its native slots and internal bus returns before
+// processing. Routes -1 and -2 are main and host, -3-i selects insert i.
+type InsertDefinition = (Vec<usize>, Vec<usize>, String);
+
+struct Insert {
+    definition: InsertDefinition,
+    graph: EffectRuntime,
+    output: Array2<f64>,
+    alignment: Array2<f64>,
+}
+
+#[derive(Clone)]
+struct InsertSnapshot {
+    definition: InsertDefinition,
+    graph: EffectSnapshot,
+    alignment: Array2<f64>,
+}
+
+fn align(
+    history: &mut Array2<f64>,
+    start: usize,
+    frames: usize,
+    mut block: ArrayViewMut2<'_, f64>,
+) {
+    if history.nrows() == 0 {
+        return;
+    }
+    let mut at = start % history.nrows();
+    for frame in 0..frames {
+        for channel in 0..history.ncols() {
+            std::mem::swap(&mut history[[at, channel]], &mut block[[frame, channel]]);
+        }
+        at = (at + 1) % history.nrows();
+    }
+}
+
 #[derive(Clone)]
 enum SourceRuntime {
     Generated(Box<SynthRuntime>),
@@ -313,6 +349,8 @@ pub struct LiveRuntimeSnapshot {
     sources: Vec<SourceSnapshot>,
     effects: Option<EffectSnapshot>,
     sampler_buses: Vec<(SamplerBusDefinition, EffectSnapshot)>,
+    inserts: Vec<InsertSnapshot>,
+    alignment: Vec<Array2<f64>>,
     #[pyo3(get)]
     frame: usize,
     failed: bool,
@@ -329,6 +367,8 @@ pub struct LiveRuntime {
     rate: f64,
     effects: Option<EffectRuntime>,
     sampler_buses: Vec<SamplerBus>,
+    inserts: Vec<Insert>,
+    alignment: Vec<Array2<f64>>,
     frame: usize,
     failed: bool,
 }
@@ -391,6 +431,8 @@ impl LiveRuntime {
             rate,
             effects: None,
             sampler_buses: Vec::new(),
+            inserts: Vec::new(),
+            alignment: Vec::new(),
             frame,
             failed: false,
         })
@@ -422,6 +464,8 @@ impl LiveRuntime {
             rate,
             effects: None,
             sampler_buses: Vec::new(),
+            inserts: Vec::new(),
+            alignment: Vec::new(),
             frame: 0,
             failed: false,
         })
@@ -451,6 +495,7 @@ impl LiveRuntime {
     ) -> PyResult<()> {
         if self.frame != 0
             || (sampler_bus.is_none() && self.effects.is_some())
+            || !self.alignment.is_empty()
             || batch_capacity == 0
         {
             return Err(PyValueError::new_err("Invalid live effect graph setup"));
@@ -490,9 +535,10 @@ impl LiveRuntime {
         } else if routes.len() != inputs
             || routes.iter().enumerate().any(|(input, route)| {
                 route.is_empty()
-                    || route
-                        .iter()
-                        .any(|source| *source < -2 || *source >= self.sources.len() as i64)
+                    || route.iter().any(|source| {
+                        *source < -2 - self.inserts.len() as i64
+                            || *source >= self.sources.len() as i64
+                    })
                     || (route.iter().any(|source| *source < 0) && route.len() != 1)
                     || (route != &[-2] && widths[input] != self.channels)
             })
@@ -555,6 +601,61 @@ impl LiveRuntime {
             return Err(PyValueError::new_err("Invalid live effect generator setup"));
         }
         effects.set_effect_generators(generators, maps, route_order)
+    }
+
+    fn attach_instrument(
+        &mut self,
+        slots: Vec<usize>,
+        buses: Vec<usize>,
+        identity: String,
+        delay: usize,
+    ) -> PyResult<()> {
+        if self.frame != 0
+            || slots.is_empty()
+            || slots.iter().any(|i| {
+                *i >= self.sources.len() || self.inserts.iter().any(|v| v.definition.0.contains(i))
+            })
+            || buses.iter().any(|i| {
+                *i >= self.sampler_buses.len()
+                    || self.inserts.iter().any(|v| v.definition.1.contains(i))
+            })
+            || self
+                .effects
+                .as_ref()
+                .is_none_or(|g| g.input_routes != [vec![-1]])
+            || self.output_scratch.ncols() != self.channels
+            || !self.alignment.is_empty()
+        {
+            return Err(PyValueError::new_err(
+                "Invalid instrument effect attachment",
+            ));
+        }
+        let output = zeros((self.maximum_block_frames, self.channels))?;
+        let alignment = zeros((delay, self.channels))?;
+        self.inserts.push(Insert {
+            definition: (slots, buses, identity),
+            graph: self.effects.take().unwrap(),
+            output,
+            alignment,
+        });
+        Ok(())
+    }
+
+    fn set_mix_latency(&mut self, frames: usize) -> PyResult<()> {
+        if self.frame != 0 || !self.alignment.is_empty() {
+            return Err(PyValueError::new_err("Invalid mix latency setup"));
+        }
+        self.alignment = if let Some(graph) = &self.effects {
+            graph
+                .input_routes
+                .iter()
+                .enumerate()
+                .map(|(i, route)| zeros((if route[0] < -2 { 0 } else { frames }, graph.widths[i])))
+                .collect::<PyResult<_>>()?
+        } else {
+            vec![zeros((frames, self.channels))?]
+        };
+        Ok(())
     }
 
     fn submit_effects(&mut self, actions: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
@@ -783,10 +884,12 @@ impl LiveRuntime {
         Ok(())
     }
 
+    #[pyo3(signature = (sources, effects, instruments=None))]
     fn submit_block(
         &mut self,
         sources: std::collections::BTreeMap<usize, PyReadonlyArray2<'_, f64>>,
         effects: Option<PyReadonlyArray2<'_, f64>>,
+        instruments: Option<std::collections::BTreeMap<usize, PyReadonlyArray2<'_, f64>>>,
     ) -> PyResult<()> {
         for (&index, rows) in &sources {
             let source = self
@@ -795,8 +898,19 @@ impl LiveRuntime {
                 .ok_or_else(|| PyValueError::new_err("Unknown live runtime source"))?;
             source.actions.validate(rows, self.failed, "source")?;
         }
+        let instruments = instruments.unwrap_or_default();
+        for (&index, rows) in &instruments {
+            let insert = self
+                .inserts
+                .get(index)
+                .ok_or_else(|| PyValueError::new_err("Unknown instrument effect"))?;
+            insert.graph.actions.validate(rows, self.failed, "effect")?;
+        }
         if let Some(rows) = effects {
             self.submit_effects(rows)?;
+        }
+        for (index, rows) in instruments {
+            self.inserts[index].graph.actions.publish(&rows);
         }
         // The single owner holds exclusive access through validation and publication.
         for (index, rows) in sources {
@@ -1263,6 +1377,10 @@ impl LiveRuntime {
     fn snapshot(&self) -> PyResult<LiveRuntimeSnapshot> {
         if self.sources.iter().any(|v| !v.actions.rows().is_empty())
             || self
+                .inserts
+                .iter()
+                .any(|v| !v.graph.actions.rows().is_empty())
+            || self
                 .effects
                 .as_ref()
                 .is_some_and(|v| !v.actions.rows().is_empty())
@@ -1274,6 +1392,16 @@ impl LiveRuntime {
         Ok(LiveRuntimeSnapshot {
             sources: self.sources.iter().map(|v| v.runtime.snapshot()).collect(),
             effects: self.effects.as_ref().map(EffectRuntime::snapshot),
+            inserts: self
+                .inserts
+                .iter()
+                .map(|v| InsertSnapshot {
+                    definition: v.definition.clone(),
+                    graph: v.graph.snapshot(),
+                    alignment: v.alignment.clone(),
+                })
+                .collect(),
+            alignment: self.alignment.clone(),
             sampler_buses: self
                 .sampler_buses
                 .iter()
@@ -1306,6 +1434,25 @@ impl LiveRuntime {
         if let (Some(effects), Some(state)) = (&self.effects, &snapshot.effects) {
             effects.validate_snapshot(state)?;
         }
+        if self.inserts.len() != snapshot.inserts.len()
+            || self
+                .alignment
+                .iter()
+                .map(|v| v.dim())
+                .ne(snapshot.alignment.iter().map(|v| v.dim()))
+        {
+            return Err(PyValueError::new_err("Different instrument effect routing"));
+        }
+        for (insert, state) in self.inserts.iter().zip(&snapshot.inserts) {
+            if insert.definition != state.definition
+                || insert.alignment.dim() != state.alignment.dim()
+            {
+                return Err(PyValueError::new_err(
+                    "Different instrument effect attachment",
+                ));
+            }
+            insert.graph.validate_snapshot(&state.graph)?;
+        }
         if self.sampler_buses.len() != snapshot.sampler_buses.len() {
             return Err(PyValueError::new_err(
                 "Snapshot belongs to different live sampler effect buses",
@@ -1324,6 +1471,12 @@ impl LiveRuntime {
 
     fn restore(&mut self, snapshot: &LiveRuntimeSnapshot) -> PyResult<()> {
         self.validate_snapshot(snapshot)?;
+        self.alignment.clone_from(&snapshot.alignment);
+        for (insert, state) in self.inserts.iter_mut().zip(&snapshot.inserts) {
+            insert.graph.restore(&state.graph)?;
+            insert.graph.actions.clear();
+            insert.alignment.assign(&state.alignment);
+        }
         for (source, state) in self.sources.iter_mut().zip(&snapshot.sources) {
             source.runtime.restore(state)?;
             source.actions.clear();
@@ -1507,6 +1660,10 @@ impl LiveRuntime {
             bus.runtime.inputs.fill(0.0);
             bus.output.fill(0.0);
         }
+        for insert in &mut self.inserts {
+            insert.graph.inputs.fill(0.0);
+            insert.output.fill(0.0);
+        }
         for (index, source) in self.sources.iter_mut().enumerate() {
             let mut scratch = ArrayViewMut2::from_shape(
                 (frames, self.channels),
@@ -1534,21 +1691,31 @@ impl LiveRuntime {
                 SourceRuntime::Generated(_) => 1.0,
                 SourceRuntime::Sample(runtime) => runtime.direct_gain,
             };
+            let insert = self
+                .inserts
+                .iter_mut()
+                .find(|v| v.definition.0.contains(&index));
+            let attached = insert.is_some();
+            if let Some(insert) = insert {
+                for ((frame, channel), value) in scratch.indexed_iter() {
+                    insert.graph.inputs[[0, frame, channel]] += *value * gain;
+                }
+            }
             if let Some(effects) = &mut self.effects {
                 for (input, route) in effects.input_routes.iter().enumerate() {
-                    if route == &[-1] || route.contains(&(index as i64)) {
+                    if (!attached && route == &[-1]) || route.contains(&(index as i64)) {
                         for ((frame, channel), value) in scratch.indexed_iter() {
                             effects.inputs[[input, frame, channel]] += *value * gain;
                         }
                     }
                 }
-            } else {
+            } else if !attached {
                 for (mixed, value) in self.output_scratch.iter_mut().zip(scratch.iter()) {
                     *mixed += *value * gain;
                 }
             }
         }
-        for bus in &mut self.sampler_buses {
+        for (index, bus) in self.sampler_buses.iter_mut().enumerate() {
             if bus.runtime.inputs.iter().any(|value| !value.is_finite()) {
                 return Err(NativeError::Message("Non-finite live sampler effect input"));
             }
@@ -1563,8 +1730,17 @@ impl LiveRuntime {
                     "Non-finite live sampler effect output",
                 ));
             }
+            let mut insert = self
+                .inserts
+                .iter_mut()
+                .find(|v| v.definition.1.contains(&index));
             for &(source, target, gain) in &bus.definition.4 {
-                if let Some(effects) = &mut self.effects {
+                if let Some(insert) = &mut insert {
+                    for frame in 0..frames {
+                        insert.graph.inputs[[0, frame, target]] +=
+                            bus.output[[frame, source]] * gain;
+                    }
+                } else if let Some(effects) = &mut self.effects {
                     for (input, route) in effects.input_routes.iter().enumerate() {
                         if route == &[-1] {
                             for frame in 0..frames {
@@ -1577,6 +1753,67 @@ impl LiveRuntime {
                     for frame in 0..frames {
                         self.output_scratch[[frame, target]] += bus.output[[frame, source]] * gain;
                     }
+                }
+            }
+        }
+        // Align the direct mix, dry taps and host streams before adding wet audio.
+        for (i, history) in self.alignment.iter_mut().enumerate() {
+            let block = match &mut self.effects {
+                Some(graph) => graph.inputs.index_axis_mut(numpy::ndarray::Axis(0), i),
+                None => self.output_scratch.view_mut(),
+            };
+            align(history, self.frame, frames, block);
+        }
+        for (index, insert) in self.inserts.iter_mut().enumerate() {
+            let stop = insert
+                .graph
+                .actions
+                .rows()
+                .chunks_exact(6)
+                .find(|a| a[1] == 3.0)
+                .map(|a| a[0] as usize);
+            insert
+                .graph
+                .process(&mut insert.output, frames, self.frame)?;
+            align(
+                &mut insert.alignment,
+                self.frame,
+                frames,
+                insert.output.view_mut(),
+            );
+            if let Some(stop) = stop {
+                insert.alignment.fill(0.0);
+                for v in insert.output.iter_mut().skip(stop * self.channels) {
+                    *v = 0.0;
+                }
+            }
+            if insert
+                .output
+                .iter()
+                .take(frames * self.channels)
+                .any(|v| !v.is_finite())
+            {
+                return Err(NativeError::Message("Non-finite instrument effect output"));
+            }
+            if let Some(graph) = &mut self.effects {
+                for (i, route) in graph.input_routes.iter().enumerate() {
+                    if route == &[-1] || route == &[-3 - index as i64] {
+                        for frame in 0..frames {
+                            for channel in 0..self.channels {
+                                graph.inputs[[i, frame, channel]] +=
+                                    insert.output[[frame, channel]];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (out, value) in self
+                    .output_scratch
+                    .iter_mut()
+                    .zip(&insert.output)
+                    .take(frames * self.channels)
+                {
+                    *out += value;
                 }
             }
         }

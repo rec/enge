@@ -1,8 +1,7 @@
 # Feature proposals for enge
 
 Start with tools people can use on any recording, then turn the results into
-controls, instruments and effects. These are candidates. The current work on
-per-instrument effects and taps stays in [plans.md](plans.md).
+controls, instruments and effects. These are candidates.
 
 ## First choices
 
@@ -42,7 +41,8 @@ Add pan, effect parameters and named cue ranges. A user should be able
 to export a chorus and hear the same delay repeats as at that point in
 the full song.
 
-After per-instrument taps land, expose dry tracks, processed tracks and shared
+Use [instrument taps](../doc/live.md#put-an-effect-on-one-instrument) to
+expose dry tracks, processed tracks and shared
 returns as named outputs. Keep sidechain sources active even when
 their audio is absent from an export. Include a common tail cutoff and a
 channel manifest. Verify that stems sum to the mix before nonlinear master

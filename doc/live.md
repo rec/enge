@@ -22,6 +22,40 @@ Send every source name on every call. Use an empty list for a source
 with no events. Pass only actions in the current block, using absolute
 frame numbers. An event at frame 512 belongs to the second block.
 
+## Put an effect on one instrument
+
+Give the graph the same owner name as the source. Use a single main
+input with the instrument's channel layout and keep that layout at the
+output. With the score and trace above, start a fresh player.
+
+```pycon
+>>> from enge import effects
+>>> from ufor import audio_effects
+>>> main = audio_effects.GraphInput(name="main", channels=["left", "right"],
+...     source=audio_effects.MainStream())
+>>> graph = effects.serial_graph(audio_effects.AttachmentScope.instrument,
+...     main, [audio_effects.Gain(name="trim", gain_db=-6)], 512, owner="lead")
+>>> inserts = {"lead": effects.prepare(graph, 48000)}
+>>> player = live.NativeLiveEngine({"lead": synth.PersistentSynth(synth.prepare(score))},
+...     512, instrument_effects=inserts)
+>>> player.advance_into({"lead": list(trace.actions)}, [], 0, 512, block)
+>>> player.close()
+
+```
+
+The main mix now includes the quieter lead. In a master graph, use
+`InstrumentStream(instrument="lead", tap="pre_effect")` for the dry
+signal or `tap="post_effect"` for the attached graph's output. Sampler
+bus returns feed the attachment and stay out of the dry tap. Host inputs,
+dry taps and other instruments wait for the slowest attachment.
+`player.latency_frames` includes the master graph's latency.
+
+Pass `instrument_effect_actions={"lead": [action]}` to automate the
+attachment. Send `InputEndAction` for its main input after the final
+source sample and keep rendering blocks to hear the tail. Send
+`StopAction` to cut that output immediately. For offline blocks,
+`live.LiveEngine` accepts the same mappings with offline sources.
+
 ## Resume at a checkpoint
 
 ```pycon

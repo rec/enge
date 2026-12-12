@@ -2132,6 +2132,8 @@ class ControlRenderer:
 class OfflineSynth:
     """Render one prepared synth instance with exact frame-boundary actions."""
 
+    live_owned = False
+
     def __init__(
         self,
         definition: PreparedSynth,

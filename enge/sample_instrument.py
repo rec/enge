@@ -524,6 +524,20 @@ def prepare(
 class OfflineSampler:
     """Render one sample instrument with the synth's scheduling and controls."""
 
+    live_owned = False
+    _dry_tap: tuple[int, np.ndarray] | None = None
+
+    def advance_with_dry_tap(
+        self, actions: list[instrument_trace.TraceAction], start: int, end: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the full instrument and its direct signal before bus returns."""
+        dry = np.zeros((end - start, len(self.definition.channels)))
+        self._dry_tap = (start, dry)
+        try:
+            return self.advance(actions, start, end), dry
+        finally:
+            self._dry_tap = None
+
     def __init__(
         self,
         definition: PreparedSampler,
@@ -1878,6 +1892,9 @@ class OfflineSampler:
                 del self.voices[voice.voice_id]
                 self._window_samples.pop(voice.voice_id, None)
                 self.controls.stop(voice.voice_id)
+        if self._dry_tap is not None:
+            origin, dry = self._dry_tap
+            dry[start - origin : start - origin + frames] = output
         for name, bus in self.effect_buses.items():
             bus.mix_returns(sends[name], output, start)
         return output

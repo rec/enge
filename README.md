@@ -488,7 +488,7 @@ publishing. The workflow runs the complete NumPy/native suite on Linux, Windows,
 and macOS, with and without Rubber Band. The feature-enabled jobs fail if Rubber
 Band is unavailable.
 
-See the [remaining work](plan/plans.md) on per-instrument effects.
+See [per-instrument effects and taps](doc/live.md#put-an-effect-on-one-instrument).
 
 Run `uv run pytest test/test_synth_demo.py` to generate a 4.25-second stereo demo
 at 48 kHz: an arpeggio followed by a held note with smoothed volume and pitch

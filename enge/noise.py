@@ -260,6 +260,8 @@ class PersistentNoiseSnapshot(Model, frozen=True):
 class OfflineNoise:
     """Consume uFor prepared synth actions for a noise-only instrument instance."""
 
+    live_owned = False
+
     def __init__(
         self,
         definition: PreparedNoise,

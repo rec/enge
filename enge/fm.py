@@ -238,6 +238,8 @@ class PersistentFMSnapshot(Model, frozen=True):
 class OfflineFM:
     """Consume uFor prepared synth actions for an FM-only instrument instance."""
 
+    live_owned = False
+
     def __init__(
         self,
         definition: PreparedFM,
