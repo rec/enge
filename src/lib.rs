@@ -16,6 +16,7 @@ mod heap_audit;
 mod lfo;
 mod live;
 mod modal;
+mod modular;
 mod modulation;
 mod noise;
 mod performance;
@@ -300,6 +301,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<effects::preparation::PreparedEffectGraph>()?;
     module.add_class::<runtime::preparation::fm::PreparedFm>()?;
     module.add_class::<runtime::SynthRuntime>()?;
+    module.add_class::<modular::ModularPatch>()?;
     module.add_class::<runtime::SynthRuntimeSnapshot>()?;
     module.add_class::<sampler::SampleBuffer>()?;
     module.add_function(wrap_pyfunction!(sampler::prepare_sampler, module)?)?;

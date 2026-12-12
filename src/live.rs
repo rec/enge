@@ -806,6 +806,13 @@ impl LiveRuntime {
         Ok(())
     }
 
+    fn modular_faults(&self, source: usize) -> PyResult<Vec<(usize, &str)>> {
+        match self.sources.get(source).map(|s| &s.runtime) {
+            Some(SourceRuntime::Generated(runtime)) => Ok(runtime.modular_faults()),
+            _ => Err(PyValueError::new_err("Expected generated live source")),
+        }
+    }
+
     fn active_slots(&self, source: usize) -> PyResult<Vec<bool>> {
         self.sources
             .get(source)

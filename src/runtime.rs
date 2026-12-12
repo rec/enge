@@ -220,6 +220,7 @@ pub struct SynthRuntimeSnapshot {
     source_kind: u8,
     noise_kind: NoiseKind,
     modal_banks: Vec<crate::modal::Bank>,
+    patches: Vec<crate::modular::ModularPatch>,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -292,6 +293,9 @@ pub struct SynthRuntime {
     source_kind: u8,
     noise_kind: NoiseKind,
     modal_banks: Vec<crate::modal::Bank>,
+    patches: Vec<crate::modular::ModularPatch>,
+    patch_inputs: Vec<crate::modular::VoiceInput>,
+    patch_values: Vec<f64>,
     duty: f64,
     fm_phase_offsets: [f64; 2],
     graph_operators: Vec<GraphOperator>,
@@ -398,6 +402,9 @@ impl SynthRuntime {
             source_kind: 0,
             noise_kind: NoiseKind::White,
             modal_banks: Vec::new(),
+            patches: Vec::new(),
+            patch_inputs: Vec::new(),
+            patch_values: Vec::new(),
             amplitude_definitions: vec![amplitude],
             amplitude_states,
             filter_after_amplitude,
@@ -454,6 +461,28 @@ impl SynthRuntime {
 
 #[pymethods]
 impl SynthRuntime {
+    fn set_modular(&mut self, document: &str) -> PyResult<()> {
+        if self.frame != 0 || self.source_kind != 0 || self.parameter_definitions.len() < 6 {
+            return Err(PyValueError::new_err(
+                "Expected a fresh synth for modular playback",
+            ));
+        }
+        let patch = crate::modular::ModularPatch::new(document, self.rate as i64, 0)?;
+        self.patch_inputs = patch.voice_inputs(self.parameter_definitions.len() / 3)?;
+        self.patch_values = vec![0.0; self.patch_inputs.len()];
+        self.patches = vec![patch; self.active.len()];
+        self.source_kind = 4;
+        Ok(())
+    }
+
+    pub(crate) fn modular_faults(&self) -> Vec<(usize, &str)> {
+        self.patches
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.fault().map(|name| (i, name)))
+            .collect()
+    }
+
     fn set_route_maps(&mut self, kind: usize, maps: Vec<(usize, Vec<(f64, f64)>)>) -> PyResult<()> {
         if self.frame != 0 || self.active.iter().any(|v| *v) {
             return Err(PyValueError::new_err(
@@ -773,6 +802,7 @@ impl SynthRuntime {
             source_kind: self.source_kind,
             noise_kind: self.noise_kind,
             modal_banks: self.modal_banks.clone(),
+            patches: self.patches.clone(),
             duty: self.duty,
             fm_phase_offsets: self.fm_phase_offsets,
             graph_operators: self.graph_operators.clone(),
@@ -861,6 +891,7 @@ impl SynthRuntime {
         self.graph_history.clone_from(&snapshot.graph_history);
         self.noise_keys.clone_from(&snapshot.noise_keys);
         self.modal_banks.clone_from(&snapshot.modal_banks);
+        self.patches.clone_from(&snapshot.patches);
         self.noise_counters.clone_from(&snapshot.noise_counters);
         self.noise_previous.clone_from(&snapshot.noise_previous);
         self.gains.clone_from(&snapshot.gains);
@@ -921,6 +952,12 @@ impl SynthRuntime {
             || self.filter_after_amplitude != snapshot.filter_after_amplitude
             || self.waveform != snapshot.waveform
             || self.source_kind != snapshot.source_kind
+            || self.patches.len() != snapshot.patches.len()
+            || self
+                .patches
+                .first()
+                .zip(snapshot.patches.first())
+                .is_some_and(|(a, b)| !a.same_definition(b))
             || self.noise_kind != snapshot.noise_kind
             || self.modal_banks.len() != snapshot.modal_banks.len()
             || self
@@ -1082,6 +1119,23 @@ impl SynthRuntime {
                 let level = observed.value;
                 let wave = if ended {
                     0.0
+                } else if self.source_kind == 4 {
+                    use crate::modular::VoiceInput;
+                    for i in 0..self.patch_inputs.len() {
+                        self.patch_values[i] = match self.patch_inputs[i] {
+                            VoiceInput::Pitch => synth_pitch::frequency(
+                                self.frequencies[voice],
+                                self.parameter(voice, 1)?,
+                            )
+                            .map_err(|_| NativeError::Message("Invalid modular pitch"))?,
+                            VoiceInput::Gate => f64::from(
+                                self.release_frames[voice]
+                                    .is_none_or(|r| (self.ages[voice] as f64) < r.as_f64()),
+                            ),
+                            VoiceInput::Parameter(index) => self.parameter(voice, index)?,
+                        };
+                    }
+                    self.patches[voice].step(&self.patch_values)
                 } else if self.source_kind == 0 {
                     let angle = TAU * self.phases[voice] / self.rate;
                     sample_at_angle(self.waveform, angle, self.duty)
@@ -1208,13 +1262,14 @@ impl SynthRuntime {
                     self.noise_counters[voice] += 1;
                     sample
                 };
-                let mut sample = if ended {
-                    0.0
-                } else if self.filter_after_amplitude {
-                    self.filter_voice(voice, wave * self.gains[voice] * level * amplitude)?
-                } else {
-                    self.filter_voice(voice, wave)? * self.gains[voice] * level * amplitude
-                };
+                let mut sample =
+                    if ended || (self.source_kind == 4 && self.patches[voice].fault().is_some()) {
+                        0.0
+                    } else if self.filter_after_amplitude {
+                        self.filter_voice(voice, wave * self.gains[voice] * level * amplitude)?
+                    } else {
+                        self.filter_voice(voice, wave)? * self.gains[voice] * level * amplitude
+                    };
                 if !self.modal_banks.is_empty() {
                     let controls = [
                         self.parameter(voice, 1)?,
@@ -1346,6 +1401,9 @@ impl SynthRuntime {
                 }
                 self.mod_errors[voice] = 0.0;
                 self.previous_modulators[voice] = 0.0;
+                if self.source_kind == 4 {
+                    self.patches[voice].reset(self.generators.envelfo_keys[voice]);
+                }
                 if self.source_kind == 3 {
                     let operators = self.graph_operators.len();
                     let edges = self.graph_edge_parameters.len();

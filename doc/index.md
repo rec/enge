@@ -8,6 +8,7 @@ your own audio device.
 - [Render a MIDI file](midi.md) with your own instrument bindings.
 - [Export an arrangement](arrangements.md) or a section of a song.
 - [Apply effects](effects.md) and keep the tail after the input ends.
+- [Play a modular patch](modular.md) or process a recording.
 - [Repair a recording](restoration.md) and audition the removed sound.
 - [Stream live audio](live.md) and resume from a checkpoint.
 - [Stretch a recording](stretch.md) with optional Rubber Band support.

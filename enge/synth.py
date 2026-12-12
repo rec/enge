@@ -1,6 +1,7 @@
-"""Offline rendering for Ufor's oscillator synth profile."""
+"""Offline and live rendering for uFor oscillator and modular voices."""
 
 import json
+import warnings
 from collections.abc import Callable, Collection, Iterable
 from fractions import Fraction
 from functools import cached_property
@@ -64,6 +65,7 @@ from ufor.segments import IndefiniteSegment, Segment
 from ufor.streams import AudioType
 from ufor.synth import (
     FMVoice,
+    ModularVoice,
     SynthInstrument,
     SynthInstrumentScore,
     SynthVoice,
@@ -77,6 +79,7 @@ from . import (
     control,
     envelfo_graph,
     filters,
+    modular,
     native,
 )
 from .lfo import lfo_samples, parabolic_wave
@@ -364,9 +367,9 @@ class VoiceEnvelopeRenderer(BaseModel):
 
 
 class PreparedVoice(PreparedVoiceEnvelope, frozen=True):
-    """Resolved voice settings; route rows map oscillators to output channels."""
+    """Resolved voice settings with one mono route row for a modular voice."""
 
-    oscillator: Oscillator
+    oscillator: Oscillator | None
     frequencies: list[float] = Field(min_length=1)
     routes: list[list[float]] = Field(min_length=1)
     gain: float = 1
@@ -389,8 +392,12 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
 
     definition: PreparedVoice
     oscillators: list[OscillatorState]
+    patch_state: modular.PatchState | _native.ModularPatch | None = None
+    patch_key: int = 0
     filter_states: list[filters.FilterState] = Field(default_factory=list)
     backend: Literal["numpy", "native"] = "numpy"
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @classmethod
     def start(
@@ -410,6 +417,7 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
                     phase_origin, f, definition.sample_rate, backend=backend
                 )
                 for f in definition.frequencies
+                if definition.oscillator is not None
             ],
         )
 
@@ -419,6 +427,8 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
         frequencies: np.ndarray | None = None,
         gains: np.ndarray | None = None,
         filter_parameters: np.ndarray | None = None,
+        *,
+        patch_samples: np.ndarray | None = None,
     ) -> np.ndarray:
         """Render (frames, channels), padding completed tails with exact silence.
 
@@ -436,7 +446,10 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
             self.frame_count,
             backend=self.backend,
         )
-        if count and self.backend == "native":
+        if count and (definition.oscillator is None) != (patch_samples is not None):
+            raise EngineError("Expected exactly one oscillator or modular signal")
+        if count and patch_samples is None and self.backend == "native":
+            assert definition.oscillator is not None
             states = np.array([[s.position, s.error] for s in self.oscillators])
             output, states, memory = native.render(
                 definition.oscillator,
@@ -463,21 +476,23 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
                 OscillatorState(position=s[0], error=s[1]) for s in states
             ]
         elif count:
-            waves: list[np.ndarray] = []
-            for i, frequency_hz in enumerate(definition.frequencies):
-                wave, self.oscillators[i] = oscillator_samples(
-                    definition.oscillator,
-                    self.oscillators[i],
-                    np.full(count, frequency_hz)
-                    if frequencies is None
-                    else frequencies[:count, i],
-                    definition.sample_rate,
-                )
-                waves.append(wave)
+            if patch_samples is not None:
+                samples = patch_samples
+            else:
+                assert definition.oscillator is not None
+                samples = np.empty((count, len(definition.frequencies)))
+                for i, frequency_hz in enumerate(definition.frequencies):
+                    samples[:, i], self.oscillators[i] = oscillator_samples(
+                        definition.oscillator,
+                        self.oscillators[i],
+                        np.full(count, frequency_hz)
+                        if frequencies is None
+                        else frequencies[:count, i],
+                        definition.sample_rate,
+                    )
             amplitude = self.amplitude_samples(count) * definition.gain
             if gains is not None:
                 amplitude *= gains[:count]
-            samples = waves[0][:, None] if len(waves) == 1 else np.column_stack(waves)
             if definition.filter_order == processing.FilterOrder.after_amplitude:
                 samples *= amplitude[:, None]
             if definition.filters:
@@ -487,6 +502,7 @@ class VoiceRenderer(VoiceEnvelopeRenderer):
                     samples,
                     values,
                     definition.sample_rate,
+                    backend=self.backend,
                 )
             output = route_samples(samples, definition.routes)
             if definition.filter_order == processing.FilterOrder.before_amplitude:
@@ -601,10 +617,12 @@ def prepare_trace(
 def prepare(score: SynthInstrumentScore | _native.PreparedSynthScore) -> PreparedSynth:
     """Validate the supported profile and isolate its prepared definitions."""
     score, sample_rate, channels = prepare_score_layout(score, "Synth")
-    voices: list[SynthVoice] = []
+    voices: list[SynthVoice | ModularVoice] = []
     for voice in score.body.voices:
-        if not isinstance(voice, SynthVoice):
-            raise EngineError("Oscillator engine requires oscillator voice templates")
+        if not isinstance(voice, (SynthVoice, ModularVoice)):
+            raise EngineError("Synth requires oscillator voices or modular voices")
+        if isinstance(voice, ModularVoice):
+            voice.modular.prepare(sample_rate)
         voice = expand_patch_outputs(voice)
         _validate_voice(voice)
         filters.parameters(voice.processing.filters, sample_rate, 1)
@@ -2128,9 +2146,23 @@ class OfflineSynth:
         self.frame = 0
         self.voices: dict[str, VoiceSnapshot] = {}
         self.templates = {
-            v.name: v
+            v.name: modular.route_inputs(v, definition.instrument.controls)
+            if isinstance(v, ModularVoice)
+            else v
             for v in self.definition.instrument.voices
-            if isinstance(v, SynthVoice)
+            if isinstance(v, (SynthVoice, ModularVoice))
+        }
+        self.reference_patches = {
+            v.name: modular.ReferencePatch(v.modular, definition.sample_rate)
+            for v in self.templates.values()
+            if isinstance(v, ModularVoice) and backend == "numpy"
+        }
+        self.native_patches = {
+            v.name: _native.ModularPatch(
+                v.modular.model_dump_json(), definition.sample_rate, 0
+            )
+            for v in self.templates.values()
+            if isinstance(v, ModularVoice) and backend == "native"
         }
         if tempo_map is None and any(
             m.clock == "beats"
@@ -2247,9 +2279,10 @@ class OfflineSynth:
         )
         if (
             template is None
-            or not isinstance(source, SynthVoice)
+            or not isinstance(source, (SynthVoice, ModularVoice))
             or action.settings != source
-            or action.oscillator != source.oscillator
+            or action.oscillator
+            != (source.oscillator if isinstance(source, SynthVoice) else None)
             or action.channels != source.channels
         ):
             raise EngineError("Voice start must match its prepared synth template")
@@ -2265,11 +2298,17 @@ class OfflineSynth:
             renderer=VoiceRenderer.start(
                 PreparedVoice(
                     sample_rate=self.definition.sample_rate,
-                    oscillator=template.oscillator,
+                    oscillator=template.oscillator
+                    if isinstance(template, SynthVoice)
+                    else None,
                     envelope=template.envelope,
                     frequencies=[action.pitch_hz],
                     gain=(
-                        native.prepare_oscillator(template.oscillator).gain(action.key)
+                        1.0
+                        if isinstance(template, ModularVoice)
+                        else native.prepare_oscillator(template.oscillator).gain(
+                            action.key
+                        )
                         if self.backend == "native"
                         else template.oscillator.gain(action.key)
                     ),
@@ -2280,20 +2319,35 @@ class OfflineSynth:
                         ["mono"], self.definition.channels, template.channels
                     ),
                 ),
-                action.tick if template.synchronize_oscillator else 0,
+                action.tick
+                if isinstance(template, SynthVoice) and template.synchronize_oscillator
+                else 0,
                 backend=self.backend,
             ),
             sources=sources,
             started_frame=action.tick,
         )
+        if isinstance(template, ModularVoice):
+            renderer = self.voices[action.voice_id].renderer
+            renderer.patch_key = action.envelfo_key
+            renderer.patch_state = (
+                self.reference_patches[template.name].initial()
+                if self.backend == "numpy"
+                else self.native_patches[template.name].start_voice(action.envelfo_key)
+            )
 
     def _parameters(
-        self, voice: VoiceSnapshot, start: int, frames: int
+        self,
+        voice: VoiceSnapshot,
+        start: int,
+        frames: int,
+        signals: dict[tuple[str, str], np.ndarray],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         template = self.templates[voice.template]
-        tuning, gains, filter_values = self.controls.parameters(
+        tuning, gains, filter_values = processing_parameters(
             template,
-            voice.sources,
+            signals,
+            self.definition.sample_rate,
             start,
             frames,
             backend=self.backend,
@@ -2319,10 +2373,58 @@ class OfflineSynth:
         output = np.zeros((frames, len(self.definition.channels)), dtype=np.float64)
         for voice in list(self.voices.values()):
             count = voice.renderer.active_frames(frames)
-            frequencies, gains, filter_values = self._parameters(voice, start, count)
-            output += voice.renderer.render(
-                frames, frequencies[:, None], gains, filter_values
+            template = self.templates[voice.template]
+            signals = self.controls.values(template, voice.sources, start, count)
+            frequencies, gains, filter_values = self._parameters(
+                voice, start, count, signals
             )
+            samples = None
+            if count and isinstance(template, ModularVoice):
+                renderer = voice.renderer
+                assert renderer.patch_state is not None
+                remaining = (
+                    None
+                    if renderer.release_frame is None
+                    else ceil(renderer.release_frame) - renderer.frame_count
+                )
+                samples, renderer.patch_state = modular.voice_samples(
+                    template,
+                    renderer.patch_state,
+                    self.reference_patches.get(template.name),
+                    frequencies,
+                    remaining,
+                    signals,
+                    renderer.patch_key,
+                )
+            audio = voice.renderer.render(
+                frames,
+                frequencies[:, None],
+                gains,
+                filter_values,
+                patch_samples=samples,
+            )
+            if (state := voice.renderer.patch_state) is not None:
+                fault_frame = (
+                    state.fault_frame
+                    if isinstance(state, modular.PatchState)
+                    else state.fault_frame()
+                )
+                if fault_frame is not None:
+                    offset = voice.started_frame + fault_frame - start
+                    if offset >= 0:
+                        name = (
+                            state.fault
+                            if isinstance(state, modular.PatchState)
+                            else state.fault()
+                        )
+                        warnings.warn(
+                            f"Silenced modular voice {voice.voice_id} at {name} "
+                            f"on frame {start + offset}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                    audio[max(0, offset) :] = 0
+            output += audio
             if voice.renderer.complete:
                 del self.voices[voice.voice_id]
                 self.controls.stop(voice.voice_id)
@@ -2330,7 +2432,7 @@ class OfflineSynth:
 
 
 class PersistentSynth:
-    """Native oscillator synth for one static uFor voice template."""
+    """Native synth for one oscillator or modular voice template."""
 
     live_owned: bool = False
 
@@ -2349,9 +2451,15 @@ class PersistentSynth:
         if type(context_capacity) is not int or context_capacity <= 0:
             raise EngineError("Persistent synth context capacity must be positive")
         templates = definition.instrument.voices
-        if len(templates) != 1 or not isinstance(templates[0], SynthVoice):
-            raise EngineError("Persistent synth requires one oscillator voice template")
+        if len(templates) != 1 or not isinstance(
+            templates[0], (SynthVoice, ModularVoice)
+        ):
+            raise EngineError(
+                "Persistent synth requires one oscillator or modular voice template"
+            )
         template = templates[0]
+        if isinstance(template, ModularVoice):
+            template = modular.route_inputs(template, definition.instrument.controls)
         if template.processing != Processing(
             tuning_cents=template.processing.tuning_cents,
             filters=template.processing.filters,
@@ -2374,10 +2482,18 @@ class PersistentSynth:
         self.context_capacity = context_capacity
         self._action_buffer = np.empty((action_capacity, 6), dtype=np.float64)
         authored = definition.source_instrument
+        original = authored.voices[0] if authored is not None else template
+        if authored is not None and isinstance(original, ModularVoice):
+            original = modular.route_inputs(original, definition.instrument.controls)
         prepared = _persistent_modulation(
             definition.sample_rate,
             definition.instrument.controls,
-            authored.voices[0] if authored is not None else template,
+            original,
+            additional_targets=[
+                ("modular", p.target.parameter, 0.0)
+                for p in template.modulation.parameters
+                if p.target.name == "modular"
+            ],
             patch_binding_order=[b.name for b in template.bindings]
             if authored is not None
             else None,
@@ -2412,8 +2528,14 @@ class PersistentSynth:
         generators, self.transform_nodes, transform_maps = _prepare_native_generators(
             rate, voices, template, prepared, tempo_map
         )
-        self._oscillator = native.prepare_oscillator(template.oscillator)
-        waveform, duty = self._oscillator.shape()
+        self._oscillator = (
+            native.prepare_oscillator(template.oscillator)
+            if isinstance(template, SynthVoice)
+            else None
+        )
+        waveform, duty = (
+            self._oscillator.shape() if self._oscillator is not None else (0, 0.5)
+        )
         self.runtime = _native.SynthRuntime(
             rate,
             waveform,
@@ -2433,6 +2555,8 @@ class PersistentSynth:
             self.runtime.set_route_maps(kind, mappings)
         self.runtime.set_route_maps(4, transform_maps)
         self.runtime.set_route_order(prepared[23])
+        if isinstance(template, ModularVoice):
+            self.runtime.set_modular(template.modular.model_dump_json())
 
     def advance(
         self, actions: list[instrument_trace.TraceAction], start: int, end: int
@@ -2687,7 +2811,7 @@ class PersistentSynth:
                     ):
                         raise EngineError("Voice start is missing its trigger context")
                 slot, frequency_hz, gain, phase = self._start(action, active)
-                if self.probabilistic_events:
+                if self.probabilistic_events or isinstance(self.template, ModularVoice):
                     self._encode_action(
                         count,
                         offset,
@@ -2836,11 +2960,12 @@ class PersistentSynth:
             self.definition.source_instrument or self.definition.instrument
         )
         source = source_instrument.voices[0]
-        assert isinstance(source, SynthVoice)
+        assert isinstance(source, (SynthVoice, ModularVoice))
         if (
             action.template != self.template.name
             or action.settings != source
-            or action.oscillator != source.oscillator
+            or action.oscillator
+            != (source.oscillator if isinstance(source, SynthVoice) else None)
             or action.channels != source.channels
         ):
             raise EngineError("Voice start must match its prepared synth template")
@@ -2849,12 +2974,15 @@ class PersistentSynth:
         slot = next((i for i, value in enumerate(active) if not value), None)
         if slot is None:
             raise EngineError("Persistent synth voice capacity exceeded")
-        gain = self._oscillator.gain(action.key)
+        gain = (
+            self._oscillator.gain(action.key) if self._oscillator is not None else 1.0
+        )
         phase = (
             _native.oscillator_phase(
                 action.tick, action.pitch_hz, self.definition.sample_rate
             )
-            if self.template.synchronize_oscillator
+            if isinstance(self.template, SynthVoice)
+            and self.template.synchronize_oscillator
             else 0.0
         )
         active[slot] = True
@@ -3130,7 +3258,7 @@ def validate_modulation(
         )
 
 
-def _validate_voice(voice: SynthVoice) -> None:
+def _validate_voice(voice: SynthVoice | ModularVoice) -> None:
     validate_envelope(voice.envelope)
     if voice.processing != Processing(
         tuning_cents=voice.processing.tuning_cents,

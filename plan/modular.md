@@ -145,9 +145,10 @@ dispatch dominates, process independent feed-forward sections in blocks
 and keep the frame loop around feedback only. Require the same audio and
 event timing before accepting the optimization.
 
-## Decisions before implementation
+## Result
 
-Confirm the uFor source placement and jack units first. Before the continuous
-stage, decide whether a stream patch belongs in an effect graph or has its
-own lifetime in an arrangement. An effect fits an incoming recording.
-A self-running sequencer also needs a clock and a stop when no input exists.
+All four stages are implemented. A uFor synth voice takes a `modular`
+source. A `ModularScore` runs independently in a `StreamPlayer`. Signals
+are dimensionless with explicit conversions for Hz, cents and gain.
+See [Play a modular patch](../doc/modular.md) and the
+[playback regressions](../test/test_modular.py).

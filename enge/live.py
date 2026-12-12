@@ -135,6 +135,14 @@ class NativeLiveEngine:
             raise synth.EngineError("Native live engine is closed")
         return self._runtime
 
+    def modular_faults(self) -> dict[str, dict[int, str]]:
+        """Return silenced voice slots and their failing modules by source."""
+        return {
+            n: dict(f)
+            for n, i in self.source_indices.items()
+            if (f := self.runtime.modular_faults(i))
+        }
+
     def close(self) -> None:
         """Release native queues and DSP state on the creating thread."""
         self._runtime = None
