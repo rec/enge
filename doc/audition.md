@@ -1,0 +1,39 @@
+# Compare two recordings
+
+Use aligned 48 kHz arrays with the same shape. Choose a loop and send the
+returned blocks to your player. Advance the offset by the number of frames
+played, even when switching cues. The offset wraps automatically.
+
+```pycon
+>>> import numpy as np
+>>> from enge.audition import Audition
+>>> original = np.random.default_rng(42).normal(0, 0.02, (48000, 2))
+>>> repaired = original.copy()
+>>> repaired[12000] = (original[11999] + original[12001]) / 2
+>>> loop = Audition(original, repaired, start_frame=11000, stop_frame=16000)
+>>> first = loop.read("original", 0, 512)
+>>> second = loop.read("repaired", 512, 512)
+>>> removed = loop.read("difference", 0, 5000)
+
+```
+
+The difference is the original minus the repair, at the original levels.
+
+## Blind listening
+
+Keep the key with the operator. Give the player only the trial objects.
+Each trial randomly assigns the recordings to A and B. X repeats one of
+them. The louder loop is attenuated to match the quieter loop's RMS across
+all channels. Avoid silent loops.
+
+```pycon
+>>> trials, key = loop.abx(12)
+>>> a = trials[0].read("A", 0, 512)
+>>> b = trials[0].read("B", 0, 512)
+>>> x = trials[0].read("X", 0, 512)
+
+```
+
+Collect one `"A"` or `"B"` response per trial in order.
+`key.export(path, responses)` writes a new JSON file and returns the
+number correct. To repeat the order, pass `seed=key.seed` to `abx`.

@@ -93,11 +93,6 @@ restore halfway through a gesture.
 
 ## Audio restoration
 
-Start with records, tape transfers and field recordings. Let users switch
-between the original, the repaired copy and the difference at the same
-playback position. If the difference contains snare hits, consonants
-or the ends of notes, the repair is taking too much away.
-
 ### Verify and document each repair
 
 Test on clean speech, percussion and sustained music with known defects
@@ -114,10 +109,6 @@ transfers to catch lost detail that synthetic tests miss.
   abrupt spectral change and repeated-audio candidates to original frame
   ranges. Let reviewers annotate, reject and export observations. A flagged
   discontinuity alone cannot establish that a recording was edited.
-- **Run blind listening comparisons.** Prepare randomized, level-matched
-  A/B/X trials with a shared loop range and synchronized switching. Keep the
-  answer key separate from the playback cues. Export trial order and responses
-  so a researcher can repeat the session or analyze it in a notebook.
 - **Exchange edits with a DAW.** Start with aligned Broadcast WAV stems,
   time references and cue markers. Round-trip a session through REAPER and
   check the imported starts against the original frame positions. Add an
