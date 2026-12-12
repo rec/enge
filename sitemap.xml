@@ -4,16 +4,19 @@
         <loc>https://rec.github.io/enge/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/envelfo-contract/</loc>
+        <loc>https://rec.github.io/enge/arrangements/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/live-callback-audit/</loc>
+        <loc>https://rec.github.io/enge/effects/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/live-effects-benchmark/</loc>
+        <loc>https://rec.github.io/enge/first-note/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/performance-binding/</loc>
+        <loc>https://rec.github.io/enge/live/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/midi/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/</loc>
@@ -22,7 +25,37 @@
         <loc>https://rec.github.io/enge/reference/enge/_native/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/auto_pan/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/bitcrusher/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/captured_buffer/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/click_reducer/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/compressor/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/control/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/convolution/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/dynamic_eq/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/dynamics/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/effect_controls/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/effect_snapshot/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/effects/</loc>
@@ -37,13 +70,40 @@
         <loc>https://rec.github.io/enge/reference/enge/fm/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/follower/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/frequency_shifter/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/highpass/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/lfo/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/limiter/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/live/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/live_sampler/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/lofi/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/looper/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/midi/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/mixer/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/multiband/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/native/</loc>
@@ -55,13 +115,40 @@
         <loc>https://rec.github.io/enge/reference/enge/noise/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/octave/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/oversampled_compressor/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/oversampled_gate/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/peak_follower_limiter/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/performance/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/phaser/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/pitch_tracker/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/presets/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/rectifier/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/render/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/resonant/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/routing/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/rubberband/</loc>
@@ -76,7 +163,40 @@
         <loc>https://rec.github.io/enge/reference/enge/sampler/</loc>
       </url>
       <url>
+        <loc>https://rec.github.io/enge/reference/enge/score_library/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_blur/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_delay/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_denoiser/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_freeze/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_morph/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/spectral_transform/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/stereo_analysis/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/sympathetic_strings/</loc>
+      </url>
+      <url>
         <loc>https://rec.github.io/enge/reference/enge/synth/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/transient/</loc>
+      </url>
+      <url>
+        <loc>https://rec.github.io/enge/reference/enge/waveshaper/</loc>
       </url>
       <url>
         <loc>https://rec.github.io/enge/reference/enge/yamaha/</loc>
@@ -88,12 +208,12 @@
         <loc>https://rec.github.io/enge/reference/enge/yamaha_lfo/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/test-performance/</loc>
+        <loc>https://rec.github.io/enge/reference/enge/yamaha_portamento/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/yamaha-reference/</loc>
+        <loc>https://rec.github.io/enge/stretch/</loc>
       </url>
       <url>
-        <loc>https://rec.github.io/enge/yamaha-reference/dexed-mki-core/</loc>
+        <loc>https://rec.github.io/enge/yamaha-profile/</loc>
       </url>
 </urlset>
