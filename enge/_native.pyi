@@ -303,6 +303,8 @@ class LiveRuntime:
         max_records: int = 10000,
         direct_gain: float = 1.0,
         stage_controls: tuple[int, list[str]] | None = None,
+        wavetable: Wavetable | None = None,
+        scan_target: int | None = None,
     ) -> int: ...
     def submit(self, source: int, actions: np.ndarray) -> None: ...
     def process_into(
@@ -786,6 +788,17 @@ class PreparedOscillator:
 def oscillator_phase(
     frame: int | float, frequency_hz: float, sample_rate: int
 ) -> float: ...
+
+class Wavetable:
+    def __init__(self, tables: np.ndarray) -> None: ...
+    def render(
+        self,
+        phase: tuple[float, float],
+        frequencies: np.ndarray,
+        scan: np.ndarray,
+        sample_rate: int,
+    ) -> tuple[np.ndarray, tuple[float, float]]: ...
+
 def band_limited_samples(
     waveform: str,
     phase: tuple[float, float],

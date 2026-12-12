@@ -1,0 +1,181 @@
+from pathlib import Path
+
+import numpy as np
+from test_sample_instrument import sample_score
+from test_synth import check_audio
+from ufor.events import ControlChange, PerformanceEvent, Trigger
+from ufor.samples.instrument import SampleInstrumentScore
+
+from enge import live, sample_instrument
+
+
+def check_source(
+    tmp_path: Path,
+    prepared: sample_instrument.PreparedSampler,
+    events: list[PerformanceEvent],
+    expected: np.ndarray,
+    split: int,
+) -> None:
+    actions = sample_instrument.prepare_trace(prepared, events, seed=527).actions
+    head = [a for a in actions if a.tick < split]
+    tail = [a for a in actions if a.tick >= split]
+    for backend in ("numpy", "native"):
+        player = sample_instrument.OfflineSampler(prepared, backend)
+        first = player.advance(list(head), 0, split)
+        state = player.snapshot().model_dump_json()
+        player = sample_instrument.OfflineSampler(prepared, backend)
+        player.restore(sample_instrument.SamplerSnapshot.model_validate_json(state))
+        actual = np.vstack([first, player.advance(list(tail), split, 48000)])
+        check_audio(tmp_path / f"{backend}.wav", actual, expected, atol=1e-8)
+    engine = live.NativeLiveEngine(
+        {"source": sample_instrument.PersistentSampler(prepared, voices=2)}, 2048
+    )
+    output = np.empty_like(expected)
+    engine.advance_into({"source": list(head)}, [], 0, split, output[:split])
+    checkpoint = engine.snapshot()
+    for block in (257, 2048):
+        engine.restore(checkpoint)
+        for start in range(split, 48000, block):
+            end = min(start + block, 48000)
+            batch = [a for a in tail if start <= a.tick < end]
+            engine.advance_into(
+                {"source": list(batch)}, [], start, end, output[start:end]
+            )
+        check_audio(tmp_path / f"live-{block}.wav", output, expected, atol=1e-8)
+
+
+def test_two_sample_cycle_preserves_alternating_level(tmp_path: Path) -> None:
+    raw = sample_score(frames=4).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["slices"][0].update(start_frame=1, end_frame=3)
+    body["slots"] = [
+        {
+            "name": "short",
+            "source": {"kind": "wavetable", "cycles": ["slice"]},
+            "mapping": body["slots"][0]["mapping"],
+            "channels": [{"input": "mono", "output": "right", "gain": 1}],
+        }
+    ]
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw),
+        {"asset": np.array([[1.0], [0.25], [-0.25], [1.0]])},
+    )
+    expected = np.zeros((48000, 2))
+    expected[:, 1] = 0.25 * np.cos(2 * np.pi * np.arange(48000) * 440 / 48000)
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0, ordinal=0, part="main", trigger_id="note", key=69, pitch_hz=440
+            )
+        ],
+        expected,
+        617,
+    )
+
+
+def test_pressure_scans_only_one_note_of_a_wavetable_chord(tmp_path: Path) -> None:
+    raw = sample_score(frames=128).model_dump(mode="json")
+    raw["assets"][0]["audio"]["channels"] = ["mono"]
+    body = raw["body"]
+    body["slices"] = [
+        {"name": "a", "asset": "asset", "end_frame": 64},
+        {"name": "b", "asset": "asset", "start_frame": 64, "end_frame": 128},
+    ]
+    body["settings"]["controls"] = {"pressure": {}}
+    target = {"name": "wavetable", "parameter": "scan"}
+    body["slots"] = [
+        {
+            "name": "vowel",
+            "source": {
+                "kind": "wavetable",
+                "cycles": ["a", "b"],
+                "phase_cycles": 0.125,
+                "scan": 0.25,
+            },
+            "mapping": body["slots"][0]["mapping"],
+            "channels": [{"input": "mono", "output": "left", "gain": 1}],
+            "bindings": [{"kind": "control", "name": "force", "control": "pressure"}],
+            "modulation": {
+                "sources": [
+                    {"name": "force", "scope": "trigger", "minimum": 0, "maximum": 1}
+                ],
+                "parameters": [
+                    {
+                        "target": target,
+                        "unit": "ratio",
+                        "scope": "voice",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "default": 0.25,
+                    }
+                ],
+                "routes": [
+                    {
+                        "name": "move",
+                        "target": target,
+                        "source": "force",
+                        "operation": "add",
+                        "unit": "ratio",
+                        "points": [
+                            {"input": 0, "amount": 0},
+                            {"input": 1, "amount": 0.75},
+                        ],
+                    }
+                ],
+            },
+        }
+    ]
+    phase = 2 * np.pi * np.arange(64) / 64
+    # The 30th harmonic is above Nyquist for the upper note.
+    audio = np.r_[
+        0.4 * np.sin(phase) + 0.1 * np.sin(30 * phase), 0.2 * np.cos(2 * phase)
+    ]
+    prepared = sample_instrument.prepare(
+        SampleInstrumentScore.model_validate(raw), {"asset": audio[:, None]}
+    )
+    frames = np.arange(48000)
+    expected = np.zeros((48000, 2))
+    # Tune to table knots so cubic interpolation introduces no error.
+    for key, hz in ((69, 468.75), (81, 937.5)):
+        angle = 2 * np.pi * (0.125 + frames * hz / 48000)
+        scan = 0.25 + 0.75 * np.clip((frames - 701) / 240, 0, 1) if key == 69 else 0.25
+        first = 0.4 * np.sin(angle)
+        if key == 69:
+            first += 0.1 * np.sin(30 * angle)
+        expected[:, 0] += (1 - scan) * first + scan * 0.2 * np.cos(2 * angle)
+    check_source(
+        tmp_path,
+        prepared,
+        [
+            Trigger(
+                tick=0,
+                ordinal=0,
+                part="main",
+                trigger_id="low",
+                key=69,
+                pitch_hz=468.75,
+            ),
+            Trigger(
+                tick=0,
+                ordinal=1,
+                part="main",
+                trigger_id="high",
+                key=81,
+                pitch_hz=937.5,
+            ),
+            ControlChange(
+                tick=701,
+                ordinal=0,
+                scope="trigger",
+                part="main",
+                trigger_id="low",
+                control="pressure",
+                value=1,
+            ),
+        ],
+        expected,
+        823,
+    )

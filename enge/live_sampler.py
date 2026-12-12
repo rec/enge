@@ -108,6 +108,7 @@ def prepare_slots(
         spatial = sampler.definition.spatial_targets.get(slot.name)
         spatial_indices: list[range] = []
         oscillator_pair_indices = None
+        scan_target = None
         modal_bank = None
         maps = []
         names = []
@@ -136,14 +137,14 @@ def prepare_slots(
                 for b in template.bindings
                 if isinstance(b, processing.ControlBinding)
             }
-            eq_owners = {p.target.name for p in template.modulation.parameters}
+            owners = {p.target.name for p in template.modulation.parameters}
             eq_targets = []
             band_offset = len(settings.processing.equalizer) if group == 0 else 0
             for band_index, band in enumerate(
                 template.processing.equalizer, band_offset
             ):
                 owner = f"eq-{band.name}"
-                if owner not in eq_owners:
+                if owner not in owners:
                     continue
                 width = (
                     "resonance"
@@ -174,14 +175,18 @@ def prepare_slots(
                     len(parameters) // 3 + len(additional_targets),
                 )
                 additional_targets.extend(modal.TARGETS)
-            pair_targets = []
-            if any(
-                p.target.name == "oscillator-pair"
-                for p in template.modulation.parameters
-            ):
+            source_targets = []
+            if "wavetable" in owners:
+                scan_target = len(parameters) // 3 + len(additional_targets)
+                source_targets = [
+                    (p.target.name, p.target.parameter, p.default)
+                    for p in template.modulation.parameters
+                    if p.target.name == "wavetable"
+                ]
+            elif "oscillator-pair" in owners:
                 start = len(parameters) // 3 + len(additional_targets)
                 oscillator_pair_indices = (start, start + 1)
-                pair_targets = [
+                source_targets = [
                     ("oscillator-pair", "detune_cents", 0.0),
                     ("oscillator-pair", "depth_scale", 1.0),
                 ]
@@ -210,14 +215,14 @@ def prepare_slots(
                 else None,
                 additional_targets=[
                     *((name, field, None) for name, field in additional_targets),
-                    *pair_targets,
+                    *source_targets,
                     *lfo_targets,
                     *depth_targets,
                 ],
             )
             controls = prepared[0]
             filter_offset = len(parameters) // 3
-            first_lfo = filter_offset + len(additional_targets) + len(pair_targets)
+            first_lfo = filter_offset + len(additional_targets) + len(source_targets)
             first_filter = first_lfo + len(lfo_targets) + len(depth_targets)
             if template.envelfos:
                 generator_groups.append(
@@ -380,6 +385,8 @@ def prepare_slots(
                 *voice_arguments,
                 direct_gain=slot.direct_gain,
                 stage_controls=stage_controls,
+                wavetable=sampler.definition.wavetables.get(slot.name),
+                scan_target=scan_target,
             )
         else:
             assert sample is not None

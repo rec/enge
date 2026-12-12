@@ -4,6 +4,28 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from . import _native
+
+
+def prepare(cycles: Sequence[np.ndarray]) -> _native.Wavetable:
+    """Build octave tables for authored cycles without realigning their phases."""
+    data = np.stack(cycles)
+    points = 2048
+    spectrum = np.fft.rfft(data, norm="forward")
+    # Splitting a real Nyquist bin into positive and negative frequencies
+    # preserves its level when a short cycle is interpolated.
+    if data.shape[1] % 2 == 0:
+        spectrum[:, -1] *= 0.5
+    highest = min(data.shape[1] // 2, points // 2 - 1)
+    levels = 1 + (highest - 1).bit_length()
+    tables = np.empty((len(cycles), levels, points))
+    for level in range(levels):
+        limit = min(1 << level, points // 2 - 1)
+        tables[:, level] = np.fft.irfft(
+            spectrum[:, : limit + 1], n=points, norm="forward"
+        )
+    return _native.Wavetable(tables)
+
 
 def extract_cycles(
     recording: np.ndarray,

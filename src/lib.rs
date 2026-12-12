@@ -216,6 +216,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_class::<live::LiveRuntime>()?;
+    module.add_class::<band_limited::Wavetable>()?;
     module.add_class::<performance::PreparedMidiBindings>()?;
     module.add_class::<score_library::PreparedScoreLibrary>()?;
     module.add_class::<performance::MidiHeldNotes>()?;

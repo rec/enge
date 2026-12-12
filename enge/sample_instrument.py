@@ -27,6 +27,7 @@ from ufor.samples import (
     processing,
     trace,
 )
+from ufor.samples.source import GranularSource, PartialsSource, WavetableSource
 from ufor.streams import AudioType
 
 from . import (
@@ -36,6 +37,7 @@ from . import (
     modal,
     sampler,
     synth,
+    wavetable,
 )
 
 STEREO_TARGETS = ("stereo_balance", "stereo_width", "stereo_position")
@@ -66,6 +68,7 @@ class PreparedSampler(Model, frozen=True):
     sample_rate: int
     channels: list[str]
     samples: dict[str, sampler.PreparedSample]
+    wavetables: dict[str, _native.Wavetable] = Field(exclude=True)
     settings: dict[str, processing.SamplerSoundSettings]
     routes: dict[str, list[list[float]]]
     spatial_targets: dict[str, PreparedSpatial] = Field(default_factory=dict)
@@ -370,6 +373,7 @@ def prepare(
     )
     _validate_settings(score.body.settings)
     samples: dict[str, sampler.PreparedSample] = {}
+    wavetables: dict[str, _native.Wavetable] = {}
     slot_playback: dict[str, _native.PreparedSlotPlayback] = {}
     settings: dict[str, processing.SamplerSoundSettings] = {}
     authored_slot_settings: dict[str, processing.SamplerSoundSettings] = {}
@@ -429,6 +433,16 @@ def prepare(
         traversal = prepared_slots.playback(slot.name)
         slot_playback[slot.name] = traversal
         if selection is None:
+            assert isinstance(slot, instrument.GeneratedSampleSlot)
+            if isinstance(slot.source, WavetableSource):
+                wavetables[slot.name] = wavetable.prepare(
+                    [
+                        decoded[s.asset][s.start_frame : s.end_frame, 0]
+                        for s in map(slices.__getitem__, slot.source.cycles)
+                    ]
+                )
+            elif isinstance(slot.source, (GranularSource, PartialsSource)):
+                raise synth.EngineError("Unsupported generated sampler source")
             continue
         assert isinstance(slot, instrument.SampleSlot)
         resolved, additional_plays, end_fade_seconds, end_hold = traversal.resolved()
@@ -469,6 +483,7 @@ def prepare(
         sample_rate=sample_rate,
         channels=output.channels,
         samples=samples,
+        wavetables=wavetables,
         settings=settings,
         routes=routes,
         spatial_targets=spatial_targets,
@@ -1594,6 +1609,8 @@ class OfflineSampler:
                         pair_detune=slot_values.get(
                             ("oscillator-pair", "detune_cents")
                         ),
+                        bank=self.definition.wavetables.get(voice.template),
+                        scan=slot_values.get(("wavetable", "scan")),
                         pair_depth_scale=slot_values.get(
                             ("oscillator-pair", "depth_scale")
                         ),
@@ -2873,6 +2890,7 @@ def _validate_settings(settings: processing.SoundSettings) -> None:
             if p.target.name.startswith("eq-")
             or p.target.name == "modal_bank"
             or p.target.name == "oscillator-pair"
+            or p.target.name == "wavetable"
             or p.target.name == "processing"
             and p.target.parameter in ("pan", *STEREO_TARGETS)
             or p.target.is_lfo_parameter()

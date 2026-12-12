@@ -27,6 +27,7 @@ from ufor.samples.source import (
     PitchedGeneratedSource,
     SineSource,
     UnisonSource,
+    WavetableSource,
     generated_input_channels,
 )
 from ufor.segments import Segment
@@ -417,6 +418,8 @@ class PreparedGeneratedVoice(_PreparedSamplerVoice, frozen=True):
                 "Resolved random phase requires a zero-phase periodic source"
             )
         if self.reference_pitch_hz is None:
+            if isinstance(self.generator, WavetableSource):
+                raise EngineError("Wavetables require a reference pitch")
             if isinstance(self.generator, SineSource):
                 raise EngineError("Generated sine requires a reference pitch")
             if isinstance(self.generator, BandLimitedSource):
@@ -927,6 +930,8 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
         *,
         pair_detune: np.ndarray | None = None,
         pair_depth_scale: np.ndarray | None = None,
+        bank: _native.Wavetable | None = None,
+        scan: np.ndarray | None = None,
     ) -> np.ndarray:
         count = self.active_frames(frames)
         output = np.zeros((frames, len(self.definition.routes[0])))
@@ -939,9 +944,26 @@ class GeneratedVoiceRenderer(_SamplerVoiceRenderer):
                 with np.errstate(over="ignore", under="ignore"):
                     frequencies = pitch_ratios[:count] * reference
                 waveform = (
-                    "sine" if isinstance(generator, SineSource) else generator.waveform
+                    "sine"
+                    if isinstance(generator, (SineSource, WavetableSource))
+                    else generator.waveform
                 )
-                if isinstance(generator, UnisonSource):
+                if isinstance(generator, WavetableSource):
+                    if bank is None:
+                        raise EngineError("Missing wavetable cycles")
+                    samples, (position, error) = bank.render(
+                        (self.oscillator.position, self.oscillator.error),
+                        frequencies,
+                        np.full(count, generator.scan, dtype=float)
+                        if scan is None
+                        else scan[:count],
+                        rate,
+                    )
+                    self.oscillator = synth.OscillatorState(
+                        position=position, error=error
+                    )
+                    audio = samples[:, None]
+                elif isinstance(generator, UnisonSource):
                     audio = np.zeros((count, 2))
                     states = []
                     for component, state in zip(

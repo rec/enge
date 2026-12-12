@@ -79,6 +79,11 @@ struct UnisonComponent {
 #[derive(Clone, PartialEq)]
 enum OscillatorLayout {
     Single,
+    Wavetable {
+        bank: band_limited::Wavetable,
+        scan: f64,
+        target: Option<usize>,
+    },
     Unison(Vec<UnisonComponent>),
     Pair {
         mode: OscillatorPairMode,
@@ -91,7 +96,7 @@ enum OscillatorLayout {
 impl OscillatorLayout {
     fn count(&self) -> usize {
         match self {
-            Self::Single => 1,
+            Self::Single | Self::Wavetable { .. } => 1,
             Self::Unison(components) => components.len(),
             Self::Pair { .. } => 2,
         }
@@ -584,7 +589,7 @@ impl LiveRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None))]
+    #[pyo3(signature = (source, reference_hz, routes, envelope, voices, batch_capacity, filters, filter_after_amplitude, *, max_records=10000, direct_gain=1.0, stage_controls=None, wavetable=None, scan_target=None))]
     fn add_generated_sample(
         &mut self,
         source: &str,
@@ -598,6 +603,8 @@ impl LiveRuntime {
         max_records: usize,
         direct_gain: f64,
         stage_controls: Option<(usize, Vec<String>)>,
+        wavetable: Option<&band_limited::Wavetable>,
+        scan_target: Option<usize>,
     ) -> PyResult<usize> {
         let source = serde_json::from_str(source)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -621,6 +628,29 @@ impl LiveRuntime {
                 })
             };
         let signal = match source {
+            GeneratedSource::Wavetable {
+                cycles,
+                phase_cycles,
+                scan,
+            } => {
+                let bank = wavetable
+                    .filter(|b| b.cycles == cycles.len())
+                    .ok_or_else(|| PyValueError::new_err("Missing or incompatible cycle bank"))?;
+                oscillator(
+                    phase_cycles,
+                    None,
+                    OscillatorLayout::Wavetable {
+                        bank: bank.clone(),
+                        scan,
+                        target: scan_target,
+                    },
+                )?
+            }
+            GeneratedSource::Granular { .. } | GeneratedSource::Partials { .. } => {
+                return Err(PyValueError::new_err(
+                    "Unsupported generated sampler source",
+                ));
+            }
             GeneratedSource::Sine { phase_cycles } => {
                 oscillator(phase_cycles, None, OscillatorLayout::Single)?
             }
@@ -757,7 +787,15 @@ impl LiveRuntime {
             return Err(PyValueError::new_err("Invalid live sample source"));
         };
         let eq = equalizer.unwrap_or_default();
+        let scan = match &runtime.signal {
+            SampleSignal::Oscillator {
+                layout: OscillatorLayout::Wavetable { target, .. },
+                ..
+            } => *target,
+            _ => None,
+        };
         if self.frame != 0
+            || scan.is_some_and(|i| i < 4 || i >= parameters.len() / 3)
             || (spatial.is_none() && spatial_pair_start != 0)
             || parameters.len() % 3 != 0
             || (parameters.len() / 3).checked_sub(
@@ -765,6 +803,7 @@ impl LiveRuntime {
                     + 3 * eq.len()
                     + spatial.as_ref().map_or(0, |(_, indices)| 2 * indices.len())
                     + 2 * usize::from(oscillator_pair.is_some())
+                    + usize::from(scan.is_some())
                     + 3 * usize::from(modal_bank.is_some())
                     + crossfades.len(),
             ) != Some(lfo_parameter_count)
@@ -1752,6 +1791,16 @@ impl SampleRuntime {
             ),
             None => (1.0, 1.0),
         };
+        let scan = match &self.signal {
+            SampleSignal::Oscillator {
+                layout:
+                    OscillatorLayout::Wavetable {
+                        target: Some(i), ..
+                    },
+                ..
+            } => Some(self.parameter(voice, *i, frame)?),
+            _ => None,
+        };
         let end_gain = match &mut self.signal {
             SampleSignal::File(file) => {
                 let cursor = &mut file.cursors[voice];
@@ -1783,6 +1832,21 @@ impl SampleRuntime {
             } => {
                 let frequency = step * *reference_hz;
                 match layout {
+                    OscillatorLayout::Wavetable {
+                        bank,
+                        scan: default,
+                        ..
+                    } => {
+                        if !frequency.is_finite() || frequency <= 0.0 {
+                            return Err(NativeError::Message("Invalid wavetable frequency"));
+                        }
+                        self.source_values[0] = bank.sample(
+                            &mut phases[voice],
+                            frequency,
+                            self.rate,
+                            scan.unwrap_or(*default),
+                        );
+                    }
                     OscillatorLayout::Single => {
                         self.source_values[0] = periodic_sample(
                             *bank,
