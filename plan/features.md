@@ -110,9 +110,6 @@ or the ends of notes, the repair is taking too much away.
 - **Local spectral repair.** Mark a squeak or whistle in time and frequency.
   Interpolate from surrounding audio or an aligned second channel. Preserve
   samples outside the selected interval and its visible crossfades.
-- **Clipping and dropouts.** Mark flat peaks and missing spans separately.
-  Estimate short clipped peaks from their slopes. For longer gaps, offer an
-  aligned alternate transfer and flag gaps with no credible replacement.
 - **Tape speed and azimuth.** Estimate wow and flutter from a pilot tone or
   stable reference. Show the speed curve before resampling. Separately
   estimate interchannel delay on shared material and audition mono

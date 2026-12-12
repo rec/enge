@@ -109,6 +109,54 @@ def find_crackle(audio: np.ndarray, *, threshold: float = 0.005) -> list[Span]:
     return spans
 
 
+class Losses(BaseModel, frozen=True):
+    """Editable candidates on the original timeline."""
+
+    clipping: list[Span] = Field(default_factory=list)
+    dropouts: list[Span] = Field(default_factory=list)
+
+
+def find_losses(audio: np.ndarray, *, minimum_peak: float = 0.98) -> Losses:
+    """Locate high flat extrema and digital silence of four frames or more."""
+    _check_audio(audio)
+    if not np.isfinite(minimum_peak) or minimum_peak <= 0:
+        raise ValueError("Expected a finite positive peak threshold")
+    clipping = []
+    dropouts = []
+    for channel, samples in enumerate(audio.T):
+        equal = samples[1:] == samples[:-1]
+        edges = np.flatnonzero(np.diff(equal, prepend=False, append=False))
+        for a, b in edges.reshape(-1, 2):
+            start, stop = int(a), int(b) + 1
+            level = samples[start]
+            if level == 0 and stop - start >= 4:
+                dropouts.append(Span(channel=channel, start=start, stop=stop))
+            elif abs(level) >= minimum_peak:
+                sign = np.sign(level)
+                if start and sign * samples[start - 1] > abs(level):
+                    continue
+                if stop < len(samples) and sign * samples[stop] > abs(level):
+                    continue
+                clipping.append(Span(channel=channel, start=start, stop=stop))
+    return Losses(clipping=clipping, dropouts=dropouts)
+
+
+def repair_losses(
+    audio: np.ndarray, losses: Losses, *, aligned: np.ndarray | None = None
+) -> tuple[np.ndarray, list[Span]]:
+    """Estimate short clipped peaks and missing samples on a copy.
+
+    For longer or uncertain spans, use a level-matched alternate only if
+    both shoulders agree. Return unchanged selections for review. Estimated
+    peaks may exceed full scale.
+    """
+    if aligned is not None:
+        _check_audio(aligned)
+        if aligned.shape != audio.shape:
+            raise ValueError("Expected an aligned transfer of the same shape")
+    return _repair(audio, losses.dropouts, losses.clipping, aligned, 0, len(audio))
+
+
 def repair_pops(
     audio: np.ndarray,
     spans: Sequence[Span],
@@ -125,13 +173,25 @@ def repair_pops(
     """
     if stop_frame is None:
         stop_frame = len(audio)
+    return _repair(audio, spans, (), None, start_frame, stop_frame)
+
+
+def _repair(
+    audio: np.ndarray,
+    gaps: Sequence[Span],
+    clipping: Sequence[Span],
+    aligned: np.ndarray | None,
+    start_frame: int,
+    stop_frame: int,
+) -> tuple[np.ndarray, list[Span]]:
     if not 0 <= start_frame < stop_frame <= len(audio):
         raise ValueError("Invalid output range")
     region = audio[start_frame:stop_frame]
     _check_audio(region)
     output = region.astype(float, copy=True)
     review = []
-    ordered = sorted(spans, key=lambda s: (s.channel, s.start))
+    clipped = set(clipping)
+    ordered = sorted([*gaps, *clipping], key=lambda s: (s.channel, s.start))
     for i, span in enumerate(ordered):
         channel, start, stop = span.channel, span.start, span.stop
         if channel >= audio.shape[1] or stop > len(audio):
@@ -150,21 +210,28 @@ def repair_pops(
         if not (np.isfinite(before).all() and np.isfinite(after).all()):
             raise ValueError("Expected finite prediction context")
         length = stop - start
-        if length > 96 or min(len(before), len(after)) < (16 if length <= 4 else 64):
+        if span in clipped:
+            prediction = _peak(before, audio[start:stop, channel], after)
+        else:
+            prediction = _predict_gap(before, after, length)
+        if prediction is None and aligned is not None:
+            donor = aligned[:, channel]
+            if _matches(before, donor[left:start]) and _matches(
+                after, donor[stop:right][::-1]
+            ):
+                candidate = donor[start:stop]
+                minimum = abs(audio[start, channel]) if span in clipped else 0.98
+                defects = find_losses(candidate[:, None], minimum_peak=minimum or 0.98)
+                if (
+                    np.any(candidate)
+                    and not np.array_equal(candidate, audio[start:stop, channel])
+                    and not defects.clipping
+                    and not defects.dropouts
+                ):
+                    prediction = candidate
+        if prediction is None:
             review.append(span)
             continue
-        forward = _predict(before, length)
-        backward = _predict(after, length)
-        if forward is None or backward is None:
-            review.append(span)
-            continue
-        backward = backward[::-1]
-        scale = max(np.std(before), np.std(after), 1e-8)
-        if np.mean((forward - backward) ** 2) > (0.5 * scale) ** 2:
-            review.append(span)
-            continue
-        weight = np.arange(1, length + 1) / (length + 1)
-        prediction = forward + weight * (backward - forward)
         a, b = max(start, start_frame), min(stop, stop_frame)
         output[a - start_frame : b - start_frame, channel] = prediction[
             a - start : b - start
@@ -331,6 +398,49 @@ def _check_audio(audio: np.ndarray) -> None:
         raise ValueError(
             "Expected finite floating-point audio shaped (frames, channels)"
         )
+
+
+def _matches(original: np.ndarray, alternate: np.ndarray) -> bool:
+    if len(original) < 64 or np.std(original) == 0:
+        return False
+    return bool(np.mean((original - alternate) ** 2) <= 0.01 * np.var(original))
+
+
+def _peak(before: np.ndarray, flat: np.ndarray, after: np.ndarray) -> np.ndarray | None:
+    if len(flat) > 48 or min(len(before), len(after)) < 3:
+        return None
+    # Cubic Hermite bridge with one-sided slope estimates at each end.
+    width = len(flat) + 1
+    t = np.arange(1, width) / width
+    peak = np.zeros(len(flat))
+    for side, u in ((before, t), (after, 1 - t)):
+        a, b, c = side[-3:]
+        slope = (3 * c - 4 * b + a) / 2
+        if slope * flat[0] <= 0:
+            return None
+        peak += (1 - u) ** 2 * ((1 + 2 * u) * c + u * width * slope)
+    if np.any(peak * np.sign(flat) < np.abs(flat)) or np.max(np.abs(peak)) > 2 * abs(
+        flat[0]
+    ):
+        return None
+    return peak
+
+
+def _predict_gap(
+    before: np.ndarray, after: np.ndarray, length: int
+) -> np.ndarray | None:
+    if length > 96 or min(len(before), len(after)) < (16 if length <= 4 else 64):
+        return None
+    forward = _predict(before, length)
+    backward = _predict(after, length)
+    if forward is None or backward is None:
+        return None
+    backward = backward[::-1]
+    scale = max(np.std(before), np.std(after), 1e-8)
+    if np.mean((forward - backward) ** 2) > (0.5 * scale) ** 2:
+        return None
+    weight = np.arange(1, length + 1) / (length + 1)
+    return forward + weight * (backward - forward)
 
 
 def _predict(context: np.ndarray, length: int) -> np.ndarray | None:

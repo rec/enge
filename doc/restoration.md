@@ -39,6 +39,21 @@ the music before accepting it.
 
 ```
 
+## Clipping and dropouts
+
+Review `clipping` and `dropouts` separately. Remove intentional silence
+from the selections. Pass a time- and level-matched second transfer as
+`aligned` to fill longer gaps. Leave headroom for reconstructed peaks.
+
+```pycon
+>>> from enge.restoration import find_losses, repair_losses
+>>> take = np.sin(np.arange(48000)[:, None] * 0.1)
+>>> clipped = np.clip(take, -0.98, 0.98)
+>>> losses = find_losses(clipped)
+>>> restored, review = repair_losses(clipped, losses, aligned=take)
+
+```
+
 ## Surface noise and tape hiss
 
 Select a pause with only the noise you want to remove. Here the first
