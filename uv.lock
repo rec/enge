@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.13"
 
 [options]
-exclude-newer = "2026-12-06T11:14:43.020394Z"
+exclude-newer = "2026-12-06T12:10:09.261433Z"
 exclude-newer-span = "P1W"
 
 [manifest]
@@ -38,7 +38,7 @@ wheels = [
 
 [[package]]
 name = "enge"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "envelfo" },
