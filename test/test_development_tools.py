@@ -1,10 +1,22 @@
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import ModuleType
 from xml.etree import ElementTree
 
 import pytest
 
-from scripts.check_wt11_reference import check, compare_rates, rate_table
-from scripts.summarize_callback_audit import summarize
+
+def load_tool(name: str) -> ModuleType:
+    source = Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py"
+    spec = spec_from_file_location(name, source)
+    assert spec is not None and spec.loader is not None
+    tool = module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+check_wt11_reference = load_tool("check_wt11_reference")
+summarize_callback_audit = load_tool("summarize_callback_audit")
 
 
 def test_callback_summary_combines_reports_and_retains_nonzero_heap_counts(
@@ -32,7 +44,7 @@ def test_callback_summary_combines_reports_and_retains_nonzero_heap_counts(
         report = tmp_path / f"audit-{i}.xml"
         ElementTree.ElementTree(root).write(report)
         reports.append(report)
-    summary = summarize(reports)
+    summary = summarize_callback_audit.summarize(reports)
     assert summary.tests == 4
     assert summary.successful == [12, 0, 0, 0]
     assert summary.failed == [4, 8, 12, 16]
@@ -46,7 +58,7 @@ def test_callback_summary_rejects_reports_without_heap_measurements(
     report = tmp_path / "ordinary.xml"
     report.write_text("<testsuites><testsuite><testcase /></testsuite></testsuites>")
     with pytest.raises(ValueError, match="No native_callback_heap"):
-        summarize([report])
+        summarize_callback_audit.summarize([report])
 
 
 @pytest.mark.parametrize("rate", [0, 50, 99])
@@ -54,13 +66,13 @@ def test_wt11_reference_check_detects_mismatches_throughout_legal_range(
     rate: int,
 ) -> None:
     reference = list(range(101))
-    compare_rates(reference, reference[:100])
+    check_wt11_reference.compare_rates(reference, reference[:100])
     actual = reference[:100]
     actual[rate] += 1
     with pytest.raises(ValueError, match=f"rates: {rate}$"):
-        compare_rates(reference, actual)
+        check_wt11_reference.compare_rates(reference, actual)
     with pytest.raises(ValueError, match="exactly 100"):
-        compare_rates(reference, actual[:-1])
+        check_wt11_reference.compare_rates(reference, actual[:-1])
 
 
 def test_reference_table_is_read_as_data_without_executing_source(
@@ -68,8 +80,8 @@ def test_reference_table_is_read_as_data_without_executing_source(
 ) -> None:
     reference = tmp_path / "reference.py"
     reference.write_text('raise RuntimeError("must not run")\npr = (1, 2, 3)\n')
-    assert rate_table(reference, "pr") == [1, 2, 3]
+    assert check_wt11_reference.rate_table(reference, "pr") == [1, 2, 3]
     with pytest.raises(ValueError, match="Missing table"):
-        rate_table(reference, "missing")
+        check_wt11_reference.rate_table(reference, "missing")
     with pytest.raises(ValueError, match="DXconvert revision"):
-        check(reference)
+        check_wt11_reference.check(reference)
