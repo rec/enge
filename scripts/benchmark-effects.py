@@ -35,7 +35,7 @@ class Result(BaseModel, frozen=True):
 
 
 def main() -> None:
-    options = tyro.cli(Options)
+    options = tyro.cli(Options, prog="benchmark-effects.py")
     results = [
         benchmark_persistent(block, options) for block in options.block_sizes
     ] + [

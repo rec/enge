@@ -22,7 +22,7 @@ class Options(BaseModel, frozen=True):
 
 
 def main() -> None:
-    options = tyro.cli(Options)
+    options = tyro.cli(Options, prog="bach.py")
     patches = {
         "bass": Patch(engine="fm", gain=0.24, pan=-0.2, ratio=1, index=0.65),
         "tenor": Patch(engine="synth", gain=0.20, pan=-0.55),

@@ -35,4 +35,4 @@ def check_install(settings: CheckInstall) -> None:
 
 
 if __name__ == "__main__":
-    check_install(tyro.cli(CheckInstall))
+    check_install(tyro.cli(CheckInstall, prog="check_install.py"))

@@ -1026,4 +1026,4 @@ def _score() -> SynthInstrumentScore:
 
 
 if __name__ == "__main__":
-    main(tyro.cli(Settings))
+    main(tyro.cli(Settings, prog="benchmark_live.py"))

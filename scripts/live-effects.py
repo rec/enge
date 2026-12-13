@@ -24,7 +24,7 @@ class Options(BaseModel, frozen=True):
 
 
 def main() -> None:
-    options = tyro.cli(Options)
+    options = tyro.cli(Options, prog="live-effects.py")
     rate, frames = 48000, 2 * 48000
     sources = [
         render_patch(

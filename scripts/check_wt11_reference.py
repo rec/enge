@@ -51,5 +51,5 @@ REFERENCE_SHA256 = "55c6e636ee45bed46d208ae10b1d1fabf786d8adf8804280864165c987ee
 
 
 if __name__ == "__main__":
-    check(tyro.cli(Options).reference)
+    check(tyro.cli(Options, prog="check_wt11_reference.py").reference)
     print("All 100 legal WT11 rate mappings match the pinned DXconvert table.")

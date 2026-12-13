@@ -60,4 +60,8 @@ def summarize(reports: list[Path]) -> AuditSummary:
 
 
 if __name__ == "__main__":
-    print(summarize(tyro.cli(Options).reports).model_dump_json(indent=2))
+    print(
+        summarize(
+            tyro.cli(Options, prog="summarize_callback_audit.py").reports
+        ).model_dump_json(indent=2)
+    )

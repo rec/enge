@@ -160,4 +160,4 @@ def native_control(note: TX81ZRenderer, ticks: np.ndarray) -> np.ndarray:
 
 
 if __name__ == "__main__":
-    cli(Comparison).run()
+    cli(Comparison, prog="compare-opz-note.py").run()
