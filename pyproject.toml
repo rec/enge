@@ -10,14 +10,14 @@ authors = [
 requires-python = ">=3.13"
 classifiers = ["Programming Language :: Python :: 3", "Programming Language :: Python :: 3.13", "Programming Language :: Python :: 3.14","Programming Language :: Python :: 3.15"]
 dependencies = [
-    "envelfo",
-    "middy",
+    "envelfo>=0.2.0",
+    "middy>=0.4.0",
     "numpy>=2.4.1",
     "pint>=0.25.3",
     "pydantic>=2.13.4",
-    "reccy>=0.2.2",
+    "reccy>=0.3.0",
     "tyro>=1.0.16",
-    "ufor",
+    "ufor>=0.4.0",
 ]
 
 [build-system]
@@ -35,13 +35,13 @@ markers = ["release_qualification: hardware compatibility and supplemental regre
 
 [tool.uv]
 override-dependencies = [
-    "ufor @ git+ssh://git@github.com/rec/ufor.git@212bc19015bdf151530124ef71653de787feeaf6",
+    "ufor @ git+ssh://git@github.com/rec/ufor.git@v0.4.0",
 ]
 
 [tool.uv.sources]
-middy = { git = "https://github.com/rec/middy.git", rev = "145a4808b4829782f260ed5afced53793f6a030f" }
-envelfo = { git = "https://github.com/rec/envelfo.git", rev = "1395d15a27a04d339767ed3eefd2ff3719f354a1" }
-reccy = { git = "https://github.com/rec/reccy.git", branch = "main" }
+middy = { git = "https://github.com/rec/middy.git",  tag = "v0.4.0"}
+envelfo = { git = "https://github.com/rec/envelfo.git",  tag = "v0.2.0"}
+reccy = { git = "https://github.com/rec/reccy.git",  tag = "v0.3.0"}
 
 [dependency-groups]
 dev = [
