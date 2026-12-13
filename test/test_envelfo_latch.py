@@ -222,7 +222,7 @@ def test_latch_discards_pending_captures_and_initializes_reused_voice_slot(
         for t, n in ((0, "first"), (reuse_at, "second"))
     ]
     actions = synth_trace.prepare(document.body, events, seed=0).actions
-    first, second = [a for a in actions if isinstance(a, instrument_trace.VoiceStart)]
+    first, second = (a for a in actions if isinstance(a, instrument_trace.VoiceStart))
     stop = instrument_trace.VoiceRetirement(
         tick=reuse_at,
         ordinal=0,

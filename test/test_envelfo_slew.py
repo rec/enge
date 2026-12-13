@@ -166,7 +166,7 @@ def test_slew_initializes_fresh_when_a_voice_slot_is_reused(tmp_path: Path) -> N
         for t, n in ((0, "first"), (3000, "second"))
     ]
     actions = synth_trace.prepare(document.body, events, seed=5).actions
-    first, second = [a for a in actions if isinstance(a, instrument_trace.VoiceStart)]
+    first, second = (a for a in actions if isinstance(a, instrument_trace.VoiceStart))
     stop = instrument_trace.VoiceRetirement(
         tick=1600,
         ordinal=0,

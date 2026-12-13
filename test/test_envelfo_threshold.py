@@ -266,7 +266,7 @@ def test_threshold_hysteresis_resets_on_voice_slot_reuse(tmp_path: Path) -> None
         for t, n in ((0, "first"), (reuse_at, "second"))
     ]
     actions = synth_trace.prepare(document.body, events, seed=5).actions
-    first, second = [a for a in actions if isinstance(a, instrument_trace.VoiceStart)]
+    first, second = (a for a in actions if isinstance(a, instrument_trace.VoiceStart))
     stop = instrument_trace.VoiceRetirement(
         tick=first_end,
         ordinal=0,

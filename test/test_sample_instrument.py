@@ -1317,10 +1317,10 @@ def test_oscillator_pair_preserves_phases_through_restore(
         frequency = np.full(frames.shape, 2 * base / rate)
         depth = np.full(frames.shape, 1.25)
         if controlled:
-            detune, depth_a, depth_b = [
+            detune, depth_a, depth_b = (
                 np.clip((frames + first - tick) / 240, 0, 1)
                 for tick in (1800, 3100, 4200)
-            ]
+            )
             frequency *= np.exp2(detune)
             depth *= (1 - 0.5 * depth_a) * (1 - 1.5 * depth_b)
         modulator = depth * np.sin(

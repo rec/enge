@@ -34,7 +34,7 @@ def test_vocoder_applies_each_modulator_band_to_the_matched_carrier_band(
     assert prepared.latency_frames == 0
     band_change, modulator_end, carrier_end = 1903, 3001, 3601
     frames = np.arange(rate)
-    first, second = [np.sin(2 * np.pi * f * frames / rate) for f in centers]
+    first, second = (np.sin(2 * np.pi * f * frames / rate) for f in centers)
     carrier = np.column_stack([0.2 * (first + second), 0.1 * (first - second)])
     modulator = (0.25 * np.where(frames < band_change, first, second))[:, None]
     modulator[modulator_end:] = 0
